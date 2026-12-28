@@ -1,0 +1,444 @@
+//! Tab lifecycle manager supporting lazy loading, automatic memory hibernation,
+//! and per-tab back/forward navigation stacks.
+
+use blitz_config::PerformanceConfig;
+
+/// Strongly typed identifier for a browser tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TabId(pub u64);
+
+/// Lifecycle state of a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabState {
+    /// Tab metadata exists (e.g. restored or opened in background), but no engine `WebView` is allocated.
+    Unloaded,
+    /// Currently visible and interactive in the viewport.
+    Active,
+    /// Loaded in memory in the background and eligible for idle hibernation.
+    Background,
+    /// Engine `WebView` was destroyed to reclaim RAM; metadata & scroll offset are preserved.
+    Hibernated,
+}
+
+impl TabState {
+    /// Returns `true` if the tab currently holds a live rendering/script context.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        matches!(self, Self::Active | Self::Background)
+    }
+}
+
+/// Lightweight tab metadata retained even while hibernated or unloaded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tab {
+    pub id: TabId,
+    pub url: String,
+    pub title: String,
+    pub pinned: bool,
+    pub scroll_y: f32,
+    pub state: TabState,
+    pub last_active_secs: u64,
+    history: Vec<String>,
+    history_index: usize,
+}
+
+impl Tab {
+    /// Returns `true` when there is a previous entry in this tab's navigation stack.
+    #[must_use]
+    pub const fn can_go_back(&self) -> bool {
+        self.history_index > 0
+    }
+
+    /// Returns `true` when there is a forward entry in this tab's navigation stack.
+    #[must_use]
+    pub fn can_go_forward(&self) -> bool {
+        self.history_index + 1 < self.history.len()
+    }
+}
+
+/// Policy parameters controlling lazy loading and hibernation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabPolicy {
+    pub auto_hibernate: bool,
+    pub hibernate_after_secs: u64,
+    pub max_live_tabs: usize,
+    pub lazy_load: bool,
+}
+
+impl From<&PerformanceConfig> for TabPolicy {
+    fn from(cfg: &PerformanceConfig) -> Self {
+        Self {
+            auto_hibernate: cfg.auto_hibernate_tabs,
+            hibernate_after_secs: cfg.hibernate_after_secs,
+            max_live_tabs: cfg.max_live_tabs.max(1),
+            lazy_load: cfg.lazy_load_tabs,
+        }
+    }
+}
+
+/// Result returned when activating a tab so the host knows whether to spin up a `WebView`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabActivation {
+    pub tab_id: TabId,
+    /// `true` when the tab transitioned from `Unloaded` or `Hibernated` and needs engine hydration.
+    pub needs_engine_load: bool,
+    /// Previously recorded vertical scroll offset to restore after hydration.
+    pub restored_scroll_y: f32,
+    /// Tabs evicted to `Hibernated` to stay within `max_live_tabs`.
+    pub hibernated_tabs: Vec<TabId>,
+}
+
+/// Manages open tabs, lazy loading, navigation stacks, and automatic hibernation.
+#[derive(Debug)]
+pub struct TabManager {
+    policy: TabPolicy,
+    next_id: u64,
+    tabs: Vec<Tab>,
+    active_tab: Option<TabId>,
+}
+
+impl TabManager {
+    /// Create a new [`TabManager`] governed by `policy`.
+    #[must_use]
+    pub const fn new(policy: TabPolicy) -> Self {
+        Self {
+            policy,
+            next_id: 1,
+            tabs: Vec::new(),
+            active_tab: None,
+        }
+    }
+
+    /// Slice of all open tabs in tab-strip order.
+    #[must_use]
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    /// Look up a tab by its [`TabId`].
+    #[must_use]
+    pub fn tab(&self, id: TabId) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    /// Currently active tab ID, if any.
+    #[must_use]
+    pub const fn active_tab_id(&self) -> Option<TabId> {
+        self.active_tab
+    }
+
+    /// Currently active tab metadata, if any.
+    #[must_use]
+    pub fn active_tab(&self) -> Option<&Tab> {
+        let active_id = self.active_tab?;
+        self.tab(active_id)
+    }
+
+    /// Count of tabs currently holding live engine contexts.
+    #[must_use]
+    pub fn live_tab_count(&self) -> usize {
+        self.tabs.iter().filter(|t| t.state.is_live()).count()
+    }
+
+    /// Open a new tab. Background tabs stay [`TabState::Unloaded`] when lazy loading is enabled.
+    pub fn open_tab(
+        &mut self,
+        url: impl Into<String>,
+        title: impl Into<String>,
+        activate: bool,
+        now_secs: u64,
+    ) -> (TabId, Vec<TabId>) {
+        let id = TabId(self.next_id);
+        self.next_id += 1;
+
+        let initial_state = if activate {
+            TabState::Active
+        } else if self.policy.lazy_load {
+            TabState::Unloaded
+        } else {
+            TabState::Background
+        };
+
+        if activate {
+            self.demote_active_tab(now_secs);
+            self.active_tab = Some(id);
+        }
+
+        let url_str = url.into();
+        self.tabs.push(Tab {
+            id,
+            url: url_str.clone(),
+            title: title.into(),
+            pinned: false,
+            scroll_y: 0.0,
+            state: initial_state,
+            last_active_secs: now_secs,
+            history: vec![url_str],
+            history_index: 0,
+        });
+
+        let hibernated = self.enforce_live_tab_cap();
+        (id, hibernated)
+    }
+
+    /// Restore a tab from disk in [`TabState::Unloaded`] state for zero-cost startup.
+    pub fn restore_lazy_tab(
+        &mut self,
+        url: impl Into<String>,
+        title: impl Into<String>,
+        pinned: bool,
+        scroll_y: f32,
+        now_secs: u64,
+    ) -> TabId {
+        let id = TabId(self.next_id);
+        self.next_id += 1;
+        let url_str = url.into();
+        self.tabs.push(Tab {
+            id,
+            url: url_str.clone(),
+            title: title.into(),
+            pinned,
+            scroll_y,
+            state: TabState::Unloaded,
+            last_active_secs: now_secs,
+            history: vec![url_str],
+            history_index: 0,
+        });
+        id
+    }
+
+    /// Activate an existing tab, hydrating it if it was unloaded or hibernated.
+    pub fn activate_tab(&mut self, id: TabId, now_secs: u64) -> Option<TabActivation> {
+        let idx = self.tabs.iter().position(|t| t.id == id)?;
+
+        if self.active_tab == Some(id) {
+            self.tabs[idx].last_active_secs = now_secs;
+            return Some(TabActivation {
+                tab_id: id,
+                needs_engine_load: false,
+                restored_scroll_y: self.tabs[idx].scroll_y,
+                hibernated_tabs: Vec::new(),
+            });
+        }
+
+        self.demote_active_tab(now_secs);
+
+        let tab = &mut self.tabs[idx];
+        let needs_engine_load = matches!(tab.state, TabState::Unloaded | TabState::Hibernated);
+        let restored_scroll_y = tab.scroll_y;
+        tab.state = TabState::Active;
+        tab.last_active_secs = now_secs;
+        self.active_tab = Some(id);
+
+        let hibernated_tabs = self.enforce_live_tab_cap();
+        Some(TabActivation {
+            tab_id: id,
+            needs_engine_load,
+            restored_scroll_y,
+            hibernated_tabs,
+        })
+    }
+
+    /// Navigate a tab to a new URL, pushing onto its per-tab history stack (capped at 100 entries).
+    pub fn navigate(
+        &mut self,
+        id: TabId,
+        url: impl Into<String>,
+        title: impl Into<String>,
+    ) -> bool {
+        const MAX_TAB_HISTORY: usize = 100;
+
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        let url_str = url.into();
+        if tab.url != url_str {
+            tab.history.truncate(tab.history_index + 1);
+            tab.history.push(url_str.clone());
+            if tab.history.len() > MAX_TAB_HISTORY {
+                tab.history.remove(0);
+            }
+            tab.history_index = tab.history.len() - 1;
+        }
+        tab.url = url_str;
+        tab.title = title.into();
+        tab.scroll_y = 0.0;
+        true
+    }
+
+    /// Move backward one entry in a tab's navigation stack, returning the target URL if available.
+    pub fn go_back(&mut self, id: TabId) -> Option<&str> {
+        let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
+        if !tab.can_go_back() {
+            return None;
+        }
+        tab.history_index -= 1;
+        tab.url.clone_from(&tab.history[tab.history_index]);
+        tab.scroll_y = 0.0;
+        Some(tab.url.as_str())
+    }
+
+    /// Move forward one entry in a tab's navigation stack, returning the target URL if available.
+    pub fn go_forward(&mut self, id: TabId) -> Option<&str> {
+        let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
+        if !tab.can_go_forward() {
+            return None;
+        }
+        tab.history_index += 1;
+        tab.url.clone_from(&tab.history[tab.history_index]);
+        tab.scroll_y = 0.0;
+        Some(tab.url.as_str())
+    }
+
+    /// Toggle whether a tab is pinned (pinned tabs are exempt from idle hibernation).
+    pub fn set_pinned(&mut self, id: TabId, pinned: bool) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        tab.pinned = pinned;
+        true
+    }
+
+    /// Persist latest scroll offset on a tab so hibernation restoration feels seamless.
+    pub fn set_scroll_y(&mut self, id: TabId, scroll_y: f32) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        tab.scroll_y = scroll_y.max(0.0);
+        true
+    }
+
+    /// Close a tab and return the newly active tab activation, if another tab was promoted.
+    pub fn close_tab(&mut self, id: TabId, now_secs: u64) -> Option<TabActivation> {
+        let idx = self.tabs.iter().position(|t| t.id == id)?;
+        self.tabs.remove(idx);
+
+        if self.active_tab != Some(id) {
+            return None;
+        }
+
+        self.active_tab = None;
+        if self.tabs.is_empty() {
+            return None;
+        }
+
+        let next_idx = idx.min(self.tabs.len() - 1);
+        let next_id = self.tabs[next_idx].id;
+        self.activate_tab(next_id, now_secs)
+    }
+
+    /// Scan background tabs and hibernate those idle beyond `hibernate_after_secs`.
+    pub fn hibernate_idle_tabs(&mut self, now_secs: u64) -> Vec<TabId> {
+        if !self.policy.auto_hibernate {
+            return Vec::new();
+        }
+
+        let mut hibernated = Vec::new();
+        for tab in &mut self.tabs {
+            if tab.state == TabState::Background
+                && !tab.pinned
+                && now_secs.saturating_sub(tab.last_active_secs) >= self.policy.hibernate_after_secs
+            {
+                tab.state = TabState::Hibernated;
+                hibernated.push(tab.id);
+            }
+        }
+        hibernated
+    }
+
+    fn demote_active_tab(&mut self, now_secs: u64) {
+        if let Some(active_id) = self.active_tab
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active_id)
+            && tab.state == TabState::Active
+        {
+            tab.state = TabState::Background;
+            tab.last_active_secs = now_secs;
+        }
+    }
+
+    fn enforce_live_tab_cap(&mut self) -> Vec<TabId> {
+        let mut hibernated = Vec::new();
+        while self.live_tab_count() > self.policy.max_live_tabs {
+            let candidate = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.state == TabState::Background && !t.pinned)
+                .min_by_key(|(_, t)| t.last_active_secs)
+                .map(|(idx, _)| idx);
+
+            let Some(idx) = candidate else {
+                break;
+            };
+            self.tabs[idx].state = TabState::Hibernated;
+            hibernated.push(self.tabs[idx].id);
+        }
+        hibernated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_policy() -> TabPolicy {
+        TabPolicy {
+            auto_hibernate: true,
+            hibernate_after_secs: 60,
+            max_live_tabs: 2,
+            lazy_load: true,
+        }
+    }
+
+    #[test]
+    fn lazy_loads_background_tabs_until_activated() {
+        let mut mgr = TabManager::new(test_policy());
+        let (t1, _) = mgr.open_tab("https://servo.org", "Servo", true, 10);
+        let (t2, _) = mgr.open_tab("https://rust-lang.org", "Rust", false, 11);
+
+        assert_eq!(mgr.active_tab_id(), Some(t1));
+        assert_eq!(mgr.live_tab_count(), 1);
+        assert_eq!(mgr.tabs()[1].state, TabState::Unloaded);
+
+        let activation = mgr.activate_tab(t2, 15).expect("activate lazy tab");
+        assert!(activation.needs_engine_load);
+        assert_eq!(mgr.live_tab_count(), 2);
+        assert_eq!(mgr.tabs()[1].state, TabState::Active);
+    }
+
+    #[test]
+    fn auto_hibernates_idle_unpinned_tabs_and_restores_scroll() {
+        let mut mgr = TabManager::new(test_policy());
+        let (t1, _) = mgr.open_tab("https://servo.org", "Servo", true, 0);
+        mgr.set_scroll_y(t1, 420.0);
+        let (t2, _) = mgr.open_tab("https://rust-lang.org", "Rust", true, 10);
+        mgr.set_pinned(t2, true);
+        let (_t3, evicted) = mgr.open_tab("https://example.com", "Example", true, 20);
+
+        assert_eq!(evicted, vec![t1]);
+        assert_eq!(mgr.tabs()[0].state, TabState::Hibernated);
+
+        let restored = mgr.activate_tab(t1, 100).expect("restore hibernated tab");
+        assert!(restored.needs_engine_load);
+        assert!((restored.restored_scroll_y - 420.0).abs() < f32::EPSILON);
+
+        let swept = mgr.hibernate_idle_tabs(500);
+        assert!(!swept.contains(&t2));
+    }
+
+    #[test]
+    fn supports_per_tab_back_and_forward_navigation() {
+        let mut mgr = TabManager::new(test_policy());
+        let (t1, _) = mgr.open_tab("https://servo.org", "Servo", true, 0);
+        assert!(!mgr.tab(t1).expect("tab exists").can_go_back());
+
+        assert!(mgr.navigate(t1, "https://rust-lang.org", "Rust"));
+        assert!(mgr.navigate(t1, "https://docs.rs", "Docs.rs"));
+        assert!(mgr.tab(t1).expect("tab").can_go_back());
+        assert!(!mgr.tab(t1).expect("tab").can_go_forward());
+
+        assert_eq!(mgr.go_back(t1), Some("https://rust-lang.org"));
+        assert!(mgr.tab(t1).expect("tab").can_go_forward());
+        assert_eq!(mgr.go_forward(t1), Some("https://docs.rs"));
+    }
+}

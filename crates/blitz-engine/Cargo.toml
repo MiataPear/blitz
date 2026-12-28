@@ -1,0 +1,19 @@
+[package]
+name = "blitz-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Enable once Servo's native build prerequisites (Xcode CLT / MSVC + Windows SDK + uv) are bootstrapped.
+servo-backend = []
+
+[dependencies]
+blitz-config.workspace = true
+blitz-core.workspace = true
+thiserror.workspace = true
