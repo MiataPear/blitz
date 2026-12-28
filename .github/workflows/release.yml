@@ -30,16 +30,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             ext: .exe
             archive: zip
-          - label: macos-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            ext: ""
-            archive: tar.gz
-          - label: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            ext: ""
-            archive: tar.gz
           - label: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -131,9 +121,66 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
+  # Build both macOS architectures on a single runner to avoid macOS runner queue contention.
+  build-macos:
+    name: Build (macos-arm64 + macos-x86_64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ inputs.version || 'dev' }}" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [[ -f "crates/blitz-app/Cargo.toml" ]]; then
+            echo "package=blitz-app" >> "$GITHUB_OUTPUT"
+            echo "bin=blitz" >> "$GITHUB_OUTPUT"
+          else
+            echo "package=blitz-runtime" >> "$GITHUB_OUTPUT"
+            echo "bin=blitz-backend" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Build and package macOS archives
+        shell: bash
+        run: |
+          PKG="${{ steps.meta.outputs.package }}"
+          BIN="${{ steps.meta.outputs.bin }}"
+          VER="${{ steps.meta.outputs.version }}"
+
+          for pair in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x86_64"; do
+            TARGET="${pair%%:*}"
+            LABEL="${pair##*:}"
+            cargo build --release --locked --target "${TARGET}" -p "${PKG}" --bin "${BIN}"
+            STAGE="${BIN}-${VER}-${LABEL}"
+            mkdir -p "dist/${STAGE}"
+            cp "target/${TARGET}/release/${BIN}" "dist/${STAGE}/"
+            cp README.md "dist/${STAGE}/"
+            tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          done
+
+      - name: Upload macOS archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*.tar.gz
+
   publish:
     name: Checksums & GitHub Release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform archives
