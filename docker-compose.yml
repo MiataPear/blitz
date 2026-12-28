@@ -1,6 +1,6 @@
 services:
   test:
-    image: blitz-backend-dev:latest
+    image: blitz-dev:latest
     build: .
     volumes:
       - .:/workspace
@@ -8,11 +8,11 @@ services:
       - blitz-cargo-git:/usr/local/cargo/git
       - blitz-target:/workspace/target
     command: >
-      sh -c "cargo test --workspace &&
+      sh -c "cargo test --workspace --all-features &&
              cargo run -p blitz-runtime -- --smoke"
 
   lint:
-    image: blitz-backend-dev:latest
+    image: blitz-dev:latest
     build: .
     volumes:
       - .:/workspace
@@ -21,10 +21,10 @@ services:
       - blitz-target:/workspace/target
     command: >
       sh -c "cargo fmt --all -- --check &&
-             cargo clippy --workspace --all-targets -- -D warnings"
+             cargo clippy --workspace --all-targets --all-features -- -D warnings"
 
   dhat:
-    image: blitz-backend-dev:latest
+    image: blitz-dev:latest
     build: .
     volumes:
       - .:/workspace

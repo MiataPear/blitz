@@ -11,6 +11,9 @@ use blitz_engine::{EngineError, IsolationMode, ViewportRect, WebEngine};
 use blitz_storage::{Bookmark, HistoryEntry, SavedSessionTab, Storage, StorageError};
 use thiserror::Error;
 
+/// Backend crates re-exported so UI crates only need to depend on `blitz-runtime`.
+pub use {blitz_config, blitz_core, blitz_engine, blitz_storage};
+
 /// Errors emitted by backend controller commands.
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -369,8 +372,7 @@ impl<E: WebEngine> BrowserController<E> {
         if activate {
             self.engine
                 .create_webview(tab_id, &resolved, self.viewport)?;
-            self.storage
-                .record_visit(&resolved, &tab_title, unix_i64(now_secs))?;
+            self.record_visit_if_navigable(&resolved, &tab_title, now_secs)?;
             events.push(BrowserEvent::TabActivated {
                 tab_id,
                 restored_scroll_y: 0.0,
@@ -439,8 +441,7 @@ impl<E: WebEngine> BrowserController<E> {
             let url = tab.url.clone();
             let title = tab.title.clone();
             self.engine.create_webview(id, &url, self.viewport)?;
-            self.storage
-                .record_visit(&url, &title, unix_i64(now_secs))?;
+            self.record_visit_if_navigable(&url, &title, now_secs)?;
         }
 
         events.push(BrowserEvent::TabActivated {
@@ -470,8 +471,7 @@ impl<E: WebEngine> BrowserController<E> {
             self.engine
                 .create_webview(tab_id, &resolved, self.viewport)?;
         }
-        self.storage
-            .record_visit(&resolved, &title, unix_i64(now_secs))?;
+        self.record_visit_if_navigable(&resolved, &title, now_secs)?;
 
         Ok(vec![BrowserEvent::Navigated {
             tab_id,
@@ -499,10 +499,21 @@ impl<E: WebEngine> BrowserController<E> {
         };
         let title = derive_title_from_url(&url);
         self.engine.navigate(tab_id, &url)?;
-        self.storage
-            .record_visit(&url, &title, unix_i64(now_secs))?;
+        self.record_visit_if_navigable(&url, &title, now_secs)?;
 
         Ok(vec![BrowserEvent::Navigated { tab_id, url }])
+    }
+
+    fn record_visit_if_navigable(
+        &self,
+        url: &str,
+        title: &str,
+        now_secs: u64,
+    ) -> Result<(), RuntimeError> {
+        if !url.starts_with("about:") {
+            self.storage.record_visit(url, title, unix_i64(now_secs))?;
+        }
+        Ok(())
     }
 
     fn handle_reload(&mut self, tab_id: TabId) -> Result<Vec<BrowserEvent>, RuntimeError> {
@@ -748,5 +759,33 @@ mod tests {
         assert_eq!(snap.live_tab_count, 1);
         assert_eq!(snap.tabs[0].state, TabState::Active);
         assert_eq!(snap.tabs[1].state, TabState::Unloaded);
+    }
+
+    #[test]
+    fn internal_about_pages_are_excluded_from_sqlite_history() {
+        let mut ctrl = test_controller();
+        ctrl.dispatch(
+            BrowserCommand::OpenTab {
+                url: "about:newtab".to_string(),
+                title: Some("New tab".to_string()),
+                activate: true,
+            },
+            10,
+        )
+        .expect("open newtab");
+        assert!(ctrl.recent_history(10).expect("history").is_empty());
+
+        let tab_id = ctrl.snapshot().active_tab.expect("active tab");
+        ctrl.dispatch(
+            BrowserCommand::Navigate {
+                tab_id,
+                input: "https://servo.org".to_string(),
+            },
+            20,
+        )
+        .expect("navigate");
+        let history = ctrl.recent_history(10).expect("history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].url, "https://servo.org");
     }
 }

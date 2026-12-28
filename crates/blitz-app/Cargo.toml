@@ -1,0 +1,37 @@
+[package]
+name = "blitz-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The Blitz desktop browser."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "blitz"
+path = "src/main.rs"
+
+[features]
+default = []
+# Sample session (`--demo`) and one-frame screenshots (`--capture`) for design review.
+capture = ["dep:png"]
+# Heap allocation profiling via DHAT (`cargo run --profile profiling -p blitz-app --features dhat-heap`).
+dhat-heap = ["dep:dhat"]
+
+[dependencies]
+accesskit.workspace = true
+accesskit_winit.workspace = true
+arboard.workspace = true
+blitz-runtime.workspace = true
+blitz-ui.workspace = true
+chrono.workspace = true
+dhat = { workspace = true, optional = true }
+femtovg.workspace = true
+glutin.workspace = true
+glutin-winit.workspace = true
+png = { workspace = true, optional = true }
+raw-window-handle.workspace = true
+winit.workspace = true

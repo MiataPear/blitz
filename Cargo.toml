@@ -6,15 +6,17 @@ members = [
     "crates/blitz-core",
     "crates/blitz-engine",
     "crates/blitz-runtime",
+    "crates/blitz-ui",
+    "crates/blitz-app",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.92"
 license = "MPL-2.0"
 repository = "https://github.com/MiataPear/blitz"
-description = "Core backend for Blitz — a fast, low-memory Rust + Servo desktop browser."
+description = "Blitz — a fast, low-memory native Rust + Servo desktop browser."
 
 [workspace.dependencies]
 # Core & Serialization
@@ -28,11 +30,28 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 # Profiling
 dhat = "0.3"
 
+# Native UI
+accesskit = "0.25"
+accesskit_winit = "0.34"
+arboard = { version = "3", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "fontconfig"] }
+femtovg = { version = "0.29", default-features = false, features = ["textlayout"] }
+glutin = "0.32"
+glutin-winit = "0.5"
+png = "0.18"
+raw-window-handle = "0.6"
+taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
+unicode-segmentation = "1"
+winit = "0.30"
+
 # Internal Workspace Crates
 blitz-config = { path = "crates/blitz-config" }
 blitz-storage = { path = "crates/blitz-storage" }
 blitz-core = { path = "crates/blitz-core" }
 blitz-engine = { path = "crates/blitz-engine" }
+blitz-runtime = { path = "crates/blitz-runtime" }
+blitz-ui = { path = "crates/blitz-ui" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

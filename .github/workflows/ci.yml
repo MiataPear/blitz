@@ -15,6 +15,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux UI & system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev \
+            libfreetype6-dev libdbus-1-dev libatk1.0-dev libegl1-mesa-dev libgl1-mesa-dev
       - uses: dtolnay/rust-toolchain@1.92.0
         with:
           components: rustfmt, clippy
@@ -22,7 +29,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   # Runs fast Windows + Linux CI on every push/PR; macOS is verified locally via `./scripts/check.sh`
   # to avoid GitHub's slow macOS runner queue.
@@ -35,18 +42,26 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux UI & system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev \
+            libfreetype6-dev libdbus-1-dev libatk1.0-dev libegl1-mesa-dev libgl1-mesa-dev
       - uses: dtolnay/rust-toolchain@1.92.0
       - uses: Swatinem/rust-cache@v2
-      - name: Run workspace unit & integration tests
-        run: cargo test --workspace
+      - name: Run workspace unit & interaction tests
+        run: cargo test --workspace --all-features
       - name: Run headless backend smoke check
         run: cargo run -p blitz-runtime -- --smoke
-      - name: Build Windows release binary
+      - name: Build Windows desktop browser release binary
         if: runner.os == 'Windows'
-        run: cargo build --release -p blitz-runtime
-      - name: Upload Windows backend harness artifact
+        run: cargo build --release --locked -p blitz-app --bin blitz
+      - name: Upload Windows browser artifact
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: blitz-backend-windows-x86_64
-          path: target/release/blitz-backend.exe
+          name: blitz-windows-x86_64
+          path: target/release/blitz.exe

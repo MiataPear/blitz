@@ -1,0 +1,22 @@
+[package]
+name = "blitz-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Blitz browser chrome: layout, painting, input, motion, and accessibility."
+
+[lints]
+workspace = true
+
+[dependencies]
+accesskit.workspace = true
+blitz-runtime.workspace = true
+cosmic-text.workspace = true
+femtovg.workspace = true
+taffy.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+blitz-runtime.workspace = true

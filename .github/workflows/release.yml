@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version label for dry-run artifacts (e.g. v0.1.0-rc.1)"
+        description: "Version label for dry-run artifacts (e.g. v0.2.0-rc.1)"
         required: false
         default: "dev"
       include_macos:
@@ -41,11 +41,10 @@ jobs:
             ext: ""
             archive: tar.gz
           - label: linux-arm64
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             ext: ""
             archive: tar.gz
-            cross_linux_arm64: true
 
     steps:
       - uses: actions/checkout@v4
@@ -60,7 +59,6 @@ jobs:
             echo "version=${{ inputs.version || 'dev' }}" >> "$GITHUB_OUTPUT"
           fi
 
-          # Auto-detect the desktop app once the UI branch merges `crates/blitz-app`.
           if [[ -f "crates/blitz-app/Cargo.toml" ]]; then
             echo "package=blitz-app" >> "$GITHUB_OUTPUT"
             echo "bin=blitz" >> "$GITHUB_OUTPUT"
@@ -69,11 +67,14 @@ jobs:
             echo "bin=blitz-backend" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install Linux ARM64 cross-compiler
-        if: matrix.cross_linux_arm64 == true
+      - name: Install Linux UI & system libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev \
+            libfreetype6-dev libdbus-1-dev libatk1.0-dev libegl1-mesa-dev libgl1-mesa-dev
 
       - uses: dtolnay/rust-toolchain@1.92.0
         with:
@@ -85,11 +86,6 @@ jobs:
 
       - name: Build release binary
         shell: bash
-        env:
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          PKG_CONFIG_ALLOW_CROSS: "1"
         run: |
           cargo build --release --locked \
             --target "${{ matrix.target }}" \
@@ -127,7 +123,7 @@ jobs:
             dist/*.zip
 
   # Opt-in GitHub macOS runner (skipped by default so releases publish in ~2 minutes;
-  # build & attach macOS archives locally in ~25s via `./scripts/release-macos.sh <tag>`).
+  # build & attach macOS archives locally via `./scripts/release-macos.sh <tag>`).
   build-macos:
     name: Build (macos-arm64 + macos-x86_64)
     if: inputs.include_macos == true || vars.BLITZ_CI_MACOS == 'true'

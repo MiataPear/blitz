@@ -12,10 +12,10 @@ if command -v cargo >/dev/null 2>&1; then
   echo "==> Running local native checks ($(rustc --version))"
   echo "--> cargo fmt --all -- --check"
   cargo fmt --all -- --check
-  echo "--> cargo clippy --workspace --all-targets -- -D warnings"
-  cargo clippy --workspace --all-targets -- -D warnings
-  echo "--> cargo test --workspace"
-  cargo test --workspace
+  echo "--> cargo clippy --workspace --all-targets --all-features -- -D warnings"
+  cargo clippy --workspace --all-targets --all-features -- -D warnings
+  echo "--> cargo test --workspace --all-features"
+  cargo test --workspace --all-features
   echo "--> cargo run -p blitz-runtime -- --smoke"
   cargo run -p blitz-runtime -- --smoke
   echo "==> All local checks passed!"

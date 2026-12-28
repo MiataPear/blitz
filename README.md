@@ -2,22 +2,36 @@
 
 A modern desktop web browser built in Rust for speed, simplicity, and productivity—without Electron or Chromium.
 
-## Architecture Split
+## Architecture
 
-- **Core Backend (this workspace):** `blitz-config`, `blitz-storage`, `blitz-core`, `blitz-engine` (Servo + SpiderMonkey boundary), and `blitz-runtime` (`BrowserController` facade).
-- **Native UI (separate `frontend` branch):** Consumes `blitz-runtime` (`BrowserCommand` / `BrowserSnapshot`) to render custom chrome with `Winit`, `FemtoVG`, `Taffy`, `Cosmic Text`, and `AccessKit`.
+- **Core Backend:** `blitz-config` (TOML + Serde), `blitz-storage` (SQLite + `rusqlite`), `blitz-core` (lazy/hibernating `TabManager` + `BoundedCache`), `blitz-engine` (Servo + SpiderMonkey boundary), and `blitz-runtime` (`BrowserController` facade).
+- **Native UI:** `blitz-ui` (Taffy layout, FemtoVG painting, Cosmic Text shaping, AccessKit accessibility, motion & input) and `blitz-app` (the `blitz` desktop binary via Winit + OpenGL). See [docs/ui.md](docs/ui.md) and [docs/architecture.md](docs/architecture.md).
+
+## Engineering Priorities
+
+- Minimal RAM and CPU consumption with minimal dependencies
+- Native custom UI without Electron or Chromium
+- Automatic tab hibernation and lazy tab loading
+- Bounded memory caches (strict entry + byte caps) and 2 MiB SQLite WAL cache
+- Security and process isolation (`IsolationMode::MultiProcessSandboxed`)
+- Windows-first CI and delivery with full cross-platform support (macOS & Linux)
 
 ## Quick Start
 
-### Interactive Core Backend Demo (Native Rust)
+### Run Blitz Desktop Browser (Native Rust)
 
 ```bash
-# Start interactive clickable web demo at http://127.0.0.1:7878
-cargo run -p blitz-runtime -- --demo
+# Launch the native Blitz desktop browser
+cargo run --release -p blitz-app
 
-# Or use the interactive terminal REPL
-cargo run -p blitz-runtime -- --cli
+# Launch with the Figma sample session (in-memory throwaway profile)
+cargo run -p blitz-app --features capture -- --demo
+
+# Render a one-frame design review screenshot
+cargo run -p blitz-app --features capture -- --capture preview.png --scene new-tab --size 1440x900
 ```
+
+Set `BLITZ_PROFILE` to a custom directory to isolate settings, history, and bookmarks.
 
 ### Local Quality Gate (Native Rust or Docker fallback)
 
@@ -35,19 +49,17 @@ docker compose run --rm lint
 docker compose run --rm dhat
 ```
 
-## Fast Cross-Platform Releases (Bypassing Slow GitHub macOS Queues)
+## Fast Cross-Platform Releases
 
-- **Windows (`x86_64`) + Linux (`x86_64`, `arm64`)** build automatically on GitHub Actions in ~2 minutes when you push a version tag (`git tag v0.2.0 && git push origin v0.2.0`).
-- **macOS (`arm64` Apple Silicon + `x86_64` Intel)** build locally on your MacBook in seconds and attach directly to the GitHub Release (with merged `SHA256SUMS.txt`):
+- **Windows (`x86_64`) + Linux (`x86_64`, `arm64`)** build automatically on GitHub Actions when you push a version tag (`git tag v0.2.0 && git push origin v0.2.0`).
+- **macOS (`arm64` Apple Silicon + `x86_64` Intel)** build locally on your MacBook and attach directly to the GitHub Release (with merged `SHA256SUMS.txt`), bypassing slow GitHub macOS runner queues:
 
 ```bash
 # Dry-run local macOS arm64 + x86_64 release build
-./scripts/release-macos.sh v0.1.0 --dry-run
+./scripts/release-macos.sh v0.2.0 --dry-run
 
-# Build & upload macOS archives to GitHub Release v0.1.0
-./scripts/release-macos.sh v0.1.0
+# Build & upload macOS archives to GitHub Release v0.2.0
+./scripts/release-macos.sh v0.2.0
 ```
 
 GitHub macOS runners remain available on demand via **Actions → Release → Run workflow → `include_macos: true`**.
-
-See [docs/architecture.md](docs/architecture.md) for crate boundaries, the UI integration contract, and profiling workflows.
