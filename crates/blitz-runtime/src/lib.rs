@@ -303,6 +303,11 @@ impl<E: WebEngine> BrowserController<E> {
         Ok(self.storage.recent_history(limit)?)
     }
 
+    /// Load raw saved session tabs persisted in SQLite.
+    pub fn saved_session_tabs(&self) -> Result<Vec<SavedSessionTab>, RuntimeError> {
+        Ok(self.storage.load_session_tabs()?)
+    }
+
     /// Resolve omnibox text into either a normalized URL or a configured search-engine URL.
     #[must_use]
     pub fn resolve_omnibox_input(&self, raw: &str) -> String {

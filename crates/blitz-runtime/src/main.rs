@@ -1,4 +1,6 @@
-//! Headless backend verification & DHAT memory-profiling harness for Blitz.
+//! Headless verification, DHAT profiling, and interactive demo binary for Blitz Core Backend.
+
+mod demo;
 
 use std::env;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,11 +26,39 @@ fn main() {
 
     let args: Vec<String> = env::args().collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("blitz-backend: headless core backend verification & DHAT profiling harness");
-        println!("Usage: blitz-backend [--smoke]");
+        println!(
+            "blitz-backend: Blitz Core Backend verification, DHAT profiler, & interactive demo"
+        );
+        println!("Usage:");
+        println!("  blitz-backend --smoke              Run headless backend verification");
+        println!("  blitz-backend --demo [--port 7878] Start interactive web demo on localhost");
+        println!("  blitz-backend --cli                Start interactive terminal REPL");
         return;
     }
 
+    if args.iter().any(|arg| arg == "--demo") {
+        let port = args
+            .iter()
+            .position(|arg| arg == "--port")
+            .and_then(|idx| args.get(idx + 1))
+            .and_then(|raw| raw.parse::<u16>().ok())
+            .unwrap_or(7878);
+        if let Err(err) = demo::run_web_demo(port) {
+            eprintln!("blitz-backend demo failed: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args.iter().any(|arg| arg == "--cli") {
+        demo::run_cli_repl();
+        return;
+    }
+
+    run_smoke();
+}
+
+fn run_smoke() {
     let now = unix_now_secs();
     let config = BlitzConfig::default();
     let storage = Storage::open_in_memory().expect("initialize in-memory sqlite");

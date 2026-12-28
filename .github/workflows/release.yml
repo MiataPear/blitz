@@ -10,6 +10,11 @@ on:
         description: "Version label for dry-run artifacts (e.g. v0.1.0-rc.1)"
         required: false
         default: "dev"
+      include_macos:
+        description: "Also build macOS on GitHub runners (slower queue; omit when using ./scripts/release-macos.sh)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -121,9 +126,11 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
-  # Build both macOS architectures on a single runner to avoid macOS runner queue contention.
+  # Opt-in GitHub macOS runner (skipped by default so releases publish in ~2 minutes;
+  # build & attach macOS archives locally in ~25s via `./scripts/release-macos.sh <tag>`).
   build-macos:
     name: Build (macos-arm64 + macos-x86_64)
+    if: inputs.include_macos == true || vars.BLITZ_CI_MACOS == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -181,9 +188,10 @@ jobs:
   publish:
     name: Checksums & GitHub Release
     needs: [build, build-macos]
+    if: always() && needs.build.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
-      - name: Download all platform archives
+      - name: Download all built platform archives
         uses: actions/download-artifact@v4
         with:
           path: release-assets
