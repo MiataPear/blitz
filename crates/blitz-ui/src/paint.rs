@@ -90,20 +90,28 @@ pub struct Artwork {
 }
 
 impl Artwork {
-    /// Render each butterfly once, upright, at twice the display resolution.
+    /// Free pre-rendered wallpaper textures when not on the Start Page or when occluded.
+    pub fn release_wallpaper<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
+        if !self.butterflies.is_empty() {
+            for image in self.butterflies.drain(..) {
+                canvas.delete_image(image);
+            }
+            self.butterfly_scale = 0.0;
+        }
+    }
+
+    /// Render each butterfly once, upright, capped at 3x to minimize GPU texture VRAM.
     ///
     /// Rotated text has to be filled glyph by glyph (about 1,400 paths for the whole wallpaper),
     /// so animating textures instead keeps a wallpaper frame down to 21 textured quads.
     fn prepare<R: Renderer>(&mut self, canvas: &mut Canvas<R>, ui: &mut Ui, scale: f32) {
-        let scale = (scale * 2.0).min(4.0);
+        let scale = (scale * 1.5).min(3.0);
         if self.butterflies.len() == BUTTERFLIES.len()
             && self.butterfly_scale.to_bits() == scale.to_bits()
         {
             return;
         }
-        for image in self.butterflies.drain(..) {
-            canvas.delete_image(image);
-        }
+        self.release_wallpaper(canvas);
         self.butterfly_scale = scale;
         for art in &BUTTERFLIES {
             let width = (BUTTERFLY_COLUMNS * CELL.0 * art.size * scale).ceil() as usize;
@@ -155,6 +163,9 @@ impl Ui {
         }
         if self.scene.start.is_some() && self.state.wallpaper {
             artwork.prepare(canvas, self, scale);
+        } else {
+            // Reclaim ~6-10 MiB of wallpaper GPU textures whenever browsing a web page.
+            artwork.release_wallpaper(canvas);
         }
 
         let (width, height) = (canvas.width(), canvas.height());
@@ -432,6 +443,10 @@ impl<R: Renderer> Painter<'_, R> {
     }
 
     fn window_buttons(&mut self) {
+        if self.model.window_controls == crate::model::WindowControlsStyle::MacOs {
+            self.mac_window_buttons();
+            return;
+        }
         for target in [Target::Minimize, Target::Maximize, Target::CloseWindow] {
             let Some(region) = self.scene.region(target) else {
                 continue;
@@ -471,6 +486,44 @@ impl<R: Renderer> Painter<'_, R> {
                     self.outline(rect.child(18.0, 19.0, 10.0, 10.0), 1.5, color, 1.0);
                 }
                 _ => self.cross(rect.x + 23.0, rect.y + 24.0, 4.95, 1.0, color),
+            }
+        }
+    }
+
+    fn mac_window_buttons(&mut self) {
+        let group_hovered = self.hovered(Target::CloseWindow)
+            || self.hovered(Target::Minimize)
+            || self.hovered(Target::Maximize);
+        let unfocused = Color::rgba(0x3D, 0x3F, 0x47, 0xFF);
+        let glyph_color = Color::rgba(0x1E, 0x1E, 0x22, 0xD8);
+
+        for (target, active_color) in [
+            (Target::CloseWindow, Color::rgba(0xFF, 0x5F, 0x57, 0xFF)),
+            (Target::Minimize, Color::rgba(0xFE, 0xBC, 0x2E, 0xFF)),
+            (Target::Maximize, Color::rgba(0x28, 0xC8, 0x40, 0xFF)),
+        ] {
+            let Some(region) = self.scene.region(target) else {
+                continue;
+            };
+            let (cx, cy) = region.rect.center();
+            let fill = if self.ui.window_focused || group_hovered {
+                active_color
+            } else {
+                unfocused
+            };
+            self.circle(cx, cy, 6.0, fill);
+            if group_hovered {
+                match target {
+                    Target::CloseWindow => self.cross(cx, cy, 2.6, 1.25, glyph_color),
+                    Target::Minimize => {
+                        self.line([(cx - 3.2, cy), (cx + 3.2, cy)], 1.25, glyph_color);
+                    }
+                    Target::Maximize => {
+                        self.line([(cx - 3.0, cy), (cx + 3.0, cy)], 1.25, glyph_color);
+                        self.line([(cx, cy - 3.0), (cx, cy + 3.0)], 1.25, glyph_color);
+                    }
+                    _ => {}
+                }
             }
         }
     }

@@ -146,7 +146,7 @@ pub struct Ui {
     pub(crate) wallpaper_time: f32,
     wallpaper_tick: Option<Instant>,
     pub(crate) caret_since: Instant,
-    window_focused: bool,
+    pub(crate) window_focused: bool,
     selecting: bool,
     pointer: (f32, f32),
 }
@@ -180,6 +180,11 @@ impl Ui {
             selecting: false,
             pointer: (-1.0, -1.0),
         }
+    }
+
+    /// Reclaim cached UI text-shaping memory when the window is occluded or minimized.
+    pub fn trim_memory(&mut self) {
+        self.text.trim_memory();
     }
 
     /// Text context to create the canvas with.

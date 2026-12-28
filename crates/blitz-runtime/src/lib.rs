@@ -312,6 +312,10 @@ impl<E: WebEngine> BrowserController<E> {
     }
 
     /// Resolve omnibox text into either a normalized URL or a configured search-engine URL.
+    ///
+    /// Classifies explicit schemes, `localhost`, IPv4/IPv6 + optional port, and valid domain
+    /// labels (rejecting numeric strings like `3.14` or version strings like `v1.2`) as URLs,
+    /// and RFC 3986 percent-encodes everything else into the configured search engine (Google by default).
     #[must_use]
     pub fn resolve_omnibox_input(&self, raw: &str) -> String {
         let trimmed = raw.trim();
@@ -319,33 +323,42 @@ impl<E: WebEngine> BrowserController<E> {
             return self.config.general.homepage.clone();
         }
 
-        let looks_like_url = trimmed.starts_with("https://")
-            || trimmed.starts_with("http://")
-            || trimmed.starts_with("about:")
-            || (!trimmed.contains(char::is_whitespace) && trimmed.contains('.'));
+        if let Some(scheme_url) = self.normalize_explicit_scheme(trimmed) {
+            return scheme_url;
+        }
 
-        if looks_like_url {
-            if trimmed.starts_with("https://")
-                || trimmed.starts_with("http://")
-                || trimmed.starts_with("about:")
-            {
-                if self.config.security.https_first
-                    && let Some(rest) = trimmed.strip_prefix("http://")
-                    && !rest.starts_with("localhost")
-                    && !rest.starts_with("127.0.0.1")
-                {
-                    return format!("https://{rest}");
-                }
-                return trimmed.to_string();
+        if looks_like_schemeless_url(trimmed) {
+            if is_local_host(trimmed) {
+                return format!("http://{trimmed}");
             }
             return format!("https://{trimmed}");
         }
 
-        let encoded = trimmed.replace(' ', "+");
+        let encoded = encode_query_component(trimmed);
         self.config
             .general
             .search_engine_template
             .replace("{query}", &encoded)
+    }
+
+    fn normalize_explicit_scheme(&self, trimmed: &str) -> Option<String> {
+        if trimmed.starts_with("https://") || trimmed.starts_with("about:") {
+            return Some(trimmed.to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("http://") {
+            if self.config.security.https_first && !is_local_host(rest) {
+                return Some(format!("https://{rest}"));
+            }
+            return Some(trimmed.to_string());
+        }
+        None
+    }
+
+    /// Reclaim idle memory across SQLite, hibernated tab metadata, and engine DNS/caches.
+    pub fn reclaim_memory(&mut self) {
+        self.tabs.shrink_hibernated_memory();
+        self.engine.reclaim_memory();
+        let _ = self.storage.reclaim_memory();
     }
 
     fn handle_open_tab(
@@ -558,6 +571,7 @@ impl<E: WebEngine> BrowserController<E> {
         for tab_id in &hibernated {
             self.engine.destroy_webview(*tab_id);
         }
+        self.reclaim_memory();
         vec![BrowserEvent::TabsHibernated(hibernated)]
     }
 
@@ -579,6 +593,75 @@ impl<E: WebEngine> BrowserController<E> {
         self.storage.save_session_tabs(&saved)?;
         Ok(vec![BrowserEvent::SessionSaved { tab_count }])
     }
+}
+
+fn is_local_host(host_and_path: &str) -> bool {
+    let authority = host_and_path.split(['/', '?', '#']).next().unwrap_or("");
+    let host = strip_port(authority);
+    host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host.ends_with(".localhost")
+}
+
+fn looks_like_schemeless_url(input: &str) -> bool {
+    if input.contains(char::is_whitespace) {
+        return false;
+    }
+    let authority = input.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with('.') || authority.ends_with('.') {
+        return false;
+    }
+
+    let host = strip_port(authority);
+    if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+
+    let Some((_, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
+    if tld.len() < 2 || !tld.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+fn strip_port(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[')
+        && let Some((ipv6, _)) = rest.split_once(']')
+    {
+        return ipv6;
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => host,
+        _ => authority,
+    }
+}
+
+fn encode_query_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len() + 8);
+    for &byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            b' ' => out.push('+'),
+            other => {
+                out.push('%');
+                out.push(char::from(HEX[usize::from(other >> 4)]));
+                out.push(char::from(HEX[usize::from(other & 0x0F)]));
+            }
+        }
+    }
+    out
 }
 
 fn unix_i64(secs: u64) -> i64 {
@@ -642,7 +725,7 @@ mod tests {
         assert_eq!(snap.live_webview_count, 1);
         assert_eq!(snap.active_url, "https://servo.org");
 
-        // Omnibox search query resolves via configured search engine template.
+        // Omnibox search query resolves via configured Google search template.
         let active_id = snap.active_tab.expect("active tab");
         ctrl.dispatch(
             BrowserCommand::Navigate {
@@ -654,7 +737,7 @@ mod tests {
         .expect("search query");
         assert_eq!(
             ctrl.snapshot().active_url,
-            "https://duckduckgo.com/?q=servo+rust+browser"
+            "https://www.google.com/search?q=servo+rust+browser"
         );
 
         // Back / forward navigation works and updates engine.
@@ -787,5 +870,42 @@ mod tests {
         let history = ctrl.recent_history(10).expect("history");
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].url, "https://servo.org");
+    }
+
+    #[test]
+    fn omnibox_classifies_urls_localhost_and_percent_encodes_google_queries() {
+        let ctrl = test_controller();
+        assert_eq!(
+            ctrl.resolve_omnibox_input("C++ & Rust 100% #1"),
+            "https://www.google.com/search?q=C%2B%2B+%26+Rust+100%25+%231"
+        );
+        assert_eq!(
+            ctrl.resolve_omnibox_input("3.14"),
+            "https://www.google.com/search?q=3.14"
+        );
+        assert_eq!(
+            ctrl.resolve_omnibox_input("v1.2"),
+            "https://www.google.com/search?q=v1.2"
+        );
+        assert_eq!(
+            ctrl.resolve_omnibox_input("localhost:8080/api"),
+            "http://localhost:8080/api"
+        );
+        assert_eq!(
+            ctrl.resolve_omnibox_input("127.0.0.1:3000"),
+            "http://127.0.0.1:3000"
+        );
+        assert_eq!(
+            ctrl.resolve_omnibox_input("[::1]:8080"),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
+            ctrl.resolve_omnibox_input("http://example.com/test"),
+            "https://example.com/test"
+        );
+        assert_eq!(
+            ctrl.resolve_omnibox_input("github.com/MiataPear/blitz"),
+            "https://github.com/MiataPear/blitz"
+        );
     }
 }

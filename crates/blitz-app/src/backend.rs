@@ -7,7 +7,7 @@ use blitz_runtime::blitz_config::BlitzConfig;
 use blitz_runtime::blitz_engine::{EngineConfig, MockEngine};
 use blitz_runtime::blitz_storage::Storage;
 use blitz_runtime::{BrowserCommand, BrowserController, RuntimeError};
-use blitz_ui::{NEW_TAB_URL, UiModel};
+use blitz_ui::{NEW_TAB_URL, UiModel, WindowControlsStyle};
 
 const HISTORY_LIMIT: usize = 50;
 
@@ -55,6 +55,11 @@ impl Backend {
         let mut backend = Self {
             model: UiModel {
                 show_bookmarks_bar: config.ui.show_bookmarks_bar,
+                window_controls: if cfg!(target_os = "macos") {
+                    WindowControlsStyle::MacOs
+                } else {
+                    WindowControlsStyle::Windows
+                },
                 ..UiModel::default()
             },
             controller: BrowserController::new(config.clone(), storage, engine),
@@ -109,6 +114,11 @@ impl Backend {
         self.model.show_bookmarks_bar = show;
         self.config.ui.show_bookmarks_bar = show;
         self.save_config();
+    }
+
+    /// Reclaim idle SQLite, tab metadata, and engine DNS memory.
+    pub fn reclaim_memory(&mut self) {
+        self.controller.reclaim_memory();
     }
 
     /// Remember the window size for the next launch.

@@ -266,14 +266,28 @@ impl Scene {
 
     fn place_tabs(&mut self, model: &UiModel, text: &mut TextEngine) {
         let bar = self.title_bar;
-        let buttons_x = bar.right() - WINDOW_BUTTONS_WIDTH;
-        let left = 10.0;
+        let mac_controls = model.window_controls == crate::model::WindowControlsStyle::MacOs;
+        let buttons_x = if mac_controls {
+            bar.right() - 10.0
+        } else {
+            bar.right() - WINDOW_BUTTONS_WIDTH
+        };
+        let left = if mac_controls { 84.0 } else { 10.0 };
         // Room for tabs after the new tab button (30 px plus a 10 px gap) and the drag strip.
         let room = (buttons_x - DRAG_STRIP - 40.0 - left).max(TAB_MIN_WIDTH);
         let count = model.tabs.len().max(1) as f32;
         let ideal = (room - TAB_SELECTED_EXTRA - TAB_GAP * (count - 1.0)) / count;
         let width = ideal.clamp(TAB_MIN_WIDTH, TAB_WIDTH);
-        self.tab_clip = Rect::new(0.0, bar.y, left + room + 10.0, bar.h);
+        self.tab_clip = Rect::new(
+            if mac_controls { left - 10.0 } else { 0.0 },
+            bar.y,
+            if mac_controls {
+                room + 20.0
+            } else {
+                left + room + 10.0
+            },
+            bar.h,
+        );
 
         let active = model
             .tabs
@@ -320,10 +334,14 @@ impl Scene {
         let new_tab_x = (x - TAB_GAP).min(left + room) + 10.0;
         self.new_tab = Rect::new(new_tab_x, bar.y + 11.0, 30.0, 30.0);
         // Tabs scrolled under the new tab button must not be clickable there.
+        let clip_left = self.tab_clip.x;
         let clip_right = self.tab_clip.right();
         self.regions.retain_mut(|region| {
-            region.rect.w = region.rect.w.min(clip_right - region.rect.x);
-            region.rect.w > 0.0 && region.rect.right() > 0.0
+            let right = region.rect.right().min(clip_right);
+            let start = region.rect.x.max(clip_left);
+            region.rect.x = start;
+            region.rect.w = right - start;
+            region.rect.w > 0.0
         });
         let new_tab = self.new_tab;
         self.add(Target::NewTab, new_tab, Role::Button, "New tab");
@@ -333,16 +351,31 @@ impl Scene {
         } else {
             "Maximize"
         };
-        for (index, (target, label)) in [
-            (Target::Minimize, "Minimize"),
-            (Target::Maximize, maximize),
-            (Target::CloseWindow, "Close window"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let rect = Rect::new(buttons_x + index as f32 * 46.0, bar.y, 46.0, bar.h);
-            self.add(target, rect, Role::Button, label);
+        if mac_controls {
+            // Native macOS top-left traffic light order: Close, Minimize, Zoom.
+            for (index, (target, label)) in [
+                (Target::CloseWindow, "Close window"),
+                (Target::Minimize, "Minimize"),
+                (Target::Maximize, maximize),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rect = Rect::new(14.0 + index as f32 * 20.0, bar.y + 15.0, 18.0, 18.0);
+                self.add(target, rect, Role::Button, label);
+            }
+        } else {
+            for (index, (target, label)) in [
+                (Target::Minimize, "Minimize"),
+                (Target::Maximize, maximize),
+                (Target::CloseWindow, "Close window"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rect = Rect::new(buttons_x + index as f32 * 46.0, bar.y, 46.0, bar.h);
+                self.add(target, rect, Role::Button, label);
+            }
         }
     }
 

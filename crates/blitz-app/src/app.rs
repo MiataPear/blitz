@@ -529,6 +529,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Occluded(occluded) => {
                 self.visible = !occluded;
+                if occluded {
+                    self.ui.trim_memory();
+                    shell.artwork.release_wallpaper(&mut shell.gpu.canvas);
+                    self.backend.reclaim_memory();
+                }
                 self.refresh();
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),

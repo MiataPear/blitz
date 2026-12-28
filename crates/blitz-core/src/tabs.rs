@@ -38,7 +38,7 @@ pub struct Tab {
     pub scroll_y: f32,
     pub state: TabState,
     pub last_active_secs: u64,
-    history: Vec<String>,
+    history: Vec<Box<str>>,
     history_index: usize,
 }
 
@@ -53,6 +53,13 @@ impl Tab {
     #[must_use]
     pub fn can_go_forward(&self) -> bool {
         self.history_index + 1 < self.history.len()
+    }
+
+    /// Release spare heap capacity on metadata buffers (called on hibernation).
+    pub fn shrink_memory(&mut self) {
+        self.url.shrink_to_fit();
+        self.title.shrink_to_fit();
+        self.history.shrink_to_fit();
     }
 }
 
@@ -165,15 +172,16 @@ impl TabManager {
         }
 
         let url_str = url.into();
+        let boxed_url: Box<str> = url_str.clone().into_boxed_str();
         self.tabs.push(Tab {
             id,
-            url: url_str.clone(),
+            url: url_str,
             title: title.into(),
             pinned: false,
             scroll_y: 0.0,
             state: initial_state,
             last_active_secs: now_secs,
-            history: vec![url_str],
+            history: vec![boxed_url],
             history_index: 0,
         });
 
@@ -193,15 +201,16 @@ impl TabManager {
         let id = TabId(self.next_id);
         self.next_id += 1;
         let url_str = url.into();
+        let boxed_url: Box<str> = url_str.clone().into_boxed_str();
         self.tabs.push(Tab {
             id,
-            url: url_str.clone(),
+            url: url_str,
             title: title.into(),
             pinned,
             scroll_y,
             state: TabState::Unloaded,
             last_active_secs: now_secs,
-            history: vec![url_str],
+            history: vec![boxed_url],
             history_index: 0,
         });
         id
@@ -254,7 +263,7 @@ impl TabManager {
         let url_str = url.into();
         if tab.url != url_str {
             tab.history.truncate(tab.history_index + 1);
-            tab.history.push(url_str.clone());
+            tab.history.push(url_str.clone().into_boxed_str());
             if tab.history.len() > MAX_TAB_HISTORY {
                 tab.history.remove(0);
             }
@@ -273,7 +282,8 @@ impl TabManager {
             return None;
         }
         tab.history_index -= 1;
-        tab.url.clone_from(&tab.history[tab.history_index]);
+        tab.url.clear();
+        tab.url.push_str(&tab.history[tab.history_index]);
         tab.scroll_y = 0.0;
         Some(tab.url.as_str())
     }
@@ -285,7 +295,8 @@ impl TabManager {
             return None;
         }
         tab.history_index += 1;
-        tab.url.clone_from(&tab.history[tab.history_index]);
+        tab.url.clear();
+        tab.url.push_str(&tab.history[tab.history_index]);
         tab.scroll_y = 0.0;
         Some(tab.url.as_str())
     }
@@ -340,10 +351,20 @@ impl TabManager {
                 && now_secs.saturating_sub(tab.last_active_secs) >= self.policy.hibernate_after_secs
             {
                 tab.state = TabState::Hibernated;
+                tab.shrink_memory();
                 hibernated.push(tab.id);
             }
         }
         hibernated
+    }
+
+    /// Shrink excess buffer capacity across all hibernated and unloaded tabs.
+    pub fn shrink_hibernated_memory(&mut self) {
+        for tab in &mut self.tabs {
+            if !tab.state.is_live() {
+                tab.shrink_memory();
+            }
+        }
     }
 
     fn demote_active_tab(&mut self, now_secs: u64) {
@@ -371,6 +392,7 @@ impl TabManager {
                 break;
             };
             self.tabs[idx].state = TabState::Hibernated;
+            self.tabs[idx].shrink_memory();
             hibernated.push(self.tabs[idx].id);
         }
         hibernated

@@ -41,8 +41,8 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            homepage: "https://servo.org".to_string(),
-            search_engine_template: "https://duckduckgo.com/?q={query}".to_string(),
+            homepage: "https://www.google.com".to_string(),
+            search_engine_template: "https://www.google.com/search?q={query}".to_string(),
             restore_session: true,
         }
     }
@@ -64,6 +64,10 @@ pub struct PerformanceConfig {
     pub max_memory_cache_mb: usize,
     /// Maximum number of entries retained in bounded in-memory caches.
     pub max_cache_entries: usize,
+    /// Maximum number of hostnames retained in the bounded DNS cache.
+    pub max_dns_cache_entries: usize,
+    /// Maximum TTL in seconds for cached DNS records.
+    pub dns_cache_max_ttl_secs: u64,
 }
 
 impl Default for PerformanceConfig {
@@ -75,6 +79,8 @@ impl Default for PerformanceConfig {
             lazy_load_tabs: true,
             max_memory_cache_mb: 64,
             max_cache_entries: 512,
+            max_dns_cache_entries: 256,
+            dns_cache_max_ttl_secs: 600,
         }
     }
 }

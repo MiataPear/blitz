@@ -68,13 +68,15 @@ impl Storage {
     }
 
     fn initialize(conn: Connection) -> Result<Self, StorageError> {
-        // Keep SQLite memory bounded (~2 MiB page cache) with WAL durability.
+        // Keep SQLite memory bounded (~2 MiB page cache, no mmap RSS bloat, 4 MiB WAL cap).
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA cache_size = -2000;
+            PRAGMA mmap_size = 0;
+            PRAGMA journal_size_limit = 4194304;
             PRAGMA temp_store = MEMORY;
             ",
         )?;
@@ -251,6 +253,13 @@ impl Storage {
             params![max_rows_i64],
         )?;
         Ok(removed)
+    }
+
+    /// Release cached SQLite heap pages back to the allocator and passively checkpoint WAL.
+    pub fn reclaim_memory(&self) -> Result<(), StorageError> {
+        self.conn
+            .execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);")?;
+        Ok(())
     }
 
     /// Replace persisted session tabs for lazy restoration on next launch.

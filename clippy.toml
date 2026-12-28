@@ -13,4 +13,7 @@ doc-valid-idents = [
     "OpenGL",
     "DirectX",
     "macOS",
+    "DoH",
+    "KiB",
+    "MiB",
 ]

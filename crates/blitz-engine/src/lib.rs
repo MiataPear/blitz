@@ -1,5 +1,6 @@
 //! Browser rendering engine abstraction isolating Blitz from Servo + SpiderMonkey internals.
 
+pub mod dns;
 pub mod servo_backend;
 
 use std::collections::HashMap;
@@ -7,6 +8,8 @@ use std::collections::HashMap;
 use blitz_config::SecurityConfig;
 use blitz_core::TabId;
 use thiserror::Error;
+
+pub use dns::{DnsError, DnsLookup, DnsRecord, DnsResolver, DnsTransport, SystemDnsTransport};
 
 /// Process-isolation strategy enforced by the engine backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +90,9 @@ pub trait WebEngine {
     /// Pump one tick of the engine event loop (maps to `Servo::spin_event_loop`).
     fn spin_event_loop(&mut self);
 
+    /// Release cached engine/network memory (e.g. DNS cache, decoded images) under memory pressure.
+    fn reclaim_memory(&mut self) {}
+
     /// Number of currently live engine WebViews.
     fn live_view_count(&self) -> usize;
 }
@@ -97,6 +103,7 @@ pub trait WebEngine {
 pub struct MockEngine {
     config: EngineConfig,
     views: HashMap<TabId, MockView>,
+    dns: DnsResolver,
 }
 
 #[derive(Debug, Clone)]
@@ -111,7 +118,19 @@ impl MockEngine {
         Self {
             config,
             views: HashMap::new(),
+            dns: DnsResolver::system(256, 600),
         }
+    }
+
+    /// Borrow the engine's bounded DNS resolver.
+    #[must_use]
+    pub const fn dns(&self) -> &DnsResolver {
+        &self.dns
+    }
+
+    /// Mutably borrow the engine's bounded DNS resolver.
+    pub const fn dns_mut(&mut self) -> &mut DnsResolver {
+        &mut self.dns
     }
 
     /// Normalize URLs according to `https_first` policy.
@@ -193,6 +212,11 @@ impl WebEngine for MockEngine {
     }
 
     fn spin_event_loop(&mut self) {}
+
+    fn reclaim_memory(&mut self) {
+        self.dns.clear();
+        self.views.shrink_to_fit();
+    }
 
     fn live_view_count(&self) -> usize {
         self.views.len()

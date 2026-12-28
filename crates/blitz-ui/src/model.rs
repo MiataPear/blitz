@@ -21,6 +21,16 @@ pub struct Protection {
     pub trackers_blocked: u32,
 }
 
+/// Platform layout for custom borderless window buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowControlsStyle {
+    /// Windows / Linux: Minimize, Maximize, Close on the top-right.
+    #[default]
+    Windows,
+    /// macOS: Close, Minimize, Zoom circular traffic lights on the top-left.
+    MacOs,
+}
+
 /// Everything the chrome needs to draw a frame.
 #[derive(Debug, Clone, Default)]
 pub struct UiModel {
@@ -34,6 +44,7 @@ pub struct UiModel {
     /// Local time as `HH:MM`.
     pub clock: String,
     pub maximized: bool,
+    pub window_controls: WindowControlsStyle,
     /// `true` once the engine draws the page area itself.
     pub engine_paints_page: bool,
 }

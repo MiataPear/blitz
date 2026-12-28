@@ -351,3 +351,33 @@ fn every_state_paints_without_a_gpu() {
         }
     }
 }
+
+#[test]
+fn mac_window_controls_sit_on_top_left_and_shift_tabs_right() {
+    let mut app = Harness::new(&[NEW_TAB_URL, "https://www.google.com"]);
+    app.model.window_controls = blitz_ui::WindowControlsStyle::MacOs;
+    app.layout();
+
+    let close = app
+        .ui
+        .scene()
+        .region(Target::CloseWindow)
+        .expect("mac close button")
+        .rect;
+    let minimize = app
+        .ui
+        .scene()
+        .region(Target::Minimize)
+        .expect("mac minimize button")
+        .rect;
+    let maximize = app
+        .ui
+        .scene()
+        .region(Target::Maximize)
+        .expect("mac maximize button")
+        .rect;
+    let first_tab = app.ui.scene().tabs[0].rect;
+
+    assert!(close.x < minimize.x && minimize.x < maximize.x);
+    assert!(maximize.right() < first_tab.x);
+}
