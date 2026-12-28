@@ -1,0 +1,16 @@
+msrv = "1.85.0"
+cognitive-complexity-threshold = 25
+too-many-arguments-threshold = 8
+doc-valid-idents = [
+    "SQLite",
+    "WebView",
+    "WebViews",
+    "SpiderMonkey",
+    "FemtoVG",
+    "AccessKit",
+    "MockEngine",
+    "GitHub",
+    "OpenGL",
+    "DirectX",
+    "macOS",
+]

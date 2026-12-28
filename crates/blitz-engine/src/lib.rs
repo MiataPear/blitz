@@ -1,0 +1,235 @@
+//! Browser rendering engine abstraction isolating Blitz from Servo + SpiderMonkey internals.
+
+pub mod servo_backend;
+
+use std::collections::HashMap;
+
+use blitz_config::SecurityConfig;
+use blitz_core::TabId;
+use thiserror::Error;
+
+/// Process-isolation strategy enforced by the engine backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsolationMode {
+    /// Separate OS-sandboxed content processes per pipeline/site (Servo `--multiprocess`).
+    MultiProcessSandboxed,
+    /// Single-process embedding mode (lower IPC overhead for local testing).
+    SingleProcess,
+}
+
+/// Engine startup settings derived from user security preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineConfig {
+    pub isolation: IsolationMode,
+    pub enable_sandbox: bool,
+    pub https_first: bool,
+}
+
+impl From<&SecurityConfig> for EngineConfig {
+    fn from(cfg: &SecurityConfig) -> Self {
+        Self {
+            isolation: if cfg.enable_multiprocess {
+                IsolationMode::MultiProcessSandboxed
+            } else {
+                IsolationMode::SingleProcess
+            },
+            enable_sandbox: cfg.enable_sandbox,
+            https_first: cfg.https_first,
+        }
+    }
+}
+
+/// Rectangular viewport region (in physical pixels) where a WebView should render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Errors returned by engine operations.
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("webview not found for tab {0:?}")]
+    UnknownTab(TabId),
+    #[error("invalid URL '{0}'")]
+    InvalidUrl(String),
+    #[error("servo backend is not enabled in this build")]
+    ServoUnavailable,
+}
+
+/// Abstract interface implemented by Servo (production) and [`MockEngine`] (fast headless dev/tests).
+pub trait WebEngine {
+    /// Human-readable engine name (e.g., `"Servo + SpiderMonkey"` or `"Blitz MockEngine"`).
+    fn backend_name(&self) -> &'static str;
+
+    /// Active process isolation policy.
+    fn isolation_mode(&self) -> IsolationMode;
+
+    /// Allocate a new rendering/JS WebView for `tab_id` and start loading `url`.
+    fn create_webview(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        viewport: ViewportRect,
+    ) -> Result<(), EngineError>;
+
+    /// Navigate an existing live WebView to `url`.
+    fn navigate(&mut self, tab_id: TabId, url: &str) -> Result<(), EngineError>;
+
+    /// Resize an existing live WebView to match updated Taffy layout bounds.
+    fn resize(&mut self, tab_id: TabId, viewport: ViewportRect) -> Result<(), EngineError>;
+
+    /// Destroy a tab's WebView (used on tab close and automatic hibernation to reclaim RAM).
+    fn destroy_webview(&mut self, tab_id: TabId);
+
+    /// Pump one tick of the engine event loop (maps to `Servo::spin_event_loop`).
+    fn spin_event_loop(&mut self);
+
+    /// Number of currently live engine WebViews.
+    fn live_view_count(&self) -> usize;
+}
+
+/// Lightweight deterministic backend used until Servo's native toolchain is enabled,
+/// and for fast headless unit/integration tests in Docker and CI.
+#[derive(Debug)]
+pub struct MockEngine {
+    config: EngineConfig,
+    views: HashMap<TabId, MockView>,
+}
+
+#[derive(Debug, Clone)]
+struct MockView {
+    url: String,
+    viewport: ViewportRect,
+}
+
+impl MockEngine {
+    #[must_use]
+    pub fn new(config: EngineConfig) -> Self {
+        Self {
+            config,
+            views: HashMap::new(),
+        }
+    }
+
+    /// Normalize URLs according to `https_first` policy.
+    pub fn normalize_url(&self, raw: &str) -> Result<String, EngineError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(EngineError::InvalidUrl(raw.to_string()));
+        }
+        if trimmed.starts_with("https://")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("about:")
+        {
+            if self.config.https_first
+                && let Some(rest) = trimmed.strip_prefix("http://")
+                && !rest.starts_with("localhost")
+                && !rest.starts_with("127.0.0.1")
+            {
+                return Ok(format!("https://{rest}"));
+            }
+            return Ok(trimmed.to_string());
+        }
+        Ok(format!("https://{trimmed}"))
+    }
+
+    /// Inspect current URL loaded in a mock WebView.
+    #[must_use]
+    pub fn current_url(&self, tab_id: TabId) -> Option<&str> {
+        self.views.get(&tab_id).map(|v| v.url.as_str())
+    }
+}
+
+impl WebEngine for MockEngine {
+    fn backend_name(&self) -> &'static str {
+        "Blitz MockEngine (Servo-compatible trait boundary)"
+    }
+
+    fn isolation_mode(&self) -> IsolationMode {
+        self.config.isolation
+    }
+
+    fn create_webview(
+        &mut self,
+        tab_id: TabId,
+        url: &str,
+        viewport: ViewportRect,
+    ) -> Result<(), EngineError> {
+        let normalized = self.normalize_url(url)?;
+        self.views.insert(
+            tab_id,
+            MockView {
+                url: normalized,
+                viewport,
+            },
+        );
+        Ok(())
+    }
+
+    fn navigate(&mut self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        let normalized = self.normalize_url(url)?;
+        let view = self
+            .views
+            .get_mut(&tab_id)
+            .ok_or(EngineError::UnknownTab(tab_id))?;
+        view.url = normalized;
+        Ok(())
+    }
+
+    fn resize(&mut self, tab_id: TabId, viewport: ViewportRect) -> Result<(), EngineError> {
+        let view = self
+            .views
+            .get_mut(&tab_id)
+            .ok_or(EngineError::UnknownTab(tab_id))?;
+        view.viewport = viewport;
+        Ok(())
+    }
+
+    fn destroy_webview(&mut self, tab_id: TabId) {
+        self.views.remove(&tab_id);
+    }
+
+    fn spin_event_loop(&mut self) {}
+
+    fn live_view_count(&self) -> usize {
+        self.views.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mock_engine_lifecycle_and_https_upgrade() {
+        let cfg = EngineConfig {
+            isolation: IsolationMode::MultiProcessSandboxed,
+            enable_sandbox: true,
+            https_first: true,
+        };
+        let mut engine = MockEngine::new(cfg);
+        let vp = ViewportRect {
+            x: 0,
+            y: 80,
+            width: 1280,
+            height: 720,
+        };
+
+        engine
+            .create_webview(TabId(1), "http://example.com", vp)
+            .expect("create webview");
+        assert_eq!(engine.live_view_count(), 1);
+        assert_eq!(engine.current_url(TabId(1)), Some("https://example.com"));
+
+        engine
+            .navigate(TabId(1), "http://localhost:8080")
+            .expect("navigate localhost");
+        assert_eq!(engine.current_url(TabId(1)), Some("http://localhost:8080"));
+
+        engine.destroy_webview(TabId(1));
+        assert_eq!(engine.live_view_count(), 0);
+    }
+}

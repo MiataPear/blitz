@@ -1,0 +1,747 @@
+//! Unified Core Backend controller facade for Blitz.
+//!
+//! UI layers (e.g. a future `blitz-ui` / `blitz-app` built from Figma designs) interact
+//! exclusively with [`BrowserController`] by dispatching [`BrowserCommand`]s and reading
+//! immutable [`BrowserSnapshot`] state without coupling to SQLite, hibernation rules,
+//! or Servo engine internals.
+
+use blitz_config::BlitzConfig;
+use blitz_core::{BoundedCache, TabId, TabManager, TabPolicy, TabState};
+use blitz_engine::{EngineError, IsolationMode, ViewportRect, WebEngine};
+use blitz_storage::{Bookmark, HistoryEntry, SavedSessionTab, Storage, StorageError};
+use thiserror::Error;
+
+/// Errors emitted by backend controller commands.
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("engine error: {0}")]
+    Engine(#[from] EngineError),
+    #[error("tab {0:?} does not exist")]
+    UnknownTab(TabId),
+}
+
+/// Commands sent from a UI shell (or CLI test harness) to the Blitz core backend.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrowserCommand {
+    /// Open a new tab; when `activate` is `false` and lazy loading is enabled, no WebView is allocated yet.
+    OpenTab {
+        url: String,
+        title: Option<String>,
+        activate: bool,
+    },
+    /// Close a tab and tear down its WebView if live.
+    CloseTab(TabId),
+    /// Focus/activate a tab, hydrating it if unloaded or hibernated.
+    ActivateTab(TabId),
+    /// Navigate a tab using a raw omnibox input (URL or search query).
+    Navigate { tab_id: TabId, input: String },
+    /// Navigate one step backward in a tab's navigation stack.
+    GoBack(TabId),
+    /// Navigate one step forward in a tab's navigation stack.
+    GoForward(TabId),
+    /// Reload the active URL in a tab (hydrating it if needed).
+    Reload(TabId),
+    /// Pin or unpin a tab (pinned tabs are exempt from automatic hibernation).
+    SetPinned { tab_id: TabId, pinned: bool },
+    /// Update a tab's vertical scroll offset for hibernation/session restoration.
+    SetScrollY { tab_id: TabId, scroll_y: f32 },
+    /// Update the logical/physical viewport size reported by the UI layout engine.
+    ResizeViewport(ViewportRect),
+    /// Add a bookmark if absent, or remove it if already bookmarked.
+    ToggleBookmark {
+        url: String,
+        title: String,
+        folder: String,
+    },
+    /// Run an idle sweep to hibernate inactive background tabs and reclaim engine RAM.
+    TickHibernation,
+    /// Persist open tabs to SQLite for lazy startup restore.
+    SaveSession,
+}
+
+/// Domain events returned after dispatching a [`BrowserCommand`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrowserEvent {
+    TabOpened(TabId),
+    TabClosed(TabId),
+    TabActivated {
+        tab_id: TabId,
+        restored_scroll_y: f32,
+        hydrated: bool,
+    },
+    Navigated {
+        tab_id: TabId,
+        url: String,
+    },
+    TabsHibernated(Vec<TabId>),
+    BookmarkToggled {
+        url: String,
+        bookmarked: bool,
+    },
+    SessionSaved {
+        tab_count: usize,
+    },
+}
+
+/// Read-only view of a single tab exposed to the UI layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabSnapshot {
+    pub id: TabId,
+    pub url: String,
+    pub title: String,
+    pub state: TabState,
+    pub pinned: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
+/// Read-only snapshot of the entire backend state for UI rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowserSnapshot {
+    pub tabs: Vec<TabSnapshot>,
+    pub active_tab: Option<TabId>,
+    pub active_url: String,
+    pub live_tab_count: usize,
+    pub live_webview_count: usize,
+    pub engine_backend: &'static str,
+    pub isolation_mode: IsolationMode,
+    pub cache_entries: usize,
+    pub cache_bytes: usize,
+    pub cache_max_bytes: usize,
+}
+
+/// Core backend orchestrator combining configuration, SQLite persistence,
+/// tab hibernation, bounded memory caching, and the `WebEngine` boundary.
+#[derive(Debug)]
+pub struct BrowserController<E: WebEngine> {
+    config: BlitzConfig,
+    storage: Storage,
+    tabs: TabManager,
+    cache: BoundedCache<String, Vec<u8>>,
+    engine: E,
+    viewport: ViewportRect,
+}
+
+impl<E: WebEngine> BrowserController<E> {
+    /// Construct a new [`BrowserController`] backed by `config`, `storage`, and `engine`.
+    #[must_use]
+    pub fn new(config: BlitzConfig, storage: Storage, engine: E) -> Self {
+        let viewport = ViewportRect {
+            x: 0,
+            y: 0,
+            width: config.ui.window_width,
+            height: config.ui.window_height,
+        };
+        let tabs = TabManager::new(TabPolicy::from(&config.performance));
+        let cache = BoundedCache::new(
+            config.performance.max_cache_entries,
+            config.max_memory_cache_bytes(),
+        );
+        Self {
+            config,
+            storage,
+            tabs,
+            cache,
+            engine,
+            viewport,
+        }
+    }
+
+    /// Borrow active configuration.
+    #[must_use]
+    pub const fn config(&self) -> &BlitzConfig {
+        &self.config
+    }
+
+    /// Restore previously saved session tabs lazily from SQLite (zero WebViews until focused).
+    ///
+    /// Activates the first restored tab automatically if any tabs were persisted.
+    pub fn restore_session(&mut self, now_secs: u64) -> Result<usize, RuntimeError> {
+        if !self.config.general.restore_session {
+            return Ok(0);
+        }
+        let saved = self.storage.load_session_tabs()?;
+        if saved.is_empty() {
+            return Ok(0);
+        }
+        let mut first_id = None;
+        for tab in &saved {
+            let id = self.tabs.restore_lazy_tab(
+                &tab.url,
+                &tab.title,
+                tab.pinned,
+                tab.scroll_y,
+                now_secs,
+            );
+            if first_id.is_none() {
+                first_id = Some(id);
+            }
+        }
+        if let Some(id) = first_id {
+            let _ = self.dispatch(BrowserCommand::ActivateTab(id), now_secs)?;
+        }
+        Ok(saved.len())
+    }
+
+    /// Dispatch a [`BrowserCommand`] from the UI or host loop.
+    pub fn dispatch(
+        &mut self,
+        command: BrowserCommand,
+        now_secs: u64,
+    ) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        match command {
+            BrowserCommand::OpenTab {
+                url,
+                title,
+                activate,
+            } => self.handle_open_tab(&url, title, activate, now_secs),
+            BrowserCommand::CloseTab(id) => self.handle_close_tab(id, now_secs),
+            BrowserCommand::ActivateTab(id) => self.handle_activate_tab(id, now_secs),
+            BrowserCommand::Navigate { tab_id, input } => {
+                self.handle_navigate(tab_id, &input, now_secs)
+            }
+            BrowserCommand::GoBack(id) => self.handle_history_step(id, true, now_secs),
+            BrowserCommand::GoForward(id) => self.handle_history_step(id, false, now_secs),
+            BrowserCommand::Reload(id) => self.handle_reload(id),
+            BrowserCommand::SetPinned { tab_id, pinned } => {
+                if !self.tabs.set_pinned(tab_id, pinned) {
+                    return Err(RuntimeError::UnknownTab(tab_id));
+                }
+                Ok(Vec::new())
+            }
+            BrowserCommand::SetScrollY { tab_id, scroll_y } => {
+                if !self.tabs.set_scroll_y(tab_id, scroll_y) {
+                    return Err(RuntimeError::UnknownTab(tab_id));
+                }
+                Ok(Vec::new())
+            }
+            BrowserCommand::ResizeViewport(rect) => {
+                self.viewport = rect;
+                if let Some(active) = self.tabs.active_tab_id() {
+                    let _ = self.engine.resize(active, rect);
+                }
+                Ok(Vec::new())
+            }
+            BrowserCommand::ToggleBookmark { url, title, folder } => {
+                self.handle_toggle_bookmark(&url, &title, &folder, now_secs)
+            }
+            BrowserCommand::TickHibernation => Ok(self.handle_hibernation_tick(now_secs)),
+            BrowserCommand::SaveSession => self.handle_save_session(),
+        }
+    }
+
+    /// Pump the underlying rendering engine event loop.
+    pub fn spin_engine(&mut self) {
+        self.engine.spin_event_loop();
+    }
+
+    /// Build a UI-ready immutable snapshot of current backend state.
+    #[must_use]
+    pub fn snapshot(&self) -> BrowserSnapshot {
+        let tabs = self
+            .tabs
+            .tabs()
+            .iter()
+            .map(|t| TabSnapshot {
+                id: t.id,
+                url: t.url.clone(),
+                title: t.title.clone(),
+                state: t.state,
+                pinned: t.pinned,
+                can_go_back: t.can_go_back(),
+                can_go_forward: t.can_go_forward(),
+            })
+            .collect();
+        let active_url = self
+            .tabs
+            .active_tab()
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+
+        BrowserSnapshot {
+            tabs,
+            active_tab: self.tabs.active_tab_id(),
+            active_url,
+            live_tab_count: self.tabs.live_tab_count(),
+            live_webview_count: self.engine.live_view_count(),
+            engine_backend: self.engine.backend_name(),
+            isolation_mode: self.engine.isolation_mode(),
+            cache_entries: self.cache.len(),
+            cache_bytes: self.cache.total_bytes(),
+            cache_max_bytes: self.cache.max_bytes(),
+        }
+    }
+
+    /// Store an asset (e.g. favicon or thumbnail bytes) inside the bounded memory cache.
+    pub fn cache_put(&mut self, key: impl Into<String>, value: Vec<u8>) -> bool {
+        self.cache.insert(key.into(), value)
+    }
+
+    /// Fetch a cached asset by key, updating LRU recency.
+    pub fn cache_get(&mut self, key: &str) -> Option<&[u8]> {
+        self.cache.get(&key.to_string()).map(Vec::as_slice)
+    }
+
+    /// List all persisted bookmarks from SQLite.
+    pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>, RuntimeError> {
+        Ok(self.storage.list_bookmarks()?)
+    }
+
+    /// Search persisted browsing history in SQLite.
+    pub fn search_history(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, RuntimeError> {
+        Ok(self.storage.search_history(query, limit)?)
+    }
+
+    /// Fetch most recent browsing history entries from SQLite.
+    pub fn recent_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, RuntimeError> {
+        Ok(self.storage.recent_history(limit)?)
+    }
+
+    /// Resolve omnibox text into either a normalized URL or a configured search-engine URL.
+    #[must_use]
+    pub fn resolve_omnibox_input(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return self.config.general.homepage.clone();
+        }
+
+        let looks_like_url = trimmed.starts_with("https://")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("about:")
+            || (!trimmed.contains(char::is_whitespace) && trimmed.contains('.'));
+
+        if looks_like_url {
+            if trimmed.starts_with("https://")
+                || trimmed.starts_with("http://")
+                || trimmed.starts_with("about:")
+            {
+                if self.config.security.https_first
+                    && let Some(rest) = trimmed.strip_prefix("http://")
+                    && !rest.starts_with("localhost")
+                    && !rest.starts_with("127.0.0.1")
+                {
+                    return format!("https://{rest}");
+                }
+                return trimmed.to_string();
+            }
+            return format!("https://{trimmed}");
+        }
+
+        let encoded = trimmed.replace(' ', "+");
+        self.config
+            .general
+            .search_engine_template
+            .replace("{query}", &encoded)
+    }
+
+    fn handle_open_tab(
+        &mut self,
+        raw_url: &str,
+        title: Option<String>,
+        activate: bool,
+        now_secs: u64,
+    ) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        let resolved = self.resolve_omnibox_input(raw_url);
+        let tab_title = title.unwrap_or_else(|| derive_title_from_url(&resolved));
+        let (tab_id, evicted) = self
+            .tabs
+            .open_tab(&resolved, &tab_title, activate, now_secs);
+
+        let mut events = vec![BrowserEvent::TabOpened(tab_id)];
+        if !evicted.is_empty() {
+            for evicted_id in &evicted {
+                self.engine.destroy_webview(*evicted_id);
+            }
+            events.push(BrowserEvent::TabsHibernated(evicted));
+        }
+
+        if activate {
+            self.engine
+                .create_webview(tab_id, &resolved, self.viewport)?;
+            self.storage
+                .record_visit(&resolved, &tab_title, unix_i64(now_secs))?;
+            events.push(BrowserEvent::TabActivated {
+                tab_id,
+                restored_scroll_y: 0.0,
+                hydrated: true,
+            });
+        }
+
+        Ok(events)
+    }
+
+    fn handle_close_tab(
+        &mut self,
+        id: TabId,
+        now_secs: u64,
+    ) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        if self.tabs.tab(id).is_none() {
+            return Err(RuntimeError::UnknownTab(id));
+        }
+        self.engine.destroy_webview(id);
+        let mut events = vec![BrowserEvent::TabClosed(id)];
+
+        if let Some(next) = self.tabs.close_tab(id, now_secs) {
+            if !next.hibernated_tabs.is_empty() {
+                for evicted_id in &next.hibernated_tabs {
+                    self.engine.destroy_webview(*evicted_id);
+                }
+                events.push(BrowserEvent::TabsHibernated(next.hibernated_tabs));
+            }
+            if next.needs_engine_load
+                && let Some(tab) = self.tabs.tab(next.tab_id)
+            {
+                let url = tab.url.clone();
+                self.engine
+                    .create_webview(next.tab_id, &url, self.viewport)?;
+            }
+            events.push(BrowserEvent::TabActivated {
+                tab_id: next.tab_id,
+                restored_scroll_y: next.restored_scroll_y,
+                hydrated: next.needs_engine_load,
+            });
+        }
+        Ok(events)
+    }
+
+    fn handle_activate_tab(
+        &mut self,
+        id: TabId,
+        now_secs: u64,
+    ) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        let activation = self
+            .tabs
+            .activate_tab(id, now_secs)
+            .ok_or(RuntimeError::UnknownTab(id))?;
+        let mut events = Vec::new();
+
+        if !activation.hibernated_tabs.is_empty() {
+            for evicted_id in &activation.hibernated_tabs {
+                self.engine.destroy_webview(*evicted_id);
+            }
+            events.push(BrowserEvent::TabsHibernated(activation.hibernated_tabs));
+        }
+
+        if activation.needs_engine_load
+            && let Some(tab) = self.tabs.tab(id)
+        {
+            let url = tab.url.clone();
+            let title = tab.title.clone();
+            self.engine.create_webview(id, &url, self.viewport)?;
+            self.storage
+                .record_visit(&url, &title, unix_i64(now_secs))?;
+        }
+
+        events.push(BrowserEvent::TabActivated {
+            tab_id: id,
+            restored_scroll_y: activation.restored_scroll_y,
+            hydrated: activation.needs_engine_load,
+        });
+        Ok(events)
+    }
+
+    fn handle_navigate(
+        &mut self,
+        tab_id: TabId,
+        input: &str,
+        now_secs: u64,
+    ) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        let Some(tab_state) = self.tabs.tab(tab_id).map(|t| t.state) else {
+            return Err(RuntimeError::UnknownTab(tab_id));
+        };
+        let resolved = self.resolve_omnibox_input(input);
+        let title = derive_title_from_url(&resolved);
+
+        self.tabs.navigate(tab_id, &resolved, &title);
+        if tab_state.is_live() {
+            self.engine.navigate(tab_id, &resolved)?;
+        } else {
+            self.engine
+                .create_webview(tab_id, &resolved, self.viewport)?;
+        }
+        self.storage
+            .record_visit(&resolved, &title, unix_i64(now_secs))?;
+
+        Ok(vec![BrowserEvent::Navigated {
+            tab_id,
+            url: resolved,
+        }])
+    }
+
+    fn handle_history_step(
+        &mut self,
+        tab_id: TabId,
+        back: bool,
+        now_secs: u64,
+    ) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        if self.tabs.tab(tab_id).is_none() {
+            return Err(RuntimeError::UnknownTab(tab_id));
+        }
+        let target = if back {
+            self.tabs.go_back(tab_id).map(str::to_owned)
+        } else {
+            self.tabs.go_forward(tab_id).map(str::to_owned)
+        };
+
+        let Some(url) = target else {
+            return Ok(Vec::new());
+        };
+        let title = derive_title_from_url(&url);
+        self.engine.navigate(tab_id, &url)?;
+        self.storage
+            .record_visit(&url, &title, unix_i64(now_secs))?;
+
+        Ok(vec![BrowserEvent::Navigated { tab_id, url }])
+    }
+
+    fn handle_reload(&mut self, tab_id: TabId) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        let Some(tab) = self.tabs.tab(tab_id) else {
+            return Err(RuntimeError::UnknownTab(tab_id));
+        };
+        let url = tab.url.clone();
+        if tab.state.is_live() {
+            self.engine.navigate(tab_id, &url)?;
+        } else {
+            self.engine.create_webview(tab_id, &url, self.viewport)?;
+        }
+        Ok(vec![BrowserEvent::Navigated { tab_id, url }])
+    }
+
+    fn handle_toggle_bookmark(
+        &mut self,
+        url: &str,
+        title: &str,
+        folder: &str,
+        now_secs: u64,
+    ) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        let removed = self.storage.remove_bookmark(url)?;
+        let bookmarked = if removed {
+            false
+        } else {
+            self.storage
+                .upsert_bookmark(url, title, folder, unix_i64(now_secs))?;
+            true
+        };
+        Ok(vec![BrowserEvent::BookmarkToggled {
+            url: url.to_string(),
+            bookmarked,
+        }])
+    }
+
+    fn handle_hibernation_tick(&mut self, now_secs: u64) -> Vec<BrowserEvent> {
+        let hibernated = self.tabs.hibernate_idle_tabs(now_secs);
+        if hibernated.is_empty() {
+            return Vec::new();
+        }
+        for tab_id in &hibernated {
+            self.engine.destroy_webview(*tab_id);
+        }
+        vec![BrowserEvent::TabsHibernated(hibernated)]
+    }
+
+    fn handle_save_session(&mut self) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        let saved: Vec<SavedSessionTab> = self
+            .tabs
+            .tabs()
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| SavedSessionTab {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                pinned: tab.pinned,
+                scroll_y: tab.scroll_y,
+                position: i64::try_from(idx).unwrap_or(i64::MAX),
+            })
+            .collect();
+        let tab_count = saved.len();
+        self.storage.save_session_tabs(&saved)?;
+        Ok(vec![BrowserEvent::SessionSaved { tab_count }])
+    }
+}
+
+fn unix_i64(secs: u64) -> i64 {
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+fn derive_title_from_url(url: &str) -> String {
+    url.strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .filter(|host| !host.is_empty())
+        .unwrap_or(url)
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use blitz_engine::{EngineConfig, MockEngine};
+
+    use super::*;
+
+    fn test_controller() -> BrowserController<MockEngine> {
+        let mut config = BlitzConfig::default();
+        config.performance.hibernate_after_secs = 60;
+        config.performance.max_live_tabs = 2;
+        let storage = Storage::open_in_memory().expect("in-memory sqlite");
+        let engine = MockEngine::new(EngineConfig::from(&config.security));
+        BrowserController::new(config, storage, engine)
+    }
+
+    #[test]
+    fn end_to_end_navigation_history_bookmarks_and_hibernation() {
+        let mut ctrl = test_controller();
+
+        // Open active tab and lazy background tab.
+        ctrl.dispatch(
+            BrowserCommand::OpenTab {
+                url: "servo.org".to_string(),
+                title: Some("Servo".to_string()),
+                activate: true,
+            },
+            10,
+        )
+        .expect("open active tab");
+
+        ctrl.dispatch(
+            BrowserCommand::OpenTab {
+                url: "rust-lang.org".to_string(),
+                title: Some("Rust".to_string()),
+                activate: false,
+            },
+            11,
+        )
+        .expect("open lazy tab");
+
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.tabs.len(), 2);
+        assert_eq!(snap.live_tab_count, 1);
+        assert_eq!(snap.live_webview_count, 1);
+        assert_eq!(snap.active_url, "https://servo.org");
+
+        // Omnibox search query resolves via configured search engine template.
+        let active_id = snap.active_tab.expect("active tab");
+        ctrl.dispatch(
+            BrowserCommand::Navigate {
+                tab_id: active_id,
+                input: "servo rust browser".to_string(),
+            },
+            15,
+        )
+        .expect("search query");
+        assert_eq!(
+            ctrl.snapshot().active_url,
+            "https://duckduckgo.com/?q=servo+rust+browser"
+        );
+
+        // Back / forward navigation works and updates engine.
+        ctrl.dispatch(BrowserCommand::GoBack(active_id), 20)
+            .expect("go back");
+        assert_eq!(ctrl.snapshot().active_url, "https://servo.org");
+        assert!(ctrl.snapshot().tabs[0].can_go_forward);
+
+        // Toggle bookmark on and off in SQLite.
+        let added = ctrl
+            .dispatch(
+                BrowserCommand::ToggleBookmark {
+                    url: "https://servo.org".to_string(),
+                    title: "Servo".to_string(),
+                    folder: "engines".to_string(),
+                },
+                25,
+            )
+            .expect("add bookmark");
+        assert_eq!(
+            added,
+            vec![BrowserEvent::BookmarkToggled {
+                url: "https://servo.org".to_string(),
+                bookmarked: true,
+            }]
+        );
+        assert_eq!(ctrl.list_bookmarks().expect("list").len(), 1);
+
+        // Activate lazy tab, record scroll on first tab, then trigger idle hibernation.
+        let second_id = ctrl.snapshot().tabs[1].id;
+        ctrl.dispatch(
+            BrowserCommand::SetScrollY {
+                tab_id: active_id,
+                scroll_y: 320.0,
+            },
+            28,
+        )
+        .expect("save scroll");
+        ctrl.dispatch(BrowserCommand::ActivateTab(second_id), 30)
+            .expect("activate second tab");
+        assert_eq!(ctrl.snapshot().live_webview_count, 2);
+
+        let events = ctrl
+            .dispatch(BrowserCommand::TickHibernation, 200)
+            .expect("hibernate idle tabs");
+        assert_eq!(events, vec![BrowserEvent::TabsHibernated(vec![active_id])]);
+        assert_eq!(ctrl.snapshot().live_webview_count, 1);
+
+        // Re-activating hibernated tab restores WebView + saved scroll offset.
+        let restored = ctrl
+            .dispatch(BrowserCommand::ActivateTab(active_id), 210)
+            .expect("reactivate tab");
+        assert_eq!(
+            restored,
+            vec![BrowserEvent::TabActivated {
+                tab_id: active_id,
+                restored_scroll_y: 320.0,
+                hydrated: true,
+            }]
+        );
+        assert_eq!(ctrl.snapshot().live_webview_count, 2);
+    }
+
+    #[test]
+    fn saves_and_lazily_restores_session_across_restarts() {
+        let mut ctrl = test_controller();
+        ctrl.dispatch(
+            BrowserCommand::OpenTab {
+                url: "https://servo.org".to_string(),
+                title: Some("Servo".to_string()),
+                activate: true,
+            },
+            10,
+        )
+        .expect("open 1");
+        ctrl.dispatch(
+            BrowserCommand::OpenTab {
+                url: "https://github.com/MiataPear/blitz".to_string(),
+                title: Some("Blitz Repo".to_string()),
+                activate: false,
+            },
+            11,
+        )
+        .expect("open 2");
+        ctrl.dispatch(BrowserCommand::SaveSession, 12)
+            .expect("save session");
+
+        // Verify saved tabs from the same SQLite database restore lazily.
+        let saved = ctrl.storage.load_session_tabs().expect("load saved");
+        assert_eq!(saved.len(), 2);
+
+        let mut storage2 = Storage::open_in_memory().expect("fresh db");
+        storage2.save_session_tabs(&saved).expect("seed db");
+        let cfg = BlitzConfig::default();
+        let engine = MockEngine::new(EngineConfig::from(&cfg.security));
+        let mut ctrl2 = BrowserController::new(cfg, storage2, engine);
+
+        let count = ctrl2.restore_session(50).expect("restore session");
+        assert_eq!(count, 2);
+        let snap = ctrl2.snapshot();
+        assert_eq!(snap.tabs.len(), 2);
+        assert_eq!(snap.live_tab_count, 1);
+        assert_eq!(snap.tabs[0].state, TabState::Active);
+        assert_eq!(snap.tabs[1].state, TabState::Unloaded);
+    }
+}

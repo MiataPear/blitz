@@ -1,2 +1,42 @@
-# blitz
-A modern desktop web browser built for speed, simplicity, and productivity.
+# Blitz
+
+A modern desktop web browser built in Rust for speed, simplicity, and productivity—without Electron or Chromium.
+
+## Architecture Split
+
+- **Core Backend (this workspace):** `blitz-config`, `blitz-storage`, `blitz-core`, `blitz-engine` (Servo + SpiderMonkey boundary), and `blitz-runtime` (`BrowserController` facade).
+- **Native UI (separate UI branch):** Consumes `blitz-runtime` (`BrowserCommand` / `BrowserSnapshot`) to render custom chrome with `Winit`, `FemtoVG`, `Taffy`, `Cosmic Text`, and `AccessKit`.
+
+## Engineering Priorities
+
+- Minimal RAM and CPU consumption with minimal dependencies
+- Automatic tab hibernation and lazy tab loading
+- Bounded memory caches (strict entry + byte caps) and 2 MiB SQLite WAL cache
+- Security and process isolation (`IsolationMode::MultiProcessSandboxed`)
+- Windows-first CI and delivery with full cross-platform support (macOS & Linux)
+
+## Quick Start
+
+### Option A: Test on macOS using Docker (no local Rust required)
+
+```bash
+# Run all workspace unit/integration tests + headless smoke check
+docker compose run --rm test
+
+# Run rustfmt and strict clippy (-D warnings)
+docker compose run --rm lint
+
+# Run DHAT heap profiling smoke test (generates dhat-heap.json)
+docker compose run --rm dhat
+```
+
+### Option B: Native Local Build (macOS / Windows / Linux)
+
+Install Rust via [rustup](https://rustup.rs/), then:
+
+```bash
+cargo test --workspace
+cargo run -p blitz-runtime -- --smoke
+```
+
+See [docs/architecture.md](docs/architecture.md) for crate boundaries, the UI integration contract, and profiling workflows.

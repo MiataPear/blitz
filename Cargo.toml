@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/blitz-config",
+    "crates/blitz-storage",
+    "crates/blitz-core",
+    "crates/blitz-engine",
+    "crates/blitz-runtime",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MPL-2.0"
+repository = "https://github.com/MiataPear/blitz"
+description = "Core backend for Blitz — a fast, low-memory Rust + Servo desktop browser."
+
+[workspace.dependencies]
+# Core & Serialization
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+thiserror = "2"
+
+# Storage
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+# Profiling
+dhat = "0.3"
+
+# Internal Workspace Crates
+blitz-config = { path = "crates/blitz-config" }
+blitz-storage = { path = "crates/blitz-storage" }
+blitz-core = { path = "crates/blitz-core" }
+blitz-engine = { path = "crates/blitz-engine" }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"

@@ -1,0 +1,28 @@
+[package]
+name = "blitz-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+dhat-heap = ["dep:dhat"]
+servo-backend = ["blitz-engine/servo-backend"]
+
+[[bin]]
+name = "blitz-backend"
+path = "src/main.rs"
+
+[dependencies]
+blitz-config.workspace = true
+blitz-core.workspace = true
+blitz-engine.workspace = true
+blitz-storage.workspace = true
+dhat = { workspace = true, optional = true }
+thiserror.workspace = true
