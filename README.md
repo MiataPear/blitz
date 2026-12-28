@@ -40,3 +40,11 @@ cargo run -p blitz-runtime -- --smoke
 ```
 
 See [docs/architecture.md](docs/architecture.md) for crate boundaries, the UI integration contract, and profiling workflows.
+
+## Cross-Platform Releases
+
+[.github/workflows/release.yml](.github/workflows/release.yml) builds release archives and `SHA256SUMS.txt` for **Windows (`x86_64`)**, **macOS (`arm64` + `x86_64`)**, and **Linux (`x86_64` + `arm64`)**:
+
+- **Publish a GitHub Release:** push a version tag (e.g., `git tag v0.1.0 && git push origin v0.1.0`).
+- **Dry-run build without tagging:** trigger the **Release** workflow manually via GitHub Actions (**Run workflow**) to download all 5 platform archives from the `blitz-release-bundle` artifact.
+
