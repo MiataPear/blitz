@@ -16,9 +16,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Once the UI branch merges `crates/blitz-app`, switch these two values to `blitz-app` / `blitz`.
-  RELEASE_PACKAGE: blitz-runtime
-  RELEASE_BIN: blitz-backend
+  RELEASE_PACKAGE: blitz-app
+  RELEASE_BIN: blitz
 
 jobs:
   build:
