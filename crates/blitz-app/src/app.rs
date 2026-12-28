@@ -1,6 +1,9 @@
-//! Window event loop: translates winit events for the interface and runs what it asks for.
+//! Window event loop: translates winit events for the interface and live web engine,
+//! and composites Servo web pages beneath Blitz's native FemtoVG chrome.
 
 use std::error::Error;
+#[cfg(feature = "servo-backend")]
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use accesskit::{Action, ActionRequest};
@@ -14,6 +17,8 @@ use blitz_ui::{
 use chrono::Timelike;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+#[cfg(feature = "servo-backend")]
+use winit::event::MouseScrollDelta;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -21,21 +26,45 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 use crate::backend::Backend;
 use crate::gl::Gpu;
+#[cfg(feature = "servo-backend")]
+use crate::input;
 
-/// Width of the invisible resize border, since the window draws its own frame.
+/// Width of the invisible resize border on non-macOS borderless windows.
 const RESIZE_BORDER: f32 = 5.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
+/// Frame interval while an active web page is running CSS/RAF animations (~60 fps).
+#[cfg(feature = "servo-backend")]
+const ENGINE_ANIMATION_FRAME: Duration = Duration::from_millis(16);
 
 /// Messages delivered to the event loop from other threads.
 #[derive(Debug)]
 pub enum UserEvent {
     Access(accesskit_winit::Event),
+    #[cfg(feature = "servo-backend")]
+    ServoWake,
+    #[cfg(feature = "servo-backend")]
+    ServoRedraw,
 }
 
 impl From<accesskit_winit::Event> for UserEvent {
     fn from(event: accesskit_winit::Event) -> Self {
         Self::Access(event)
+    }
+}
+
+#[cfg(feature = "servo-backend")]
+#[derive(Clone)]
+struct ServoWaker(EventLoopProxy<UserEvent>);
+
+#[cfg(feature = "servo-backend")]
+impl blitz_runtime::blitz_engine::servo::EventLoopWaker for ServoWaker {
+    fn clone_box(&self) -> Box<dyn blitz_runtime::blitz_engine::servo::EventLoopWaker> {
+        Box::new(Self(self.0.clone()))
+    }
+
+    fn wake(&self) {
+        let _ = self.0.send_event(UserEvent::ServoWake);
     }
 }
 
@@ -62,6 +91,7 @@ pub struct App {
     clipboard: Option<arboard::Clipboard>,
     modifiers: ModifiersState,
     pointer: (f32, f32),
+    pointer_in_page: bool,
     clicks: Option<Clicks>,
     last_frame: Instant,
     next_minute: Instant,
@@ -70,6 +100,10 @@ pub struct App {
     error: Option<Box<dyn Error>>,
     #[cfg(feature = "capture")]
     pub capture: Option<crate::capture::Capture>,
+    #[cfg(feature = "capture")]
+    live_capture_ready: Option<Instant>,
+    #[cfg(feature = "capture")]
+    live_capture_deadline: Option<Instant>,
 }
 
 impl App {
@@ -83,6 +117,7 @@ impl App {
             clipboard: None,
             modifiers: ModifiersState::empty(),
             pointer: (-1.0, -1.0),
+            pointer_in_page: false,
             clicks: None,
             last_frame: now,
             next_minute: now,
@@ -91,6 +126,10 @@ impl App {
             error: None,
             #[cfg(feature = "capture")]
             capture: None,
+            #[cfg(feature = "capture")]
+            live_capture_ready: None,
+            #[cfg(feature = "capture")]
+            live_capture_deadline: None,
         };
         app.tick_minute(now);
         app
@@ -107,6 +146,15 @@ impl App {
             .map_or(1.0, |s| s.window.scale_factor() as f32)
     }
 
+    #[cfg(feature = "servo-backend")]
+    fn is_static_capture(&self) -> bool {
+        #[cfg(feature = "capture")]
+        if let Some(capture) = &self.capture {
+            return capture.is_static_screenshot();
+        }
+        false
+    }
+
     /// Once a minute: update the clock and let the backend hibernate idle tabs.
     fn tick_minute(&mut self, now: Instant) {
         let time = chrono::Local::now();
@@ -114,6 +162,45 @@ impl App {
         let left = 60 - u64::from(time.second().min(59));
         self.next_minute = now + Duration::from_secs(left);
         self.backend.dispatch(BrowserCommand::TickHibernation);
+    }
+
+    /// Pump Servo and refresh chrome / request redraw when page state or frames update.
+    fn sync_engine(&mut self) {
+        let sync = self.backend.spin_and_sync();
+        if sync.ui_changed {
+            self.refresh();
+        } else {
+            if sync.cursor.is_some() {
+                self.update_cursor();
+            }
+            if sync.frame_ready
+                && let Some(shell) = &self.shell
+            {
+                shell.window.request_redraw();
+            }
+        }
+    }
+
+    fn update_cursor(&self) {
+        let Some(shell) = &self.shell else {
+            return;
+        };
+        let cursor = match self.resize_direction() {
+            Some(direction) => direction.into(),
+            None if self.ui.wants_text_cursor() => CursorIcon::Text,
+            None if self.pointer_in_page => {
+                #[cfg(feature = "servo-backend")]
+                {
+                    input::map_page_cursor(self.backend.page_cursor())
+                }
+                #[cfg(not(feature = "servo-backend"))]
+                {
+                    CursorIcon::Default
+                }
+            }
+            None => CursorIcon::Default,
+        };
+        shell.window.set_cursor(cursor);
     }
 
     /// Lay out again, tell the engine and screen readers what moved, and schedule a repaint.
@@ -134,12 +221,6 @@ impl App {
         shell
             .access
             .update_if_active(|| access_tree(ui, model, f64::from(scale)));
-        let cursor = if self.ui.wants_text_cursor() {
-            CursorIcon::Text
-        } else {
-            CursorIcon::Default
-        };
-        shell.window.set_cursor(cursor);
         shell.window.request_redraw();
 
         let page = self.ui.scene().page;
@@ -155,6 +236,7 @@ impl App {
             self.backend
                 .dispatch(BrowserCommand::ResizeViewport(viewport));
         }
+        self.update_cursor();
     }
 
     fn paint(&mut self, event_loop: &ActiveEventLoop) {
@@ -167,25 +249,70 @@ impl App {
             return;
         }
         let now = Instant::now();
+        let live_page = self.backend.model.engine_paints_page
+            && !self.backend.model.on_new_tab_page()
+            && self.backend.has_live_webview();
+
+        // 1. Render Blitz chrome & popovers (or Start Page) into FemtoVG's target.
+        let target = shell.gpu.chrome_target(size.width, size.height);
         let canvas = &mut shell.gpu.canvas;
         canvas.set_size(size.width, size.height, scale);
-        self.ui
-            .paint(canvas, &mut shell.artwork, &self.backend.model, scale, now);
+        self.ui.paint_to(
+            canvas,
+            &mut shell.artwork,
+            &self.backend.model,
+            scale,
+            now,
+            target,
+        );
         canvas.flush();
+
+        // 2. Composite live Servo page (when active) and FemtoVG chrome onto the window FBO.
+        let painted = live_page && self.backend.paint_active_webview();
+        shell.gpu.prepare_window_composite(size.width, size.height);
+        if painted && let Some(vp) = self.viewport {
+            let gl_x = vp.x.cast_signed();
+            let gl_y = size.height.cast_signed() - (vp.y.cast_signed() + vp.height.cast_signed());
+            self.backend.blit_active_webview((
+                gl_x,
+                gl_y,
+                vp.width.cast_signed(),
+                vp.height.cast_signed(),
+            ));
+        }
+        shell.gpu.composite_chrome(size.width, size.height);
         self.last_frame = now;
 
         #[cfg(feature = "capture")]
-        if let Some(capture) = &self.capture
-            && let Some(result) = capture.save(&mut shell.gpu.canvas)
-        {
-            self.error = result.err();
-            event_loop.exit();
-            return;
+        if let Some(capture) = &self.capture {
+            let ready = if capture.live_url().is_some() {
+                let elapsed = self.live_capture_ready.is_some_and(|at| now >= at);
+                let timed_out = self
+                    .live_capture_deadline
+                    .is_some_and(|deadline| now >= deadline);
+                elapsed || timed_out
+            } else {
+                true
+            };
+            if ready {
+                #[cfg(feature = "servo-backend")]
+                let result = shell
+                    .gpu
+                    .read_composited_rgb(size.width, size.height)
+                    .and_then(|(w, h, rgb)| capture.save_rgb(w, h, &rgb));
+                #[cfg(not(feature = "servo-backend"))]
+                let result = capture.save(&mut shell.gpu.canvas);
+                if let Some(result) = result {
+                    self.error = result.err();
+                    event_loop.exit();
+                    return;
+                }
+            }
         }
 
         shell.window.pre_present_notify();
         if let Err(error) = shell.gpu.present() {
-            self.error = Some(error.into());
+            self.error = Some(error);
             event_loop.exit();
         }
     }
@@ -284,28 +411,93 @@ impl App {
         }
     }
 
+    /// Physical pixel coordinates relative to `Scene::page` when the pointer targets a live web page.
+    fn page_point(&self) -> Option<(f32, f32)> {
+        if self.backend.model.on_new_tab_page()
+            || !self.backend.has_live_webview()
+            || self.ui.state.open_popover().is_some()
+        {
+            return None;
+        }
+        let (x, y) = self.pointer;
+        if self.ui.scene().hit(x, y).is_some() {
+            return None;
+        }
+        let page = self.ui.scene().page;
+        if !page.contains(x, y) {
+            return None;
+        }
+        let scale = self.scale();
+        Some(((x - page.x) * scale, (y - page.y) * scale))
+    }
+
+    fn page_owns_keyboard(&self) -> bool {
+        !self.backend.model.on_new_tab_page()
+            && self.backend.has_live_webview()
+            && self.ui.focused().is_none()
+            && self.ui.state.open_popover().is_none()
+    }
+
     fn pointer_moved(&mut self, position: PhysicalPosition<f64>) {
         let scale = f64::from(self.scale());
         self.pointer = ((position.x / scale) as f32, (position.y / scale) as f32);
         let (x, y) = self.pointer;
         let changed = self.ui.pointer_moved(x, y, Instant::now());
-        let Some(shell) = &self.shell else {
-            return;
-        };
-        let cursor = match self.resize_direction() {
-            Some(direction) => direction.into(),
-            None if self.ui.wants_text_cursor() => CursorIcon::Text,
-            None => CursorIcon::Default,
-        };
-        shell.window.set_cursor(cursor);
-        if changed {
+
+        if let Some((px, py)) = self.page_point() {
+            self.pointer_in_page = true;
+            #[cfg(feature = "servo-backend")]
+            self.backend.send_page_input(input::mouse_move(px, py));
+            #[cfg(not(feature = "servo-backend"))]
+            let _ = (px, py);
+        } else if self.pointer_in_page {
+            self.pointer_in_page = false;
+            #[cfg(feature = "servo-backend")]
+            self.backend.send_page_input(
+                blitz_runtime::blitz_engine::servo::InputEvent::MouseLeftViewport(
+                    blitz_runtime::blitz_engine::servo::MouseLeftViewportEvent::default(),
+                ),
+            );
+        }
+
+        self.update_cursor();
+        if changed && let Some(shell) = &self.shell {
             shell.window.request_redraw();
         }
     }
 
-    fn pointer_pressed(&mut self, event_loop: &ActiveEventLoop) {
-        if let (Some(direction), Some(shell)) = (self.resize_direction(), &self.shell) {
+    fn pointer_pressed(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        if button == MouseButton::Left
+            && let (Some(direction), Some(shell)) = (self.resize_direction(), &self.shell)
+        {
             let _ = shell.window.drag_resize_window(direction);
+            return;
+        }
+
+        if let Some((px, py)) = self.page_point() {
+            // Clicking web page content blurs any focused Blitz chrome field and focuses Servo.
+            let now = Instant::now();
+            let commands =
+                self.ui
+                    .pointer_down(1, self.modifiers.shift_key(), &self.backend.model, now);
+            self.backend.set_page_focused(true);
+            #[cfg(feature = "servo-backend")]
+            {
+                let ev = input::mouse_button(button, ElementState::Pressed, px, py);
+                self.backend.send_page_input(ev);
+                self.sync_engine();
+            }
+            #[cfg(not(feature = "servo-backend"))]
+            let _ = (px, py);
+            if commands.is_empty() {
+                self.refresh();
+            } else {
+                self.run(commands, event_loop);
+            }
+            return;
+        }
+
+        if button != MouseButton::Left {
             return;
         }
         let now = Instant::now();
@@ -328,10 +520,55 @@ impl App {
         });
         let shift = self.modifiers.shift_key();
         let commands = self.ui.pointer_down(count, shift, &self.backend.model, now);
+        self.backend.set_page_focused(self.page_owns_keyboard());
         self.run(commands, event_loop);
     }
 
-    fn key_pressed(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+    fn pointer_released(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        if let Some((px, py)) = self.page_point() {
+            #[cfg(feature = "servo-backend")]
+            {
+                let ev = input::mouse_button(button, ElementState::Released, px, py);
+                self.backend.send_page_input(ev);
+                self.sync_engine();
+            }
+            #[cfg(not(feature = "servo-backend"))]
+            let _ = (px, py);
+        }
+        let now = Instant::now();
+        match button {
+            MouseButton::Left => {
+                let commands = self.ui.pointer_up(&self.backend.model, now);
+                self.run(commands, event_loop);
+            }
+            MouseButton::Middle => {
+                let commands = self.ui.middle_click(&self.backend.model);
+                self.run(commands, event_loop);
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(feature = "servo-backend")]
+    fn mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        if let Some((px, py)) = self.page_point() {
+            self.backend
+                .send_page_input(input::wheel(delta, px, py, self.modifiers));
+            self.sync_engine();
+        }
+    }
+
+    fn key_event(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+        if event.state == ElementState::Released {
+            #[cfg(feature = "servo-backend")]
+            if self.page_owns_keyboard() {
+                self.backend
+                    .send_page_input(input::keyboard(event, self.modifiers));
+                self.sync_engine();
+            }
+            return;
+        }
+
         let held = self.modifiers;
         let mac = cfg!(target_os = "macos");
         let mods = Modifiers {
@@ -348,6 +585,46 @@ impl App {
         // AltGr reports as Ctrl+Alt on Windows and types characters, so it is not a shortcut.
         let shortcut = mods.primary && !mods.alt;
         let key = ui_key(event, shortcut);
+
+        // When page content owns keyboard focus, only global browser shortcuts stay in Blitz chrome.
+        if self.page_owns_keyboard() {
+            if let Some(ui_k) = key {
+                let is_browser_shortcut = (mods.ctrl && ui_k == UiKey::Tab)
+                    || ui_k == UiKey::F5
+                    || (mods.alt && matches!(ui_k, UiKey::Left | UiKey::Right | UiKey::Home))
+                    || (shortcut
+                        && matches!(
+                            ui_k,
+                            UiKey::Char(
+                                't' | 'w'
+                                    | 'r'
+                                    | 'l'
+                                    | 'd'
+                                    | 'i'
+                                    | 'h'
+                                    | 'y'
+                                    | 'b'
+                                    | '['
+                                    | ']'
+                                    | '1'..='9'
+                            )
+                        ));
+                if is_browser_shortcut {
+                    let commands = self.ui.key(ui_k, mods, &self.backend.model, now);
+                    self.backend.set_page_focused(self.page_owns_keyboard());
+                    self.run(commands, event_loop);
+                    return;
+                }
+            }
+            #[cfg(feature = "servo-backend")]
+            {
+                let ev = input::clipboard_shortcut(event, self.modifiers)
+                    .unwrap_or_else(|| input::keyboard(event, self.modifiers));
+                self.backend.send_page_input(ev);
+                self.sync_engine();
+            }
+            return;
+        }
 
         if shortcut && key == Some(UiKey::Char('v')) {
             if let Some(Ok(text)) = self.clipboard().map(arboard::Clipboard::get_text) {
@@ -366,6 +643,7 @@ impl App {
         {
             self.ui.text_input(text, &self.backend.model, now);
         }
+        self.backend.set_page_focused(self.page_owns_keyboard());
         self.run(commands, event_loop);
     }
 
@@ -448,8 +726,11 @@ impl ApplicationHandler<UserEvent> for App {
             if now >= self.next_minute {
                 self.tick_minute(now);
                 self.refresh();
-            } else if let Some(shell) = &self.shell {
-                shell.window.request_redraw();
+            } else {
+                self.sync_engine();
+                if let Some(shell) = &self.shell {
+                    shell.window.request_redraw();
+                }
             }
         }
     }
@@ -492,18 +773,57 @@ impl ApplicationHandler<UserEvent> for App {
                 let access =
                     Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
                 window.set_ime_allowed(true);
+                let scale = window.scale_factor() as f32;
                 self.backend.model.maximized = window.is_maximized();
+                #[cfg(feature = "servo-backend")]
+                let offscreen = gpu.offscreen_context();
                 self.shell = Some(Shell {
                     gpu,
                     artwork: Artwork::default(),
                     access,
                     window,
                 });
+
                 #[cfg(feature = "capture")]
                 if let Some(capture) = &self.capture {
                     capture.stage(&mut self.ui, &mut self.backend);
                 }
+
+                // Upgrade to live Servo + SpiderMonkey rendering for interactive desktop sessions.
+                #[cfg(feature = "servo-backend")]
+                if !self.is_static_capture() {
+                    let redraw_proxy = self.proxy.clone();
+                    let on_frame_ready = Rc::new(move || {
+                        let _ = redraw_proxy.send_event(UserEvent::ServoRedraw);
+                    });
+                    let clipboard = Rc::new(input::ArboardClipboardDelegate::default());
+                    self.backend.attach_servo(
+                        offscreen,
+                        Box::new(ServoWaker(self.proxy.clone())),
+                        scale,
+                        on_frame_ready,
+                        clipboard,
+                    );
+                }
+                #[cfg(not(feature = "servo-backend"))]
+                let _ = scale;
+
                 self.refresh();
+
+                #[cfg(feature = "capture")]
+                if let Some(url) = self
+                    .capture
+                    .as_ref()
+                    .and_then(crate::capture::Capture::live_url)
+                    .map(str::to_owned)
+                    && let Some(tab_id) = self.backend.model.active_tab
+                {
+                    self.backend
+                        .dispatch(BrowserCommand::Navigate { tab_id, input: url });
+                    self.live_capture_deadline = Some(Instant::now() + Duration::from_secs(10));
+                    self.refresh();
+                }
+
                 // Paint before showing, so the first thing on screen is the finished interface.
                 self.paint(event_loop);
                 if let Some(shell) = &self.shell {
@@ -518,13 +838,27 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        let UserEvent::Access(event) = event;
-        match event.window_event {
-            accesskit_winit::WindowEvent::InitialTreeRequested => self.refresh(),
-            accesskit_winit::WindowEvent::ActionRequested(request) => {
-                self.access_action(&request, event_loop);
+        match event {
+            UserEvent::Access(event) => match event.window_event {
+                accesskit_winit::WindowEvent::InitialTreeRequested => self.refresh(),
+                accesskit_winit::WindowEvent::ActionRequested(request) => {
+                    self.access_action(&request, event_loop);
+                }
+                accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
+            },
+            #[cfg(feature = "servo-backend")]
+            UserEvent::ServoWake => self.sync_engine(),
+            #[cfg(feature = "servo-backend")]
+            UserEvent::ServoRedraw => {
+                #[cfg(feature = "capture")]
+                if self.live_capture_deadline.is_some() && self.live_capture_ready.is_none() {
+                    // Wait 1.5s after first Servo frame so async fonts/images/JS settle cleanly.
+                    self.live_capture_ready = Some(Instant::now() + Duration::from_millis(1500));
+                }
+                if let Some(shell) = &self.shell {
+                    shell.window.request_redraw();
+                }
             }
-            accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
         }
     }
 
@@ -541,10 +875,16 @@ impl ApplicationHandler<UserEvent> for App {
                 self.backend.model.maximized = shell.window.is_maximized();
                 self.refresh();
             }
-            WindowEvent::ScaleFactorChanged { .. } => self.refresh(),
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let scale = self.scale();
+                self.backend.set_scale_factor(scale);
+                self.refresh();
+            }
             WindowEvent::RedrawRequested => self.paint(event_loop),
             WindowEvent::Focused(focused) => {
                 self.ui.window_focus(focused, now);
+                self.backend
+                    .set_page_focused(focused && self.page_owns_keyboard());
                 self.refresh();
             }
             WindowEvent::Occluded(occluded) => {
@@ -560,32 +900,53 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position),
             WindowEvent::CursorLeft { .. } => {
                 self.ui.pointer_left();
-                shell.window.request_redraw();
+                if self.pointer_in_page {
+                    self.pointer_in_page = false;
+                    #[cfg(feature = "servo-backend")]
+                    self.backend.send_page_input(
+                        blitz_runtime::blitz_engine::servo::InputEvent::MouseLeftViewport(
+                            blitz_runtime::blitz_engine::servo::MouseLeftViewportEvent::default(),
+                        ),
+                    );
+                }
+                if let Some(shell) = &self.shell {
+                    shell.window.request_redraw();
+                }
             }
-            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
-                (MouseButton::Left, ElementState::Pressed) => self.pointer_pressed(event_loop),
-                (MouseButton::Left, ElementState::Released) => {
-                    let commands = self.ui.pointer_up(&self.backend.model, now);
-                    self.run(commands, event_loop);
-                }
-                (MouseButton::Middle, ElementState::Released) => {
-                    let commands = self.ui.middle_click(&self.backend.model);
-                    self.run(commands, event_loop);
-                }
-                _ => {}
+            WindowEvent::MouseInput { state, button, .. } => match state {
+                ElementState::Pressed => self.pointer_pressed(button, event_loop),
+                ElementState::Released => self.pointer_released(button, event_loop),
             },
+            #[cfg(feature = "servo-backend")]
+            WindowEvent::MouseWheel { delta, .. } => self.mouse_wheel(delta),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
-            } if event.state == ElementState::Pressed => self.key_pressed(&event, event_loop),
+            } => self.key_event(&event, event_loop),
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
-                self.ui.preedit(&text, now);
-                self.refresh();
+                if self.ui.focused_field().is_some() {
+                    self.ui.preedit(&text, now);
+                    self.refresh();
+                } else if self.page_owns_keyboard() {
+                    #[cfg(feature = "servo-backend")]
+                    {
+                        self.backend.send_page_input(input::ime_preedit(&text));
+                        self.sync_engine();
+                    }
+                }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                self.ui.text_input(&text, &self.backend.model, now);
-                self.refresh();
+                if self.ui.focused_field().is_some() {
+                    self.ui.text_input(&text, &self.backend.model, now);
+                    self.refresh();
+                } else if self.page_owns_keyboard() {
+                    #[cfg(feature = "servo-backend")]
+                    {
+                        self.backend.send_page_input(input::ime_commit(&text));
+                        self.sync_engine();
+                    }
+                }
             }
             _ => {}
         }
@@ -603,6 +964,14 @@ impl ApplicationHandler<UserEvent> for App {
             } else {
                 wake = wake.min(frame);
             }
+        }
+        #[cfg(feature = "servo-backend")]
+        if self.visible && self.backend.is_engine_animating() {
+            wake = wake.min(self.last_frame + ENGINE_ANIMATION_FRAME);
+        }
+        #[cfg(feature = "capture")]
+        if let Some(target) = self.live_capture_ready.or(self.live_capture_deadline) {
+            wake = wake.min(target);
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }

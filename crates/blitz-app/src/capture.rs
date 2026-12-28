@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_config::BlitzConfig;
 use blitz_ui::{NEW_TAB_URL, PopoverKind, Protection, Target, Ui};
+#[cfg(not(feature = "servo-backend"))]
 use femtovg::Canvas;
+#[cfg(not(feature = "servo-backend"))]
 use femtovg::renderer::OpenGl;
 
 use crate::backend::{Backend, in_memory};
@@ -51,6 +53,7 @@ const BOOKMARKS: [(&str, &str, &str); 9] = [
 pub struct Capture {
     file: Option<PathBuf>,
     scene: String,
+    url: Option<String>,
     size: (u32, u32),
 }
 
@@ -72,6 +75,7 @@ impl Capture {
         Some(Self {
             file,
             scene: value("--scene").unwrap_or_else(|| "new-tab".to_string()),
+            url: value("--url"),
             size: size.unwrap_or((1440, 900)),
         })
     }
@@ -101,7 +105,7 @@ impl Capture {
 
     /// Put the interface into the requested scene.
     pub fn stage(&self, ui: &mut Ui, backend: &mut Backend) {
-        if self.file.is_none() {
+        if self.file.is_none() || self.url.is_some() {
             return;
         }
         // Far enough back that every transition has already finished.
@@ -157,12 +161,38 @@ impl Capture {
     }
 
     /// Write the frame just rendered. Returns `None` when only `--demo` was asked for.
+    #[cfg(not(feature = "servo-backend"))]
     pub fn save(&self, canvas: &mut Canvas<OpenGl>) -> Option<Result<(), Box<dyn Error>>> {
         let file = self.file.as_ref()?;
         Some(write_png(canvas, file))
     }
+
+    /// Write raw composited RGB pixels from the window framebuffer.
+    #[cfg(feature = "servo-backend")]
+    pub fn save_rgb(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Option<Result<(), Box<dyn Error>>> {
+        let file = self.file.as_ref()?;
+        Some(write_rgb_png(width, height, pixels, file))
+    }
+
+    /// Returns `true` when running a static one-frame Figma `--capture` without a live `--url`.
+    #[must_use]
+    pub const fn is_static_screenshot(&self) -> bool {
+        self.file.is_some() && self.url.is_none()
+    }
+
+    /// Optional URL to load in live Servo before saving a `--capture` screenshot.
+    #[must_use]
+    pub fn live_url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
 }
 
+#[cfg(not(feature = "servo-backend"))]
 fn write_png(canvas: &mut Canvas<OpenGl>, file: &PathBuf) -> Result<(), Box<dyn Error>> {
     let image = canvas.screenshot()?;
     let (width, height) = (
@@ -170,9 +200,18 @@ fn write_png(canvas: &mut Canvas<OpenGl>, file: &PathBuf) -> Result<(), Box<dyn 
         u32::try_from(image.height())?,
     );
     let pixels: Vec<u8> = image.pixels().flat_map(|p| [p.r, p.g, p.b]).collect();
+    write_rgb_png(width, height, &pixels, file)
+}
+
+fn write_rgb_png(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    file: &PathBuf,
+) -> Result<(), Box<dyn Error>> {
     let mut encoder = png::Encoder::new(BufWriter::new(File::create(file)?), width, height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header()?.write_image_data(&pixels)?;
+    encoder.write_header()?.write_image_data(pixels)?;
     Ok(())
 }

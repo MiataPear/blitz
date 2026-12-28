@@ -10,6 +10,38 @@ use blitz_core::TabId;
 use thiserror::Error;
 
 pub use dns::{DnsError, DnsLookup, DnsRecord, DnsResolver, DnsTransport, SystemDnsTransport};
+#[cfg(feature = "servo-backend")]
+pub use {dpi, euclid, rustls, servo, servo_backend::ServoEngine, url};
+
+/// Cursor style requested by web page content under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageCursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    Wait,
+    Crosshair,
+    Move,
+    NotAllowed,
+    Grab,
+    Grabbing,
+    ResizeEW,
+    ResizeNS,
+    ResizeNESW,
+    ResizeNWSE,
+}
+
+/// Asynchronous notifications emitted by a live rendering engine (such as Servo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineEvent {
+    TitleChanged { tab_id: TabId, title: String },
+    UrlChanged { tab_id: TabId, url: String },
+    LoadStatusChanged { tab_id: TabId, loading: bool },
+    CursorChanged { tab_id: TabId, cursor: PageCursor },
+    NewFrameReady { tab_id: TabId },
+    OpenNewTab { url: String },
+}
 
 /// Process-isolation strategy enforced by the engine backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +118,32 @@ pub trait WebEngine {
 
     /// Destroy a tab's WebView (used on tab close and automatic hibernation to reclaim RAM).
     fn destroy_webview(&mut self, tab_id: TabId);
+
+    /// Reload an existing live WebView (defaults to re-navigating when unsupported).
+    fn reload(&mut self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        self.navigate(tab_id, url)
+    }
+
+    /// Notify the engine which tab is currently visible in the viewport.
+    fn set_active_tab(&mut self, _tab_id: Option<TabId>) {}
+
+    /// Update the `HiDPI` scale factor for all live WebViews.
+    fn set_scale_factor(&mut self, _scale: f32) {}
+
+    /// Whether this engine paints live web content directly into the viewport.
+    fn paints_page(&self) -> bool {
+        false
+    }
+
+    /// Whether any active WebView currently has CSS/RAF animations running.
+    fn is_animating(&self) -> bool {
+        false
+    }
+
+    /// Drain asynchronous events emitted by the engine since the last call.
+    fn drain_events(&mut self) -> Vec<EngineEvent> {
+        Vec::new()
+    }
 
     /// Pump one tick of the engine event loop (maps to `Servo::spin_event_loop`).
     fn spin_event_loop(&mut self);

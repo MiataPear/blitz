@@ -72,9 +72,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev \
-            libfreetype6-dev libdbus-1-dev libatk1.0-dev libegl1-mesa-dev libgl1-mesa-dev
+            pkg-config clang libclang-dev cmake curl libx11-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+            libwayland-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev \
+            libatk1.0-dev libegl1-mesa-dev libgl1-mesa-dev
 
       - uses: dtolnay/rust-toolchain@1.92.0
         with:

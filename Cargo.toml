@@ -25,7 +25,7 @@ toml = "0.8"
 thiserror = "2"
 
 # Storage
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
 
 # Profiling
 dhat = "0.3"
@@ -44,6 +44,13 @@ raw-window-handle = "0.6"
 taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
 unicode-segmentation = "1"
 winit = "0.30"
+
+# Rendering Engine (optional `servo-backend` feature)
+dpi = "0.1"
+euclid = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+servo = { version = "0.9.0", default-features = false, features = ["aws-lc-rs", "baked-in-resources", "harfrust", "js_jit", "multiprocess"] }
+url = "2.5"
 
 # Internal Workspace Crates
 blitz-config = { path = "crates/blitz-config" }

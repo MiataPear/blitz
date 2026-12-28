@@ -7,7 +7,7 @@
 
 use blitz_config::BlitzConfig;
 use blitz_core::{BoundedCache, TabId, TabManager, TabPolicy, TabState};
-use blitz_engine::{EngineError, IsolationMode, ViewportRect, WebEngine};
+use blitz_engine::{EngineError, EngineEvent, IsolationMode, PageCursor, ViewportRect, WebEngine};
 use blitz_storage::{Bookmark, HistoryEntry, SavedSessionTab, Storage, StorageError};
 use thiserror::Error;
 
@@ -115,6 +115,17 @@ pub struct BrowserSnapshot {
     pub cache_max_bytes: usize,
 }
 
+/// Summary of UI-relevant changes observed while pumping the live rendering engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineSync {
+    /// Tab metadata (URL, title, history) changed and UI layout should refresh.
+    pub ui_changed: bool,
+    /// The active web page produced a new GPU frame to repaint.
+    pub frame_ready: bool,
+    /// Updated cursor requested by web page content under the pointer.
+    pub cursor: Option<PageCursor>,
+}
+
 /// Core backend orchestrator combining configuration, SQLite persistence,
 /// tab hibernation, bounded memory caching, and the `WebEngine` boundary.
 #[derive(Debug)]
@@ -156,6 +167,36 @@ impl<E: WebEngine> BrowserController<E> {
     #[must_use]
     pub const fn config(&self) -> &BlitzConfig {
         &self.config
+    }
+
+    /// Consume this controller and return its configuration and open SQLite storage
+    /// (used when upgrading from the pre-window mock shell to a live Servo engine).
+    #[must_use]
+    pub fn into_parts(self) -> (BlitzConfig, Storage) {
+        (self.config, self.storage)
+    }
+
+    /// Borrow the underlying rendering engine.
+    #[must_use]
+    pub const fn engine(&self) -> &E {
+        &self.engine
+    }
+
+    /// Mutably borrow the underlying rendering engine.
+    #[must_use]
+    pub const fn engine_mut(&mut self) -> &mut E {
+        &mut self.engine
+    }
+
+    /// Whether the active engine paints live web pages into the viewport.
+    #[must_use]
+    pub fn engine_paints_page(&self) -> bool {
+        self.engine.paints_page()
+    }
+
+    /// Update `HiDPI` scale factor across all live engine WebViews.
+    pub fn set_scale_factor(&mut self, scale: f32) {
+        self.engine.set_scale_factor(scale);
     }
 
     /// Restore previously saved session tabs lazily from SQLite (zero WebViews until focused).
@@ -240,6 +281,60 @@ impl<E: WebEngine> BrowserController<E> {
     /// Pump the underlying rendering engine event loop.
     pub fn spin_engine(&mut self) {
         self.engine.spin_event_loop();
+    }
+
+    /// Pump the engine event loop and reconcile asynchronous WebView events (in-page link
+    /// navigations, page titles, cursors, and frame readiness) into [`TabManager`] & SQLite.
+    pub fn spin_and_sync(&mut self, now_secs: u64) -> Result<EngineSync, RuntimeError> {
+        self.engine.spin_event_loop();
+        let events = self.engine.drain_events();
+        let mut sync = EngineSync::default();
+        let mut session_dirty = false;
+
+        for event in events {
+            match event {
+                EngineEvent::TitleChanged { tab_id, title } => {
+                    if self.tabs.set_title(tab_id, title) {
+                        sync.ui_changed = true;
+                        session_dirty = true;
+                    }
+                }
+                EngineEvent::UrlChanged { tab_id, url } => {
+                    if let Some(tab) = self.tabs.tab(tab_id)
+                        && tab.url != url
+                    {
+                        let title = derive_title_from_url(&url);
+                        self.tabs.navigate(tab_id, &url, &title);
+                        self.record_visit_if_navigable(&url, &title, now_secs)?;
+                        sync.ui_changed = true;
+                        session_dirty = true;
+                    }
+                }
+                EngineEvent::LoadStatusChanged { .. } => {
+                    sync.ui_changed = true;
+                }
+                EngineEvent::CursorChanged { tab_id, cursor } => {
+                    if self.tabs.active_tab_id() == Some(tab_id) {
+                        sync.cursor = Some(cursor);
+                    }
+                }
+                EngineEvent::NewFrameReady { tab_id } => {
+                    if self.tabs.active_tab_id() == Some(tab_id) {
+                        sync.frame_ready = true;
+                    }
+                }
+                EngineEvent::OpenNewTab { url } => {
+                    let _ = self.handle_open_tab(&url, None, true, now_secs)?;
+                    sync.ui_changed = true;
+                    session_dirty = true;
+                }
+            }
+        }
+
+        if session_dirty {
+            let _ = self.handle_save_session()?;
+        }
+        Ok(sync)
     }
 
     /// Build a UI-ready immutable snapshot of current backend state.
@@ -344,7 +439,11 @@ impl<E: WebEngine> BrowserController<E> {
     }
 
     fn normalize_explicit_scheme(&self, trimmed: &str) -> Option<String> {
-        if trimmed.starts_with("https://") || trimmed.starts_with("about:") {
+        if trimmed.starts_with("https://")
+            || trimmed.starts_with("about:")
+            || trimmed.starts_with("data:")
+            || trimmed.starts_with("file://")
+        {
             return Some(trimmed.to_string());
         }
         if let Some(rest) = trimmed.strip_prefix("http://") {
@@ -387,6 +486,7 @@ impl<E: WebEngine> BrowserController<E> {
         if activate {
             self.engine
                 .create_webview(tab_id, &resolved, self.viewport)?;
+            self.engine.set_active_tab(Some(tab_id));
             self.record_visit_if_navigable(&resolved, &tab_title, now_secs)?;
             events.push(BrowserEvent::TabActivated {
                 tab_id,
@@ -423,11 +523,14 @@ impl<E: WebEngine> BrowserController<E> {
                 self.engine
                     .create_webview(next.tab_id, &url, self.viewport)?;
             }
+            self.engine.set_active_tab(Some(next.tab_id));
             events.push(BrowserEvent::TabActivated {
                 tab_id: next.tab_id,
                 restored_scroll_y: next.restored_scroll_y,
                 hydrated: next.needs_engine_load,
             });
+        } else {
+            self.engine.set_active_tab(self.tabs.active_tab_id());
         }
         Ok(events)
     }
@@ -458,6 +561,7 @@ impl<E: WebEngine> BrowserController<E> {
             self.engine.create_webview(id, &url, self.viewport)?;
             self.record_visit_if_navigable(&url, &title, now_secs)?;
         }
+        self.engine.set_active_tab(Some(id));
 
         events.push(BrowserEvent::TabActivated {
             tab_id: id,
@@ -538,7 +642,7 @@ impl<E: WebEngine> BrowserController<E> {
         };
         let url = tab.url.clone();
         if tab.state.is_live() {
-            self.engine.navigate(tab_id, &url)?;
+            self.engine.reload(tab_id, &url)?;
         } else {
             self.engine.create_webview(tab_id, &url, self.viewport)?;
         }
