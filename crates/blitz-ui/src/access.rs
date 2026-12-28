@@ -78,7 +78,7 @@ fn describe(ui: &Ui, region: &Region, target: Target, scale: f64) -> Node {
         node.set_value(ui.field(target).text().to_string());
     }
     if let Some(selected) = region.selected {
-        if region.role == Role::Tab {
+        if matches!(region.role, Role::Tab | Role::ListBoxOption) {
             node.set_selected(selected);
         } else {
             node.set_toggled(if selected {

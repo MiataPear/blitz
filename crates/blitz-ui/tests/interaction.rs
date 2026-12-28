@@ -6,8 +6,8 @@ use blitz_runtime::blitz_core::{TabId, TabState};
 use blitz_runtime::blitz_storage::Bookmark;
 use blitz_runtime::{BrowserCommand, TabSnapshot};
 use blitz_ui::{
-    Artwork, Key, Modifiers, NEW_TAB_URL, PopoverKind, Target, Ui, UiCommand, UiModel,
-    WindowCommand, access_tree, target_for_node,
+    AiNotice, AiQuote, Artwork, Key, Message, Modifiers, NEW_TAB_URL, PopoverKind, Target, Ui,
+    UiCommand, UiModel, WindowCommand, access_tree, target_for_node,
 };
 use femtovg::Canvas;
 use femtovg::renderer::Void;
@@ -118,14 +118,106 @@ fn clicking_the_address_selects_the_url_so_typing_replaces_it() {
 }
 
 #[test]
+fn escape_dismisses_suggestions_then_blurs_then_closes_ai() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    app.model.bookmarks = vec![Bookmark {
+        id: 1,
+        url: "https://servo.org/docs".to_string(),
+        title: "Servo Docs".to_string(),
+        folder: "default".to_string(),
+        created_at: 0,
+    }];
+    app.click(Target::Ai);
+    app.ui.state.shared_tabs.push(TabId(1));
+    app.key(Key::Char('l'), CTRL);
+    app.typing("ser");
+    assert!(app.ui.scene().suggestions.is_some());
+
+    // First Esc hides the suggestions dropdown.
+    app.key(Key::Escape, PLAIN);
+    assert!(app.ui.scene().suggestions.is_none());
+    assert_eq!(app.ui.focused(), Some(Target::Address));
+
+    // Second Esc blurs the address field.
+    app.key(Key::Escape, PLAIN);
+    assert_eq!(app.ui.focused(), None);
+    assert!(app.ui.state.ai_open);
+
+    // Third Esc closes the AI panel and clears shared tabs.
+    app.key(Key::Escape, PLAIN);
+    assert!(!app.ui.state.ai_open);
+    assert!(app.ui.state.shared_tabs.is_empty());
+}
+
+#[test]
 fn escape_abandons_an_address_edit() {
     let mut app = Harness::new(&["https://servo.org/"]);
     app.key(Key::Char('l'), CTRL);
     app.typing("half typed");
+    // Dismiss suggestions first, then blur.
+    app.key(Key::Escape, PLAIN);
     app.key(Key::Escape, PLAIN);
     assert_eq!(app.ui.focused(), None);
     app.key(Key::Char('l'), CTRL);
     assert_eq!(app.ui.state.address.text(), "https://servo.org/");
+}
+
+#[test]
+fn arrow_keys_navigate_suggestions_and_inline_completion() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    app.model.bookmarks = vec![
+        Bookmark {
+            id: 1,
+            url: "https://github.com".to_string(),
+            title: "GitHub".to_string(),
+            folder: "default".to_string(),
+            created_at: 0,
+        },
+        Bookmark {
+            id: 2,
+            url: "https://git.example.org".to_string(),
+            title: "Git Mirror".to_string(),
+            folder: "default".to_string(),
+            created_at: 0,
+        },
+    ];
+    app.typing("git");
+    let suggestions = app.ui.scene().suggestions.as_ref().expect("suggestions");
+    assert_eq!(suggestions.inline_completion.as_deref(), Some("hub.com"));
+    assert_eq!(suggestions.rows.len(), 3);
+    assert!(suggestions.rows[0].selected);
+
+    app.key(Key::Down, PLAIN);
+    assert_eq!(app.ui.state.selected_suggestion, 1);
+    app.key(Key::Up, PLAIN);
+    assert_eq!(app.ui.state.selected_suggestion, 0);
+    assert_eq!(app.key(Key::Enter, PLAIN), navigate("https://github.com"));
+}
+
+#[test]
+fn arrow_keys_navigate_popover_rows_and_escape_restores_trigger_focus() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    app.ui.focus_on(Target::Menu, true, &app.model, app.now);
+    app.key(Key::Enter, PLAIN);
+    assert_eq!(app.ui.state.open_popover(), Some(PopoverKind::Menu));
+
+    app.key(Key::Down, PLAIN);
+    assert_eq!(app.ui.focused(), Some(Target::Row(0)));
+    app.key(Key::Down, PLAIN);
+    assert_eq!(app.ui.focused(), Some(Target::Row(1)));
+    app.key(Key::Up, PLAIN);
+    assert_eq!(app.ui.focused(), Some(Target::Row(0)));
+
+    app.key(Key::Escape, PLAIN);
+    assert_eq!(app.ui.state.open_popover(), None);
+    assert_eq!(app.ui.focused(), Some(Target::Menu));
+}
+
+#[test]
+fn ctrl_j_opens_downloads_panel() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    app.key(Key::Char('j'), CTRL);
+    assert_eq!(app.ui.state.open_popover(), Some(PopoverKind::Downloads));
 }
 
 #[test]
@@ -251,11 +343,35 @@ fn bookmarking_uses_the_page_and_folders_list_their_links() {
 }
 
 #[test]
+fn ai_disconnected_state_blocks_typing_and_shows_no_checklist() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    app.model.ai_connected = false;
+    app.click(Target::Ai);
+    let ai = app.ui.scene().ai.as_ref().expect("ai panel");
+    assert!(!ai.connected);
+    assert!(ai.check_rows.is_empty());
+    assert!(ai.chips.is_empty());
+    let prompt_region = app.ui.scene().region(Target::Prompt).expect("prompt");
+    assert!(!prompt_region.enabled);
+}
+
+#[test]
 fn ai_panel_shares_tabs_and_never_invents_an_answer() {
     let mut app = Harness::new(&["https://servo.org", "https://rust-lang.org"]);
+    app.model.ai_connected = true;
     app.click(Target::Ai);
-    app.click(Target::Suggestion(0));
+    assert!(app.ui.state.shared_tabs.is_empty());
+
+    // Inline tab checklist checks tabs directly.
+    app.click(Target::AiTabCheck(TabId(1)));
     assert_eq!(app.ui.state.shared_tabs, vec![TabId(1)]);
+
+    // Suggestion fills prompt without sending or adding tabs.
+    app.click(Target::AiSuggestion(0));
+    assert_eq!(app.ui.state.prompt.text(), "Summarize it");
+    assert!(app.ui.state.conversation.is_empty());
+
+    // Add a second tab via the picker popover.
     app.click(Target::AddTab);
     app.click(Target::Row(1));
     assert_eq!(app.ui.state.shared_tabs, vec![TabId(1), TabId(2)]);
@@ -265,13 +381,102 @@ fn ai_panel_shares_tabs_and_never_invents_an_answer() {
     let [question, answer] = app.ui.state.conversation.as_slice() else {
         panic!("expected a question and a notice");
     };
-    assert_eq!(question.text, "Summarize a page");
-    assert!(answer.text.contains("isn’t connected"));
+    assert_eq!(question.text, "Summarize it");
+    assert!(answer.text.contains("No model is connected"));
 
-    // A closed tab must not stay shared.
+    // Closing a shared tab emits a TabClosed notice.
     app.model.tabs.remove(1);
     app.layout();
     assert_eq!(app.ui.state.shared_tabs, vec![TabId(1)]);
+    assert!(matches!(
+        app.ui.state.ai_notices.as_slice(),
+        [AiNotice::TabClosed { .. }]
+    ));
+
+    // Clear chat clears conversation and notices while keeping shared tabs.
+    app.click(Target::AiClearChat);
+    assert!(app.ui.state.conversation.is_empty());
+    assert!(app.ui.state.ai_notices.is_empty());
+    assert_eq!(app.ui.state.shared_tabs, vec![TabId(1)]);
+}
+
+#[test]
+fn ai_copy_quote_and_notice_actions_are_clickable() {
+    let mut app = Harness::new(&["https://servo.org", "https://rust-lang.org"]);
+    app.model.ai_connected = true;
+    app.click(Target::Ai);
+    app.ui.state.shared_tabs = vec![TabId(1)];
+    app.ui.state.conversation = vec![Message {
+        from_user: false,
+        text: "Answer body.".to_string(),
+        quote: Some(AiQuote {
+            quote: "Quoted passage.".to_string(),
+            tab_id: Some(TabId(2)),
+            tab_title: "rust-lang.org".to_string(),
+            url: "https://rust-lang.org".to_string(),
+        }),
+        follow_up: None,
+        show_actions: true,
+    }];
+    app.ui.state.ai_notices = vec![AiNotice::TabClosed {
+        title: "Old tab".to_string(),
+        url: "https://example.com".to_string(),
+    }];
+    app.layout();
+
+    assert_eq!(
+        app.click(Target::AiQuote(0)),
+        vec![UiCommand::Browser(BrowserCommand::ActivateTab(TabId(2)))]
+    );
+    let copied = app.click(Target::AiCopy(0));
+    assert!(matches!(copied.as_slice(), [UiCommand::Copy(text)] if text.contains("Answer body.")));
+    assert!(app.ui.next_frame(app.now).is_some());
+    app.ui.tick(&app.model, app.now + Duration::from_secs(3));
+    assert_eq!(app.ui.next_frame(app.now + Duration::from_secs(3)), None);
+
+    let reopen = app.click(Target::AiNoticeAction(0, 0));
+    assert!(matches!(
+        reopen.as_slice(),
+        [UiCommand::Browser(BrowserCommand::OpenTab { url, .. })] if url == "https://example.com"
+    ));
+}
+
+#[test]
+fn tooltip_waits_500ms_and_switches_instantly_while_warm() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    let shield_center = app
+        .ui
+        .scene()
+        .region(Target::Shield)
+        .expect("shield")
+        .rect
+        .center();
+    app.ui
+        .pointer_moved(shield_center.0, shield_center.1, app.now);
+    app.ui.tick(&app.model, app.now);
+    assert!(app.ui.scene().tooltip.is_none());
+
+    let shown_at = app.now + Duration::from_millis(520);
+    app.ui.tick(&app.model, shown_at);
+    assert_eq!(
+        app.ui.scene().tooltip.as_ref().map(|t| t.label.as_str()),
+        Some("Ad blocker")
+    );
+
+    // Moving straight to Menu switches the tooltip instantly.
+    let menu_center = app
+        .ui
+        .scene()
+        .region(Target::Menu)
+        .expect("menu")
+        .rect
+        .center();
+    app.ui.pointer_moved(menu_center.0, menu_center.1, shown_at);
+    app.ui.tick(&app.model, shown_at);
+    assert_eq!(
+        app.ui.scene().tooltip.as_ref().map(|t| t.label.as_str()),
+        Some("More options")
+    );
 }
 
 #[test]
@@ -299,11 +504,18 @@ fn interface_goes_idle_when_nothing_moves() {
 }
 
 #[test]
-fn reduced_motion_opens_popovers_instantly() {
-    let mut app = Harness::new(&["https://servo.org"]);
+fn reduced_motion_keeps_fade_and_stops_movement() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
     app.ui.state.reduced_motion = true;
+    app.layout();
+    assert!(!app.ui.wallpaper_playing());
     app.click(Target::Menu);
-    assert_eq!(app.ui.next_frame(app.now), None);
+    // Fades still animate for 180 ms under reduced motion, then stop.
+    assert!(app.ui.next_frame(app.now).is_some());
+    assert_eq!(
+        app.ui.next_frame(app.now + Duration::from_millis(200)),
+        None
+    );
 }
 
 #[test]
@@ -328,6 +540,7 @@ fn screen_readers_see_the_same_controls() {
 #[test]
 fn every_state_paints_without_a_gpu() {
     let mut app = Harness::new(&[NEW_TAB_URL, "https://servo.org"]);
+    app.model.ai_connected = true;
     let mut canvas = Canvas::new_with_text_context(Void, app.ui.text_context()).expect("canvas");
     let mut artwork = Artwork::default();
     canvas.set_size(1440, 900, 1.0);
@@ -337,6 +550,7 @@ fn every_state_paints_without_a_gpu() {
         PopoverKind::Menu,
         PopoverKind::History,
         PopoverKind::Folder(0),
+        PopoverKind::MoreBookmarks,
         PopoverKind::EditStartPage,
         PopoverKind::TabPicker,
     ] {

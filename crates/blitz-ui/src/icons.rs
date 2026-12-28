@@ -1,6 +1,7 @@
 //! Icons exported from Figma, parsed once from their SVG source and drawn as native paths.
 //!
-//! Figma's exports only use absolute `M L H V C Z` commands, so the parser supports exactly that.
+//! Supports `<path>`, `<rect>` (with optional `rx`), and `<circle>` elements while ignoring
+//! `<defs>` blocks so clip paths are never rendered.
 
 use std::cell::OnceCell;
 
@@ -34,11 +35,27 @@ icons! {
     Star => "star",
     Download => "down",
     Shield => "shield-check",
+    ShieldPaused => "shield-paused",
     SparkleMain => "sparkle-main",
     SparkleSecondary => "sparkle-secondary",
     Search => "magnifying-glass",
+    SearchSmall => "search-16",
     Tune => "tune",
     Folder => "folder",
+    Document => "document",
+    Moon => "moon",
+    Loading => "loading",
+    Close => "close",
+    More => "more",
+    Plus => "plus",
+    ArrowUp => "arrow-up",
+    Stop => "stop",
+    Copy => "copy",
+    Retry => "retry",
+    CheckSmall => "check-16",
+    Check => "check",
+    SharedBadge => "shared-badge",
+    SharedBadgeSelected => "shared-badge-selected",
     Web => "web-16",
     GitHub => "github-16",
     GitHubLarge => "github-28",
@@ -99,21 +116,60 @@ impl IconSet {
         canvas.save();
         canvas.translate(rect.x, rect.y);
         canvas.scale(rect.w / drawing.width, rect.h / drawing.height);
-        for shape in &drawing.shapes {
-            if let Some(color) = shape.fill {
-                canvas.fill_path(&shape.path, &Paint::color(tint.unwrap_or(color)));
-            }
-            if let Some((color, width)) = shape.stroke {
-                let mut paint = Paint::color(tint.unwrap_or(color)).with_line_width(width);
-                if shape.round {
-                    paint.set_line_cap(LineCap::Round);
-                    paint.set_line_join(LineJoin::Round);
-                }
-                canvas.stroke_path(&shape.path, &paint);
-            }
-        }
+        draw_shapes(canvas, &drawing.shapes, tint);
         canvas.restore();
     }
+
+    /// Draw `icon` rotated around the centre of `rect`.
+    pub fn draw_rotated<R: Renderer>(
+        &self,
+        canvas: &mut Canvas<R>,
+        icon: Icon,
+        rect: Rect,
+        radians: f32,
+        tint: Option<Color>,
+    ) {
+        let drawing = self.drawing(icon);
+        let (cx, cy) = rect.center();
+        canvas.save();
+        canvas.translate(cx, cy);
+        canvas.rotate(radians);
+        canvas.translate(-rect.w / 2.0, -rect.h / 2.0);
+        canvas.scale(rect.w / drawing.width, rect.h / drawing.height);
+        draw_shapes(canvas, &drawing.shapes, tint);
+        canvas.restore();
+    }
+}
+
+fn draw_shapes<R: Renderer>(canvas: &mut Canvas<R>, shapes: &[Shape], tint: Option<Color>) {
+    for shape in shapes {
+        if let Some(color) = shape.fill {
+            canvas.fill_path(&shape.path, &Paint::color(tint.unwrap_or(color)));
+        }
+        if let Some((color, width)) = shape.stroke {
+            let mut paint = Paint::color(tint.unwrap_or(color)).with_line_width(width);
+            if shape.round {
+                paint.set_line_cap(LineCap::Round);
+                paint.set_line_join(LineJoin::Round);
+            }
+            canvas.stroke_path(&shape.path, &paint);
+        }
+    }
+}
+
+fn strip_defs(svg: &str) -> String {
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    while let Some(start) = rest.find("<defs") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start..].find("</defs>") {
+            rest = &rest[start + end + "</defs>".len()..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
@@ -126,35 +182,131 @@ fn number(tag: &str, name: &str) -> Option<f32> {
     attribute(tag, name)?.parse().ok()
 }
 
-fn color(value: &str) -> Option<Color> {
-    match value {
-        "none" => None,
-        "white" => Some(Color::white()),
-        "black" => Some(Color::black()),
-        hex => Some(Color::hex(hex)),
+fn color(value: &str, opacity: f32) -> Option<Color> {
+    let raw = value.trim();
+    let resolved = if let Some(inner) = raw.strip_prefix("var(").and_then(|s| s.strip_suffix(')')) {
+        inner.rsplit(',').next()?.trim()
+    } else {
+        raw
+    };
+    let mut c = match resolved {
+        "none" => return None,
+        "white" => Color::white(),
+        "black" => Color::black(),
+        hex if hex.starts_with('#') => Color::hex(hex),
+        _ => return None,
+    };
+    c.a *= opacity;
+    Some(c)
+}
+
+fn root_dimensions(svg: &str) -> (f32, f32) {
+    let root = svg.find('>').map_or(svg, |end| &svg[..end]);
+    let w = number(root, "width");
+    let h = number(root, "height");
+    if let (Some(w), Some(h)) = (w, h)
+        && w > 0.0
+        && h > 0.0
+    {
+        return (w, h);
     }
+    if let Some(vb) = attribute(root, "viewBox") {
+        let vals: Vec<f32> = vb
+            .split([' ', ','])
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        if vals.len() == 4 && vals[2] > 0.0 && vals[3] > 0.0 {
+            return (vals[2], vals[3]);
+        }
+    }
+    (16.0, 16.0)
 }
 
 fn parse(svg: &str) -> Drawing {
+    let clean = strip_defs(svg);
+    let (width, height) = root_dimensions(&clean);
     let mut drawing = Drawing {
-        width: number(svg, "width").unwrap_or(1.0),
-        height: number(svg, "height").unwrap_or(1.0),
+        width,
+        height,
         shapes: Vec::new(),
     };
-    for tag in svg.split("<path").skip(1) {
-        let tag = &tag[..tag.find("/>").unwrap_or(tag.len())];
-        let Some(data) = attribute(tag, "d") else {
+
+    let mut rest = clean.as_str();
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt + 1..];
+        let Some(end) = rest.find("/>") else {
             continue;
         };
-        let (path, has_area) = parse_path(data);
-        let stroke = attribute(tag, "stroke").and_then(color);
-        drawing.shapes.push(Shape {
-            path,
-            // Figma emits zero-area fills under some stroked lines; painting them adds a dark halo.
-            fill: attribute(tag, "fill").and_then(color).filter(|_| has_area),
-            stroke: stroke.map(|c| (c, number(tag, "stroke-width").unwrap_or(1.0))),
-            round: attribute(tag, "stroke-linecap") == Some("round"),
-        });
+        let Some(gt) = rest.find('>') else {
+            break;
+        };
+        if gt < end {
+            // Opening/closing tag rather than self-closing element.
+            rest = &rest[gt + 1..];
+            continue;
+        }
+        let tag = &rest[..end];
+        rest = &rest[end + 2..];
+
+        let fill_opacity = number(tag, "fill-opacity").unwrap_or(1.0);
+        let stroke_opacity = number(tag, "stroke-opacity").unwrap_or(1.0);
+        let stroke = attribute(tag, "stroke").and_then(|v| color(v, stroke_opacity));
+        let stroke_width = number(tag, "stroke-width").unwrap_or(1.0);
+        let round = attribute(tag, "stroke-linecap") == Some("round");
+
+        if tag.starts_with("path ") {
+            let Some(data) = attribute(tag, "d") else {
+                continue;
+            };
+            let (path, has_area) = parse_path(data);
+            drawing.shapes.push(Shape {
+                path,
+                // Figma emits zero-area fills under some stroked lines; painting them adds a dark halo.
+                fill: attribute(tag, "fill")
+                    .and_then(|v| color(v, fill_opacity))
+                    .filter(|_| has_area),
+                stroke: stroke.map(|c| (c, stroke_width)),
+                round,
+            });
+        } else if tag.starts_with("rect ") {
+            let x = number(tag, "x").unwrap_or(0.0);
+            let y = number(tag, "y").unwrap_or(0.0);
+            let w = number(tag, "width").unwrap_or(0.0);
+            let h = number(tag, "height").unwrap_or(0.0);
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            let rx = number(tag, "rx")
+                .or_else(|| number(tag, "ry"))
+                .unwrap_or(0.0);
+            let mut path = Path::new();
+            if rx > 0.0 {
+                path.rounded_rect(x, y, w, h, rx);
+            } else {
+                path.rect(x, y, w, h);
+            }
+            drawing.shapes.push(Shape {
+                path,
+                fill: attribute(tag, "fill").and_then(|v| color(v, fill_opacity)),
+                stroke: stroke.map(|c| (c, stroke_width)),
+                round,
+            });
+        } else if tag.starts_with("circle ") {
+            let cx = number(tag, "cx").unwrap_or(0.0);
+            let cy = number(tag, "cy").unwrap_or(0.0);
+            let r = number(tag, "r").unwrap_or(0.0);
+            if r <= 0.0 {
+                continue;
+            }
+            let mut path = Path::new();
+            path.circle(cx, cy, r);
+            drawing.shapes.push(Shape {
+                path,
+                fill: attribute(tag, "fill").and_then(|v| color(v, fill_opacity)),
+                stroke: stroke.map(|c| (c, stroke_width)),
+                round,
+            });
+        }
     }
     drawing
 }
@@ -245,5 +397,14 @@ mod tests {
     fn zero_area_fills_are_dropped() {
         assert!(!parse_path("M3 8H12ZM3 10H12Z").1);
         assert!(parse_path("M0 0H4V4H0Z").1);
+    }
+
+    #[test]
+    fn defs_clip_rects_are_stripped_and_rounded_rects_are_kept() {
+        let svg = r##"<svg width="14" height="14" viewBox="0 0 14 14"><g><rect width="14" height="14" rx="7" fill="#16171B"/><path d="M7 2L12 7L7 12L2 7Z" fill="#F6F5F2"/></g><defs><clipPath id="c"><rect width="14" height="14" fill="white"/></clipPath></defs></svg>"##;
+        let drawing = parse(svg);
+        assert_eq!(drawing.shapes.len(), 2);
+        assert!(drawing.shapes[0].fill.is_some());
+        assert!(drawing.shapes[1].fill.is_some());
     }
 }

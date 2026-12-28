@@ -506,6 +506,7 @@ version = "0.1.0"
 dependencies = [
  "accesskit",
  "blitz-runtime",
+ "chrono",
  "cosmic-text",
  "femtovg",
  "taffy",

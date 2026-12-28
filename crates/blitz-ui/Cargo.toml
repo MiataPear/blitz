@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 accesskit.workspace = true
 blitz-runtime.workspace = true
+chrono.workspace = true
 cosmic-text.workspace = true
 femtovg.workspace = true
 taffy.workspace = true

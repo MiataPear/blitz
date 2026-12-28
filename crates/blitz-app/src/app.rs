@@ -111,6 +111,7 @@ impl App {
     fn tick_minute(&mut self, now: Instant) {
         let time = chrono::Local::now();
         self.backend.model.clock = format!("{:02}:{:02}", time.hour(), time.minute());
+        self.backend.model.now_unix_secs = time.timestamp();
         let left = 60 - u64::from(time.second().min(59));
         self.next_minute = now + Duration::from_secs(left);
         self.backend.dispatch(BrowserCommand::TickHibernation);
@@ -168,6 +169,7 @@ impl App {
             return;
         }
         let now = Instant::now();
+        self.ui.tick(&self.backend.model, now);
         let canvas = &mut shell.gpu.canvas;
         canvas.set_size(size.width, size.height, scale);
         self.ui
@@ -209,6 +211,15 @@ impl App {
                     }
                 }
                 UiCommand::ShowBookmarksBar(show) => self.backend.show_bookmarks_bar(show),
+                UiCommand::CancelDownload(id) => {
+                    eprintln!("blitz: cancel download {id} (not connected yet)");
+                }
+                UiCommand::OpenDownload(id) => {
+                    eprintln!("blitz: open download {id} (not connected yet)");
+                }
+                UiCommand::RetryDownload(id) => {
+                    eprintln!("blitz: retry download {id} (not connected yet)");
+                }
             }
         }
         self.refresh();
@@ -397,6 +408,8 @@ fn ui_key(event: &KeyEvent, shortcut: bool) -> Option<UiKey> {
             NamedKey::Delete => Some(UiKey::Delete),
             NamedKey::ArrowLeft => Some(UiKey::Left),
             NamedKey::ArrowRight => Some(UiKey::Right),
+            NamedKey::ArrowUp => Some(UiKey::Up),
+            NamedKey::ArrowDown => Some(UiKey::Down),
             NamedKey::Home => Some(UiKey::Home),
             NamedKey::End => Some(UiKey::End),
             NamedKey::F5 => Some(UiKey::F5),
@@ -425,6 +438,7 @@ const fn physical_letter(key: PhysicalKey) -> Option<char> {
         KeyCode::KeyD => 'd',
         KeyCode::KeyH => 'h',
         KeyCode::KeyI => 'i',
+        KeyCode::KeyJ => 'j',
         KeyCode::KeyL => 'l',
         KeyCode::KeyR => 'r',
         KeyCode::KeyT => 't',
