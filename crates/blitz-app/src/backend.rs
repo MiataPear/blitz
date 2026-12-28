@@ -165,10 +165,16 @@ fn load_config(path: &Path) -> BlitzConfig {
     if !path.exists() {
         return first_run_config();
     }
-    BlitzConfig::load_or_default(path).unwrap_or_else(|error| {
+    let mut config = BlitzConfig::load_or_default(path).unwrap_or_else(|error| {
         eprintln!("blitz: using default settings: {error}");
         first_run_config()
-    })
+    });
+    if config.migrate_legacy_defaults()
+        && let Err(error) = config.save(path)
+    {
+        eprintln!("blitz: could not save migrated settings: {error}");
+    }
+    config
 }
 
 pub fn in_memory() -> Storage {

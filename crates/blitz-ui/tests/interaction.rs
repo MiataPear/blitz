@@ -381,3 +381,48 @@ fn mac_window_controls_sit_on_top_left_and_shift_tabs_right() {
     assert!(close.x < minimize.x && minimize.x < maximize.x);
     assert!(maximize.right() < first_tab.x);
 }
+
+#[test]
+fn mac_layout_allows_adding_tabs_going_back_reloading_and_returning_to_start_page() {
+    let mut app = Harness::new(&["https://www.google.com/search?q=hello+world"]);
+    app.model.window_controls = blitz_ui::WindowControlsStyle::MacOs;
+    app.model.tabs[0].can_go_back = true;
+    app.layout();
+
+    // Clicking `+` opens a new Start Page tab.
+    assert!(matches!(
+        app.click(Target::NewTab).as_slice(),
+        [UiCommand::Browser(BrowserCommand::OpenTab { url, activate: true, .. })]
+            if url == NEW_TAB_URL
+    ));
+
+    // Clicking Back and Cmd+[ both trigger GoBack.
+    assert_eq!(
+        app.click(Target::Back),
+        vec![UiCommand::Browser(BrowserCommand::GoBack(TabId(1)))]
+    );
+    assert_eq!(
+        app.key(Key::Char('['), CTRL),
+        vec![UiCommand::Browser(BrowserCommand::GoBack(TabId(1)))]
+    );
+
+    // Clicking Reload triggers Reload and plays a brief spin animation that returns to idle.
+    assert_eq!(
+        app.click(Target::Reload),
+        vec![UiCommand::Browser(BrowserCommand::Reload(TabId(1)))]
+    );
+    assert!(app.ui.next_frame(app.now).is_some());
+    assert_eq!(app.ui.next_frame(app.now + Duration::from_secs(1)), None);
+
+    // Cmd+Shift+H and Menu -> Start page both return directly to `about:newtab`.
+    let shift_ctrl = Modifiers {
+        primary: true,
+        shift: true,
+        alt: false,
+        ctrl: false,
+    };
+    assert_eq!(app.key(Key::Char('h'), shift_ctrl), navigate(NEW_TAB_URL));
+
+    app.click(Target::Menu);
+    assert_eq!(app.click(Target::Row(1)), navigate(NEW_TAB_URL));
+}

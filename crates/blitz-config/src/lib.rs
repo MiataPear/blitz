@@ -19,14 +19,34 @@ pub enum ConfigError {
     Validation(String),
 }
 
+/// Current configuration schema version for one-time default migrations.
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 1;
+
+const LEGACY_SEARCH_TEMPLATE: &str = "https://duckduckgo.com/?q={query}";
+const LEGACY_HOMEPAGE: &str = "https://duckduckgo.com";
+
 /// Top-level Blitz browser configuration stored as TOML.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BlitzConfig {
+    /// Schema version written to disk (`0` for legacy pre-v0.2 configs).
+    pub schema_version: u32,
     pub general: GeneralConfig,
     pub performance: PerformanceConfig,
     pub security: SecurityConfig,
     pub ui: UiConfig,
+}
+
+impl Default for BlitzConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
+            general: GeneralConfig::default(),
+            performance: PerformanceConfig::default(),
+            security: SecurityConfig::default(),
+            ui: UiConfig::default(),
+        }
+    }
 }
 
 /// General startup and navigation preferences.
@@ -131,9 +151,31 @@ impl Default for UiConfig {
 impl BlitzConfig {
     /// Parse a [`BlitzConfig`] from a TOML string and validate its constraints.
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
-        let cfg: Self = toml::from_str(input)?;
+        let mut cfg: Self = toml::from_str(input)?;
+        // Unversioned pre-v0.2 files omit `schema_version`, so mark them version 0 before migration.
+        if !input.contains("schema_version") {
+            cfg.schema_version = 0;
+        }
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Upgrade legacy pre-v0.2 built-in defaults (`DuckDuckGo`) to current defaults (Google).
+    ///
+    /// Returns `true` if the configuration was updated and should be re-saved.
+    pub fn migrate_legacy_defaults(&mut self) -> bool {
+        if self.schema_version >= CURRENT_CONFIG_SCHEMA_VERSION {
+            return false;
+        }
+        let defaults = GeneralConfig::default();
+        if self.general.search_engine_template == LEGACY_SEARCH_TEMPLATE {
+            self.general.search_engine_template = defaults.search_engine_template;
+        }
+        if self.general.homepage == LEGACY_HOMEPAGE {
+            self.general.homepage = defaults.homepage;
+        }
+        self.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
+        true
     }
 
     /// Serialize this configuration into a pretty-printed TOML string.
@@ -226,5 +268,31 @@ max_live_tabs = 4
         let mut cfg = BlitzConfig::default();
         cfg.performance.max_live_tabs = 0;
         assert!(matches!(cfg.validate(), Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn migrates_legacy_unversioned_duckduckgo_defaults_once() {
+        let legacy = r#"
+[general]
+homepage = "https://duckduckgo.com"
+search_engine_template = "https://duckduckgo.com/?q={query}"
+restore_session = true
+"#;
+        let mut cfg = BlitzConfig::from_toml_str(legacy).expect("parse legacy config");
+        assert_eq!(cfg.schema_version, 0);
+        assert!(cfg.migrate_legacy_defaults());
+        assert_eq!(cfg.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        assert_eq!(cfg.general.homepage, "https://www.google.com");
+        assert_eq!(
+            cfg.general.search_engine_template,
+            "https://www.google.com/search?q={query}"
+        );
+        // Subsequent runs leave explicit user choices untouched.
+        cfg.general.search_engine_template = "https://duckduckgo.com/?q={query}".to_string();
+        assert!(!cfg.migrate_legacy_defaults());
+        assert_eq!(
+            cfg.general.search_engine_template,
+            "https://duckduckgo.com/?q={query}"
+        );
     }
 }

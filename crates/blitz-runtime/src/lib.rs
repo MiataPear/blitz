@@ -171,11 +171,13 @@ impl<E: WebEngine> BrowserController<E> {
         }
         let mut first_id = None;
         for tab in &saved {
-            let id = self.tabs.restore_lazy_tab(
+            let id = self.tabs.restore_lazy_tab_with_history(
                 &tab.url,
                 &tab.title,
                 tab.pinned,
                 tab.scroll_y,
+                tab.history.clone(),
+                tab.history_index,
                 now_secs,
             );
             if first_id.is_none() {
@@ -511,6 +513,7 @@ impl<E: WebEngine> BrowserController<E> {
             return Ok(Vec::new());
         };
         let title = derive_title_from_url(&url);
+        self.tabs.set_title(tab_id, title.clone());
         self.engine.navigate(tab_id, &url)?;
         self.record_visit_if_navigable(&url, &title, now_secs)?;
 
@@ -576,17 +579,30 @@ impl<E: WebEngine> BrowserController<E> {
     }
 
     fn handle_save_session(&mut self) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        const MAX_PERSISTED_HISTORY: usize = 25;
+
         let saved: Vec<SavedSessionTab> = self
             .tabs
             .tabs()
             .iter()
             .enumerate()
-            .map(|(idx, tab)| SavedSessionTab {
-                url: tab.url.clone(),
-                title: tab.title.clone(),
-                pinned: tab.pinned,
-                scroll_y: tab.scroll_y,
-                position: i64::try_from(idx).unwrap_or(i64::MAX),
+            .map(|(idx, tab)| {
+                let stack = tab.history();
+                let start = stack.len().saturating_sub(MAX_PERSISTED_HISTORY);
+                let history: Vec<String> = stack[start..].iter().map(ToString::to_string).collect();
+                let history_index = tab
+                    .history_index()
+                    .saturating_sub(start)
+                    .min(history.len().saturating_sub(1));
+                SavedSessionTab {
+                    url: tab.url.clone(),
+                    title: tab.title.clone(),
+                    pinned: tab.pinned,
+                    scroll_y: tab.scroll_y,
+                    position: i64::try_from(idx).unwrap_or(i64::MAX),
+                    history,
+                    history_index,
+                }
             })
             .collect();
         let tab_count = saved.len();
@@ -669,6 +685,9 @@ fn unix_i64(secs: u64) -> i64 {
 }
 
 fn derive_title_from_url(url: &str) -> String {
+    if url == "about:newtab" {
+        return "New tab".to_string();
+    }
     url.strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url)
@@ -842,6 +861,63 @@ mod tests {
         assert_eq!(snap.live_tab_count, 1);
         assert_eq!(snap.tabs[0].state, TabState::Active);
         assert_eq!(snap.tabs[1].state, TabState::Unloaded);
+    }
+
+    #[test]
+    fn restored_session_preserves_back_and_forward_history_to_start_page() {
+        let mut ctrl = test_controller();
+        ctrl.dispatch(
+            BrowserCommand::OpenTab {
+                url: "about:newtab".to_string(),
+                title: Some("New tab".to_string()),
+                activate: true,
+            },
+            10,
+        )
+        .expect("open start page");
+        let tab_id = ctrl.snapshot().active_tab.expect("active tab");
+        ctrl.dispatch(
+            BrowserCommand::Navigate {
+                tab_id,
+                input: "hello world".to_string(),
+            },
+            20,
+        )
+        .expect("search");
+        assert_eq!(
+            ctrl.snapshot().active_url,
+            "https://www.google.com/search?q=hello+world"
+        );
+        ctrl.dispatch(BrowserCommand::SaveSession, 25)
+            .expect("save session");
+
+        let saved = ctrl.storage.load_session_tabs().expect("load saved");
+        let mut storage2 = Storage::open_in_memory().expect("fresh db");
+        storage2.save_session_tabs(&saved).expect("seed db");
+        let cfg = BlitzConfig::default();
+        let engine = MockEngine::new(EngineConfig::from(&cfg.security));
+        let mut ctrl2 = BrowserController::new(cfg, storage2, engine);
+
+        ctrl2.restore_session(50).expect("restore");
+        let restored_tab = ctrl2.snapshot().tabs[0].clone();
+        assert!(restored_tab.can_go_back);
+        assert!(!restored_tab.can_go_forward);
+
+        ctrl2
+            .dispatch(BrowserCommand::GoBack(restored_tab.id), 60)
+            .expect("go back to start page");
+        let after_back = ctrl2.snapshot();
+        assert_eq!(after_back.active_url, "about:newtab");
+        assert_eq!(after_back.tabs[0].title, "New tab");
+        assert!(after_back.tabs[0].can_go_forward);
+
+        ctrl2
+            .dispatch(BrowserCommand::GoForward(restored_tab.id), 70)
+            .expect("go forward");
+        assert_eq!(
+            ctrl2.snapshot().active_url,
+            "https://www.google.com/search?q=hello+world"
+        );
     }
 
     #[test]

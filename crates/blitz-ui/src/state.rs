@@ -143,6 +143,7 @@ pub struct Ui {
     pub(crate) closing: Option<crate::scene::PopoverView>,
     pub(crate) ai_motion: Transition,
     pub(crate) switch_motion: Transition,
+    pub(crate) reload_motion: Transition,
     pub(crate) wallpaper_time: f32,
     wallpaper_tick: Option<Instant>,
     pub(crate) caret_since: Instant,
@@ -173,6 +174,7 @@ impl Ui {
             closing: None,
             ai_motion: Transition::at(0.0),
             switch_motion: Transition::at(1.0),
+            reload_motion: Transition::at(0.0),
             wallpaper_time: 0.0,
             wallpaper_tick: None,
             caret_since: Instant::now(),
@@ -261,6 +263,7 @@ impl Ui {
             &self.popover_motion,
             &self.ai_motion,
             &self.switch_motion,
+            &self.reload_motion,
         ];
         if transitions.iter().any(|t| t.is_active(now)) || self.closing.is_some() {
             return Some(now);
@@ -594,13 +597,16 @@ impl Ui {
                 } % count;
                 Some(self.activate(Target::Tab(model.tabs[next].id), model, now))
             }
-            Key::F5 => on_active(BrowserCommand::Reload),
+            Key::F5 => Some(self.activate(Target::Reload, model, now)),
             Key::Left if mods.alt => on_active(BrowserCommand::GoBack),
             Key::Right if mods.alt => on_active(BrowserCommand::GoForward),
+            Key::Home if mods.alt => Some(self.go_start_page(model, now)),
             Key::Char(c) if mods.primary && !mods.alt => match (c, mods.shift) {
                 ('t', false) => Some(self.activate(Target::NewTab, model, now)),
                 ('w', false) => on_active(BrowserCommand::CloseTab),
-                ('r', _) => on_active(BrowserCommand::Reload),
+                ('r', _) => Some(self.activate(Target::Reload, model, now)),
+                ('[', false) => on_active(BrowserCommand::GoBack),
+                (']', false) => on_active(BrowserCommand::GoForward),
                 ('l', false) => {
                     self.close_popover(now);
                     self.focus_on(Target::Address, false, model, now);
@@ -609,6 +615,7 @@ impl Ui {
                 }
                 ('d', false) => Some(self.activate(Target::Star, model, now)),
                 ('i', false) => Some(self.activate(Target::Ai, model, now)),
+                ('h', true) => Some(self.go_start_page(model, now)),
                 ('h' | 'y', false) => {
                     self.open_popover(PopoverKind::History, now);
                     Some(Vec::new())
@@ -733,7 +740,14 @@ impl Ui {
             Target::CloseWindow => vec![UiCommand::Window(WindowCommand::Close)],
             Target::Back => on_active(BrowserCommand::GoBack),
             Target::Forward => on_active(BrowserCommand::GoForward),
-            Target::Reload => on_active(BrowserCommand::Reload),
+            Target::Reload => {
+                if !model.on_new_tab_page() {
+                    self.reload_motion = Transition::at(0.0);
+                    let duration = self.duration(motion::MOVE);
+                    self.reload_motion.go(1.0, duration, Easing::Out, now);
+                }
+                on_active(BrowserCommand::Reload)
+            }
             Target::Address | Target::Search | Target::Prompt => {
                 self.focus_on(target, false, model, now);
                 Vec::new()
@@ -806,6 +820,7 @@ impl Ui {
     fn run_row(&mut self, action: RowAction, model: &UiModel, now: Instant) -> Vec<UiCommand> {
         match action {
             RowAction::NewTab => return self.activate(Target::NewTab, model, now),
+            RowAction::StartPage => return self.go_start_page(model, now),
             RowAction::ShowHistory => self.open_popover(PopoverKind::History, now),
             RowAction::ToggleBookmarksBar => {
                 return vec![UiCommand::ShowBookmarksBar(!model.show_bookmarks_bar)];
@@ -831,6 +846,11 @@ impl Ui {
             }
         }
         Vec::new()
+    }
+
+    fn go_start_page(&mut self, model: &UiModel, now: Instant) -> Vec<UiCommand> {
+        self.leave_page(now);
+        self.navigate(NEW_TAB_URL.to_string(), model)
     }
 
     fn navigate(&mut self, input: String, model: &UiModel) -> Vec<UiCommand> {

@@ -55,6 +55,18 @@ impl Tab {
         self.history_index + 1 < self.history.len()
     }
 
+    /// Borrow this tab's navigation history stack (oldest to newest).
+    #[must_use]
+    pub fn history(&self) -> &[Box<str>] {
+        &self.history
+    }
+
+    /// Index of the current entry inside [`Tab::history`].
+    #[must_use]
+    pub const fn history_index(&self) -> usize {
+        self.history_index
+    }
+
     /// Release spare heap capacity on metadata buffers (called on hibernation).
     pub fn shrink_memory(&mut self) {
         self.url.shrink_to_fit();
@@ -198,10 +210,35 @@ impl TabManager {
         scroll_y: f32,
         now_secs: u64,
     ) -> TabId {
+        let url_str = url.into();
+        let history = vec![url_str.clone()];
+        self.restore_lazy_tab_with_history(url_str, title, pinned, scroll_y, history, 0, now_secs)
+    }
+
+    /// Restore a lazy tab together with its saved back/forward navigation stack.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_lazy_tab_with_history(
+        &mut self,
+        url: impl Into<String>,
+        title: impl Into<String>,
+        pinned: bool,
+        scroll_y: f32,
+        history: Vec<String>,
+        history_index: usize,
+        now_secs: u64,
+    ) -> TabId {
         let id = TabId(self.next_id);
         self.next_id += 1;
         let url_str = url.into();
-        let boxed_url: Box<str> = url_str.clone().into_boxed_str();
+        let mut stack: Vec<Box<str>> = history
+            .into_iter()
+            .filter(|entry| !entry.is_empty())
+            .map(String::into_boxed_str)
+            .collect();
+        if stack.is_empty() {
+            stack.push(url_str.clone().into_boxed_str());
+        }
+        let clamped_index = history_index.min(stack.len() - 1);
         self.tabs.push(Tab {
             id,
             url: url_str,
@@ -210,8 +247,8 @@ impl TabManager {
             scroll_y,
             state: TabState::Unloaded,
             last_active_secs: now_secs,
-            history: vec![boxed_url],
-            history_index: 0,
+            history: stack,
+            history_index: clamped_index,
         });
         id
     }
@@ -299,6 +336,15 @@ impl TabManager {
         tab.url.push_str(&tab.history[tab.history_index]);
         tab.scroll_y = 0.0;
         Some(tab.url.as_str())
+    }
+
+    /// Update a tab's title (e.g. after navigating back/forward or receiving a page title).
+    pub fn set_title(&mut self, id: TabId, title: impl Into<String>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        tab.title = title.into();
+        true
     }
 
     /// Toggle whether a tab is pinned (pinned tabs are exempt from idle hibernation).

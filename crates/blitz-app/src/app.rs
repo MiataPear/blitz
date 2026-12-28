@@ -126,7 +126,6 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        self.backend.model.maximized = shell.window.is_maximized();
         let model = &self.backend.model;
         let (width, height) = (size.width as f32 / scale, size.height as f32 / scale);
         self.ui.layout(width, height, model);
@@ -225,7 +224,9 @@ impl App {
         match command {
             WindowCommand::Minimize => shell.window.set_minimized(true),
             WindowCommand::ToggleMaximize => {
-                shell.window.set_maximized(!shell.window.is_maximized());
+                let next = !shell.window.is_maximized();
+                shell.window.set_maximized(next);
+                self.backend.model.maximized = next;
             }
             WindowCommand::Drag => {
                 // Some platforms refuse when the button is already up; nothing to do then.
@@ -237,7 +238,7 @@ impl App {
 
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(shell) = &self.shell
-            && !shell.window.is_maximized()
+            && !self.backend.model.maximized
         {
             let size: LogicalSize<u32> = shell
                 .window
@@ -260,10 +261,12 @@ impl App {
     // --- Input ---------------------------------------------------------------------------------
 
     fn resize_direction(&self) -> Option<ResizeDirection> {
-        let shell = self.shell.as_ref()?;
-        if shell.window.is_maximized() {
+        // On macOS AppKit handles native window edge resizing directly on the full-size window,
+        // and winit's `drag_resize_window` is unsupported there.
+        if cfg!(target_os = "macos") || self.backend.model.maximized {
             return None;
         }
+        let _ = self.shell.as_ref()?;
         let (width, height) = self.ui.scene().size;
         let (x, y) = self.pointer;
         let (left, right) = (x < RESIZE_BORDER, x >= width - RESIZE_BORDER);
@@ -406,7 +409,7 @@ fn ui_key(event: &KeyEvent, shortcut: bool) -> Option<UiKey> {
             let typed = text.chars().next().map(|c| c.to_ascii_lowercase());
             // On layouts without Latin letters, fall back to the key's US position.
             typed
-                .filter(char::is_ascii_alphanumeric)
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '[' | ']'))
                 .or_else(|| physical_letter(event.physical_key))
                 .map(UiKey::Char)
         }
@@ -432,6 +435,8 @@ const fn physical_letter(key: PhysicalKey) -> Option<char> {
         KeyCode::KeyW => 'w',
         KeyCode::KeyX => 'x',
         KeyCode::KeyY => 'y',
+        KeyCode::BracketLeft => '[',
+        KeyCode::BracketRight => ']',
         _ => return None,
     })
 }
@@ -458,9 +463,22 @@ impl ApplicationHandler<UserEvent> for App {
             .with_title("Blitz")
             .with_inner_size(LogicalSize::new(width, height))
             .with_min_inner_size(LogicalSize::new(MIN_WINDOW.0, MIN_WINDOW.1))
-            .with_decorations(false)
             // AccessKit has to attach before the window is first shown.
             .with_visible(false);
+        #[cfg(target_os = "macos")]
+        let attributes = {
+            // Keep Titled|Resizable so winit's `is_maximized()` never mutates `NSWindow.styleMask`
+            // (which breaks macOS mouse click tracking) and native macOS edge resizing works.
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attributes
+                .with_decorations(true)
+                .with_fullsize_content_view(true)
+                .with_titlebar_transparent(true)
+                .with_title_hidden(true)
+                .with_titlebar_buttons_hidden(true)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let attributes = attributes.with_decorations(false);
         #[cfg(target_os = "windows")]
         let attributes = {
             use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
@@ -474,6 +492,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let access =
                     Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
                 window.set_ime_allowed(true);
+                self.backend.model.maximized = window.is_maximized();
                 self.shell = Some(Shell {
                     gpu,
                     artwork: Artwork::default(),
@@ -519,6 +538,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => self.quit(event_loop),
             WindowEvent::Resized(PhysicalSize { width, height }) => {
                 shell.gpu.resize(width, height);
+                self.backend.model.maximized = shell.window.is_maximized();
                 self.refresh();
             }
             WindowEvent::ScaleFactorChanged { .. } => self.refresh(),

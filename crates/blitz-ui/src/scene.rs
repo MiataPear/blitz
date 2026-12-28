@@ -80,6 +80,7 @@ impl Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowAction {
     NewTab,
+    StartPage,
     ShowHistory,
     ToggleBookmarksBar,
     ToggleReducedMotion,
@@ -744,6 +745,7 @@ fn popover_rows(
             300.0,
             vec![
                 row("New tab", NEW_TAB_KEYS, None, RowAction::NewTab),
+                row("Start page", START_PAGE_KEYS, None, RowAction::StartPage),
                 row("History", HISTORY_KEYS, None, RowAction::ShowHistory),
                 row(
                     "Bookmarks bar",
@@ -837,6 +839,11 @@ const NEW_TAB_KEYS: &str = if cfg!(target_os = "macos") {
     "⌘T"
 } else {
     "Ctrl+T"
+};
+const START_PAGE_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘⇧H"
+} else {
+    "Alt+Home"
 };
 const HISTORY_KEYS: &str = if cfg!(target_os = "macos") {
     "⌘Y"

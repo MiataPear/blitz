@@ -566,7 +566,23 @@ impl<R: Renderer> Painter<'_, R> {
 
         self.toolbar_button(Target::Reload, true, |p, r| {
             let tint = (!p.enabled(Target::Reload)).then(|| with_alpha(theme::TEXT_SECONDARY, 0.4));
-            p.icon(Icon::Reload, r.child(9.0, 9.0, 20.0, 20.0), tint);
+            let icon_rect = r.child(9.0, 9.0, 20.0, 20.0);
+            let spin = if p.ui.reload_motion.is_active(p.now) {
+                p.ui.reload_motion.value(p.now) * std::f32::consts::TAU
+            } else {
+                0.0
+            };
+            if spin > 0.0 {
+                let (cx, cy) = icon_rect.center();
+                p.canvas.save();
+                p.canvas.translate(cx, cy);
+                p.canvas.rotate(spin);
+                p.canvas.translate(-cx, -cy);
+                p.icon(Icon::Reload, icon_rect, tint);
+                p.canvas.restore();
+            } else {
+                p.icon(Icon::Reload, icon_rect, tint);
+            }
         });
 
         self.address();
