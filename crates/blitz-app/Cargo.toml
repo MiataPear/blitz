@@ -1,0 +1,33 @@
+[package]
+name = "blitz-app"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.92"
+license.workspace = true
+description = "The Blitz desktop browser."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "blitz"
+path = "src/main.rs"
+
+[features]
+default = []
+# Sample session (`--demo`) and one-frame screenshots (`--capture`) for design review.
+capture = ["dep:png"]
+
+[dependencies]
+accesskit.workspace = true
+accesskit_winit.workspace = true
+arboard.workspace = true
+blitz-runtime.workspace = true
+blitz-ui.workspace = true
+chrono.workspace = true
+femtovg.workspace = true
+glutin.workspace = true
+glutin-winit.workspace = true
+png = { workspace = true, optional = true }
+raw-window-handle.workspace = true
+winit.workspace = true

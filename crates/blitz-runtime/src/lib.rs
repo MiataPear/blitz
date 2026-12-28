@@ -11,6 +11,9 @@ use blitz_engine::{EngineError, IsolationMode, ViewportRect, WebEngine};
 use blitz_storage::{Bookmark, HistoryEntry, SavedSessionTab, Storage, StorageError};
 use thiserror::Error;
 
+/// Backend crates re-exported so UI crates only need to depend on `blitz-runtime`.
+pub use {blitz_config, blitz_core, blitz_engine, blitz_storage};
+
 /// Errors emitted by backend controller commands.
 #[derive(Debug, Error)]
 pub enum RuntimeError {

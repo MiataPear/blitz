@@ -1,0 +1,30 @@
+//! Native browser chrome for Blitz.
+//!
+//! The crate knows nothing about windows or OpenGL contexts. An app feeds it input and a
+//! [`UiModel`], runs the [`UiCommand`]s it returns against `blitz-runtime`, and hands it a
+//! `FemtoVG` canvas to paint on. See `docs/ui.md`.
+
+// Layout and painting code is dominated by short coordinate names and long drawing sequences.
+#![allow(
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
+
+pub mod access;
+pub mod field;
+pub mod geometry;
+pub mod icons;
+pub mod model;
+pub mod motion;
+pub mod paint;
+pub mod scene;
+pub mod state;
+pub mod text;
+pub mod theme;
+
+pub use access::{access_tree, target_for_node};
+pub use model::{NEW_TAB_URL, Protection, UiModel};
+pub use paint::Artwork;
+pub use scene::{MIN_WINDOW, Target};
+pub use state::{Key, Modifiers, PopoverKind, Ui, UiCommand, UiState, WindowCommand};

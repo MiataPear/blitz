@@ -1,0 +1,22 @@
+[package]
+name = "blitz-ui"
+version.workspace = true
+edition.workspace = true
+# femtovg 0.29 needs 1.92, which is also the toolchain pinned in rust-toolchain.toml.
+rust-version = "1.92"
+license.workspace = true
+description = "Native Blitz browser chrome: layout, painting, input, motion, and accessibility."
+
+[lints]
+workspace = true
+
+[dependencies]
+accesskit.workspace = true
+blitz-runtime.workspace = true
+cosmic-text.workspace = true
+femtovg.workspace = true
+taffy.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+blitz-runtime.workspace = true

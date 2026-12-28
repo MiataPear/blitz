@@ -5,7 +5,7 @@ A modern desktop web browser built in Rust for speed, simplicity, and productivi
 ## Architecture Split
 
 - **Core Backend (this workspace):** `blitz-config`, `blitz-storage`, `blitz-core`, `blitz-engine` (Servo + SpiderMonkey boundary), and `blitz-runtime` (`BrowserController` facade).
-- **Native UI (separate UI branch):** Consumes `blitz-runtime` (`BrowserCommand` / `BrowserSnapshot`) to render custom chrome with `Winit`, `FemtoVG`, `Taffy`, `Cosmic Text`, and `AccessKit`.
+- **Native UI:** `blitz-ui` (chrome) and `blitz-app` (the `blitz` binary) consume `blitz-runtime` (`BrowserCommand` / `BrowserSnapshot`) and render with `Winit`, `FemtoVG`, `Taffy`, `Cosmic Text`, and `AccessKit`. See [docs/ui.md](docs/ui.md).
 
 ## Engineering Priorities
 
@@ -37,6 +37,7 @@ Install Rust via [rustup](https://rustup.rs/), then:
 ```bash
 cargo test --workspace
 cargo run -p blitz-runtime -- --smoke
+cargo run --release -p blitz-app   # the browser window
 ```
 
 See [docs/architecture.md](docs/architecture.md) for crate boundaries, the UI integration contract, and profiling workflows.
