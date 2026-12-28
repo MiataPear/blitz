@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/blitz-adblock",
     "crates/blitz-config",
     "crates/blitz-storage",
     "crates/blitz-core",
@@ -27,6 +28,10 @@ thiserror = "2"
 # Storage
 rusqlite = { version = "0.37", features = ["bundled"] }
 
+# Ad blocking
+adblock = "0.14"
+ureq = "3"
+
 # Profiling
 dhat = "0.3"
 
@@ -46,6 +51,7 @@ unicode-segmentation = "1"
 winit = "0.30"
 
 # Internal Workspace Crates
+blitz-adblock = { path = "crates/blitz-adblock" }
 blitz-config = { path = "crates/blitz-config" }
 blitz-storage = { path = "crates/blitz-storage" }
 blitz-core = { path = "crates/blitz-core" }

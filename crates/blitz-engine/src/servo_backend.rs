@@ -12,6 +12,8 @@
 //!    `FemtoVG` UI chrome.
 //! 4. One Servo `WebView` per live (non-hibernated) [`blitz_core::TabId`], destroyed cleanly
 //!    when [`blitz_core::TabManager`] hibernates or closes a tab.
+//! 5. `WebViewDelegate::load_web_resource` asking the attached [`blitz_adblock::ContentBlocker`]
+//!    about every request and cancelling what it blocks. `docs/adblock.md` has the steps.
 
 use crate::{EngineConfig, EngineError};
 

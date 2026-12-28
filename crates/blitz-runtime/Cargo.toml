@@ -20,6 +20,7 @@ name = "blitz-backend"
 path = "src/main.rs"
 
 [dependencies]
+blitz-adblock.workspace = true
 blitz-config.workspace = true
 blitz-core.workspace = true
 blitz-engine.workspace = true

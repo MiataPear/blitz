@@ -114,14 +114,15 @@ impl Capture {
             _ => 0,
         };
         let id = backend.model.tabs[tab].id;
+        backend.sample_protection = Some(Protection {
+            connected: true,
+            filters_ready: true,
+            ads_blocked: 24,
+            trackers_blocked: 12,
+        });
         backend.dispatch(BrowserCommand::ActivateTab(id));
         let model = &mut backend.model;
         model.clock = "21:08".to_string();
-        model.protection = Protection {
-            connected: true,
-            ads_blocked: 24,
-            trackers_blocked: 12,
-        };
         ui.state.motion_paused = false;
         ui.layout(self.size.0 as f32, self.size.1 as f32, model);
         match self.scene.as_str() {

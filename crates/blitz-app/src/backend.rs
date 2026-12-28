@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use blitz_runtime::blitz_adblock::{FilterStore, FilterUpdate, FilterUpdater, HttpSource};
 use blitz_runtime::blitz_config::BlitzConfig;
 use blitz_runtime::blitz_engine::{EngineConfig, MockEngine};
 use blitz_runtime::blitz_storage::Storage;
@@ -18,7 +19,11 @@ pub struct Backend {
     controller: BrowserController<MockEngine>,
     config: BlitzConfig,
     config_path: Option<PathBuf>,
+    filter_updater: Option<FilterUpdater>,
     pub model: UiModel,
+    /// Numbers to show instead of the real ones in design screenshots.
+    #[cfg(feature = "capture")]
+    pub sample_protection: Option<blitz_ui::Protection>,
 }
 
 impl Backend {
@@ -65,9 +70,37 @@ impl Backend {
             controller: BrowserController::new(config.clone(), storage, engine),
             config,
             config_path,
+            filter_updater: None,
+            #[cfg(feature = "capture")]
+            sample_protection: None,
         };
         backend.refresh();
         backend
+    }
+
+    /// Download the filter lists and keep them fresh, once the web engine can use them.
+    pub fn start_filter_updates(&mut self, deliver: impl FnMut(FilterUpdate) + Send + 'static) {
+        if self.filter_updater.is_some() || !self.model.protection.connected {
+            return;
+        }
+        let store = profile_dir().map(|dir| FilterStore::new(dir.join("filters")));
+        match FilterUpdater::start(HttpSource::default(), store, deliver) {
+            Ok(updater) => self.filter_updater = Some(updater),
+            Err(error) => eprintln!("blitz: ads won't be blocked this session: {error}"),
+        }
+    }
+
+    /// Use a filter list that arrived from the background, or log why it did not.
+    pub fn apply_filter_update(&mut self, update: FilterUpdate) {
+        match update {
+            Ok(filters) => {
+                if let Err(error) = self.controller.load_filters(&filters) {
+                    eprintln!("blitz: {error}");
+                }
+            }
+            Err(error) => eprintln!("blitz: {error}"),
+        }
+        self.refresh();
     }
 
     pub const fn window_size(&self) -> (u32, u32) {
@@ -138,6 +171,10 @@ impl Backend {
 
     fn refresh(&mut self) {
         self.model.apply_snapshot(self.controller.snapshot());
+        #[cfg(feature = "capture")]
+        if let Some(sample) = self.sample_protection {
+            self.model.protection = sample;
+        }
         match self.load_lists() {
             Ok(()) => {}
             Err(error) => eprintln!("blitz: could not read bookmarks or history: {error}"),

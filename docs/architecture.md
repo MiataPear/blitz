@@ -9,6 +9,7 @@ Blitz is a native desktop web browser written in Rust focused on minimal RAM/CPU
 | `crates/blitz-config` | TOML + Serde | Configuration parsing, defaults, resource-budget validation |
 | `crates/blitz-storage` | SQLite + `rusqlite` (bundled, WAL, 2 MiB cache) | Bookmarks CRUD, history search/pruning, lazy session-tab persistence |
 | `crates/blitz-core` | Pure Rust | `TabManager` (lazy loading, automatic hibernation, per-tab back/forward stack) and `BoundedCache` (strict entry + byte LRU) |
+| `crates/blitz-adblock` | Brave's `adblock` + `ureq` | `ContentBlocker` (ads, trackers, counts, pause) and background filter list updates. See [docs/adblock.md](adblock.md). |
 | `crates/blitz-engine` | Servo + SpiderMonkey boundary | `WebEngine` trait, `IsolationMode`, `EngineConfig`, `MockEngine`, `servo_backend` scaffold |
 | `crates/blitz-runtime` | Backend facade + DHAT harness | `BrowserController` API (`BrowserCommand`, `BrowserEvent`, `BrowserSnapshot`) + `blitz-backend` headless smoke/profiling binary |
 | `crates/blitz-ui` | Taffy + FemtoVG + Cosmic Text + AccessKit | Native custom browser chrome (layout, painting, text editing, motion, accessibility; zero window/GL dependencies). See [docs/ui.md](ui.md). |
@@ -26,6 +27,7 @@ Blitz is a native desktop web browser written in Rust focused on minimal RAM/CPU
 - **Idle-zero event loop:** Winit uses `ControlFlow::WaitUntil` and sleeps whenever animations/wallpaper are inactive or unfocused.
 - **Automatic tab hibernation:** Non-pinned background tabs exceeding `hibernate_after_secs` or `max_live_tabs` transition to `TabState::Hibernated`, triggering `WebEngine::destroy_webview` while retaining URL, title, history stack, and scroll offset.
 - **Bounded caches:** `BoundedCache<K, V>` enforces strict entry-count and byte caps via deterministic LRU eviction. SQLite runs in WAL mode with `PRAGMA cache_size = -2000` (~2 MiB cap).
+- **Honest protection:** The UI only claims to block ads, and filter lists are only downloaded, when `WebEngine::blocks_requests` is `true`.
 - **Process isolation:** `EngineConfig` defaults to `IsolationMode::MultiProcessSandboxed` for Servo's multiprocess + OS-sandboxing boundary.
 
 ## Profiling & Testing

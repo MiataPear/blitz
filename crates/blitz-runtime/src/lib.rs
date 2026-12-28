@@ -5,6 +5,9 @@
 //! immutable [`BrowserSnapshot`] state without coupling to SQLite, hibernation rules,
 //! or Servo engine internals.
 
+use std::rc::Rc;
+
+use blitz_adblock::{CompiledList, ContentBlocker, FilterError, FilterList};
 use blitz_config::BlitzConfig;
 use blitz_core::{BoundedCache, TabId, TabManager, TabPolicy, TabState};
 use blitz_engine::{EngineError, IsolationMode, ViewportRect, WebEngine};
@@ -12,7 +15,7 @@ use blitz_storage::{Bookmark, HistoryEntry, SavedSessionTab, Storage, StorageErr
 use thiserror::Error;
 
 /// Backend crates re-exported so UI crates only need to depend on `blitz-runtime`.
-pub use {blitz_config, blitz_core, blitz_engine, blitz_storage};
+pub use {blitz_adblock, blitz_config, blitz_core, blitz_engine, blitz_storage};
 
 /// Errors emitted by backend controller commands.
 #[derive(Debug, Error)]
@@ -21,6 +24,8 @@ pub enum RuntimeError {
     Storage(#[from] StorageError),
     #[error("engine error: {0}")]
     Engine(#[from] EngineError),
+    #[error("ad blocker error: {0}")]
+    Filters(#[from] FilterError),
     #[error("tab {0:?} does not exist")]
     UnknownTab(TabId),
 }
@@ -58,6 +63,8 @@ pub enum BrowserCommand {
         title: String,
         folder: String,
     },
+    /// Pause or resume the ad blocker for every site. Lasts until Blitz restarts.
+    SetBlockingPaused(bool),
     /// Run an idle sweep to hibernate inactive background tabs and reclaim engine RAM.
     TickHibernation,
     /// Persist open tabs to SQLite for lazy startup restore.
@@ -100,6 +107,18 @@ pub struct TabSnapshot {
     pub can_go_forward: bool,
 }
 
+/// What the ad blocker is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProtectionSnapshot {
+    /// The web engine cancels the requests the blocker rejects.
+    pub connected: bool,
+    /// Every filter list is loaded.
+    pub filters_ready: bool,
+    /// Counts since Blitz started.
+    pub ads_blocked: u32,
+    pub trackers_blocked: u32,
+}
+
 /// Read-only snapshot of the entire backend state for UI rendering.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrowserSnapshot {
@@ -113,6 +132,7 @@ pub struct BrowserSnapshot {
     pub cache_entries: usize,
     pub cache_bytes: usize,
     pub cache_max_bytes: usize,
+    pub protection: ProtectionSnapshot,
 }
 
 /// Core backend orchestrator combining configuration, SQLite persistence,
@@ -124,13 +144,17 @@ pub struct BrowserController<E: WebEngine> {
     tabs: TabManager,
     cache: BoundedCache<String, Vec<u8>>,
     engine: E,
+    /// Shared with `engine`, which asks it about every request.
+    blocker: Rc<ContentBlocker>,
     viewport: ViewportRect,
 }
 
 impl<E: WebEngine> BrowserController<E> {
     /// Construct a new [`BrowserController`] backed by `config`, `storage`, and `engine`.
     #[must_use]
-    pub fn new(config: BlitzConfig, storage: Storage, engine: E) -> Self {
+    pub fn new(config: BlitzConfig, storage: Storage, mut engine: E) -> Self {
+        let blocker = Rc::new(ContentBlocker::default());
+        engine.attach_blocker(Rc::clone(&blocker));
         let viewport = ViewportRect {
             x: 0,
             y: 0,
@@ -148,6 +172,7 @@ impl<E: WebEngine> BrowserController<E> {
             tabs,
             cache,
             engine,
+            blocker,
             viewport,
         }
     }
@@ -232,6 +257,10 @@ impl<E: WebEngine> BrowserController<E> {
             BrowserCommand::ToggleBookmark { url, title, folder } => {
                 self.handle_toggle_bookmark(&url, &title, &folder, now_secs)
             }
+            BrowserCommand::SetBlockingPaused(paused) => {
+                self.blocker.set_paused(paused);
+                Ok(Vec::new())
+            }
             BrowserCommand::TickHibernation => Ok(self.handle_hibernation_tick(now_secs)),
             BrowserCommand::SaveSession => self.handle_save_session(),
         }
@@ -276,7 +305,18 @@ impl<E: WebEngine> BrowserController<E> {
             cache_entries: self.cache.len(),
             cache_bytes: self.cache.total_bytes(),
             cache_max_bytes: self.cache.max_bytes(),
+            protection: ProtectionSnapshot {
+                connected: self.engine.blocks_requests(),
+                filters_ready: self.blocker.is_ready(),
+                ads_blocked: self.blocker.blocked(FilterList::Ads),
+                trackers_blocked: self.blocker.blocked(FilterList::Trackers),
+            },
         }
+    }
+
+    /// Start blocking with `filters`, replacing an older version of the same list.
+    pub fn load_filters(&self, filters: &CompiledList) -> Result<(), RuntimeError> {
+        Ok(self.blocker.load(filters)?)
     }
 
     /// Store an asset (e.g. favicon or thumbnail bytes) inside the bounded memory cache.
@@ -702,6 +742,8 @@ fn derive_title_from_url(url: &str) -> String {
 mod tests {
     use blitz_engine::{EngineConfig, MockEngine};
 
+    use blitz_adblock::{ResourceKind, Verdict};
+
     use super::*;
 
     fn test_controller() -> BrowserController<MockEngine> {
@@ -983,5 +1025,74 @@ mod tests {
             ctrl.resolve_omnibox_input("github.com/MiataPear/blitz"),
             "https://github.com/MiataPear/blitz"
         );
+    }
+
+    #[test]
+    fn requests_are_blocked_counted_and_paused_through_the_controller() {
+        let config = BlitzConfig::default();
+        let engine = MockEngine::new(EngineConfig::from(&config.security)).with_request_blocking();
+        let storage = Storage::open_in_memory().expect("in-memory db");
+        let mut controller = BrowserController::new(config, storage, engine);
+        controller
+            .dispatch(
+                BrowserCommand::OpenTab {
+                    url: "https://news.example".to_string(),
+                    title: None,
+                    activate: true,
+                },
+                1,
+            )
+            .expect("open tab");
+        let tab = controller.snapshot().active_tab.expect("active tab");
+        let blocks = |controller: &BrowserController<MockEngine>, url| {
+            controller
+                .engine
+                .simulate_request(tab, url, ResourceKind::Script)
+                .expect("live tab")
+                != Verdict::Allow
+        };
+        let (ad, tracker) = ("https://ads.example/a.js", "https://track.example/t.js");
+
+        // Nothing is blocked, or claimed to be, before the lists arrive.
+        assert!(!blocks(&controller, ad));
+        let protection = controller.snapshot().protection;
+        assert!(protection.connected && !protection.filters_ready);
+
+        for (list, rule) in [
+            (FilterList::Ads, "||ads.example^"),
+            (FilterList::Trackers, "||track.example^"),
+        ] {
+            let filters = CompiledList::compile(list, rule.to_string());
+            controller.load_filters(&filters).expect("load filters");
+        }
+        assert!(blocks(&controller, ad) && blocks(&controller, ad) && blocks(&controller, tracker));
+        assert!(!blocks(&controller, "https://news.example/app.js"));
+
+        controller
+            .dispatch(BrowserCommand::SetBlockingPaused(true), 2)
+            .expect("pause");
+        assert!(!blocks(&controller, ad));
+        assert_eq!(
+            controller.snapshot().protection,
+            ProtectionSnapshot {
+                connected: true,
+                filters_ready: true,
+                ads_blocked: 2,
+                trackers_blocked: 1,
+            }
+        );
+        controller
+            .dispatch(BrowserCommand::SetBlockingPaused(false), 3)
+            .expect("resume");
+        assert!(blocks(&controller, ad));
+    }
+
+    #[test]
+    fn an_engine_that_loads_nothing_does_not_claim_protection() {
+        let config = BlitzConfig::default();
+        let engine = MockEngine::new(EngineConfig::from(&config.security));
+        let storage = Storage::open_in_memory().expect("in-memory db");
+        let controller = BrowserController::new(config, storage, engine);
+        assert!(!controller.snapshot().protection.connected);
     }
 }

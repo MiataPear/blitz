@@ -1,0 +1,16 @@
+[package]
+name = "blitz-adblock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ad and tracker blocking for Blitz, built on Brave's adblock engine."
+
+[lints]
+workspace = true
+
+[dependencies]
+adblock.workspace = true
+thiserror.workspace = true
+ureq.workspace = true

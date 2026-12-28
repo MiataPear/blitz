@@ -1281,10 +1281,12 @@ impl<R: Renderer> Painter<'_, R> {
         };
         self.text(label, STATUS, color, card.x + 15.0, card.y + 12.0);
         // Never claim protection the engine is not providing.
-        let detail = if self.model.protection.connected {
-            "All websites"
-        } else {
+        let detail = if !self.model.protection.connected {
             "Waiting for the web engine"
+        } else if !self.model.protection.filters_ready {
+            "Getting the filter lists"
+        } else {
+            "All websites"
         };
         self.text(
             detail,

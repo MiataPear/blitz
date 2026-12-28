@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use accesskit::{Action, ActionRequest};
 use accesskit_winit::Adapter;
 use blitz_runtime::BrowserCommand;
+use blitz_runtime::blitz_adblock::FilterUpdate;
 use blitz_runtime::blitz_engine::ViewportRect;
 use blitz_ui::{
     Artwork, Key as UiKey, MIN_WINDOW, Modifiers, Ui, UiCommand, WindowCommand, access_tree,
@@ -31,6 +32,7 @@ const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
 #[derive(Debug)]
 pub enum UserEvent {
     Access(accesskit_winit::Event),
+    Filters(FilterUpdate),
 }
 
 impl From<accesskit_winit::Event> for UserEvent {
@@ -518,7 +520,14 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        let UserEvent::Access(event) = event;
+        let event = match event {
+            UserEvent::Access(event) => event,
+            UserEvent::Filters(update) => {
+                self.backend.apply_filter_update(update);
+                self.refresh();
+                return;
+            }
+        };
         match event.window_event {
             accesskit_winit::WindowEvent::InitialTreeRequested => self.refresh(),
             accesskit_winit::WindowEvent::ActionRequested(request) => {
