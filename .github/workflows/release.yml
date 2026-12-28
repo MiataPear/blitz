@@ -16,8 +16,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RELEASE_PACKAGE: blitz-app
-  RELEASE_BIN: blitz
 
 jobs:
   build:
@@ -57,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Determine release version
+      - name: Determine release metadata
         id: meta
         shell: bash
         run: |
@@ -67,11 +65,20 @@ jobs:
             echo "version=${{ inputs.version || 'dev' }}" >> "$GITHUB_OUTPUT"
           fi
 
+          # Auto-detect the desktop app once the UI branch merges `crates/blitz-app`.
+          if [[ -f "crates/blitz-app/Cargo.toml" ]]; then
+            echo "package=blitz-app" >> "$GITHUB_OUTPUT"
+            echo "bin=blitz" >> "$GITHUB_OUTPUT"
+          else
+            echo "package=blitz-runtime" >> "$GITHUB_OUTPUT"
+            echo "bin=blitz-backend" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install Linux ARM64 cross-compiler
         if: matrix.cross_linux_arm64 == true
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 
       - uses: dtolnay/rust-toolchain@1.92.0
         with:
@@ -87,19 +94,21 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          PKG_CONFIG_ALLOW_CROSS: "1"
         run: |
           cargo build --release --locked \
             --target "${{ matrix.target }}" \
-            -p "${RELEASE_PACKAGE}" \
-            --bin "${RELEASE_BIN}"
+            -p "${{ steps.meta.outputs.package }}" \
+            --bin "${{ steps.meta.outputs.bin }}"
 
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          STAGE="${RELEASE_BIN}-${{ steps.meta.outputs.version }}-${{ matrix.label }}"
+          BIN="${{ steps.meta.outputs.bin }}"
+          STAGE="${BIN}-${{ steps.meta.outputs.version }}-${{ matrix.label }}"
           mkdir -p "dist/${STAGE}"
-          cp "target/${{ matrix.target }}/release/${RELEASE_BIN}${{ matrix.ext }}" "dist/${STAGE}/"
+          cp "target/${{ matrix.target }}/release/${BIN}${{ matrix.ext }}" "dist/${STAGE}/"
           cp README.md "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
@@ -107,9 +116,10 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $stage = "${env:RELEASE_BIN}-${{ steps.meta.outputs.version }}-${{ matrix.label }}"
+          $bin = "${{ steps.meta.outputs.bin }}"
+          $stage = "${bin}-${{ steps.meta.outputs.version }}-${{ matrix.label }}"
           New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${env:RELEASE_BIN}${{ matrix.ext }}" "dist/$stage/"
+          Copy-Item "target/${{ matrix.target }}/release/${bin}${{ matrix.ext }}" "dist/$stage/"
           Copy-Item "README.md" "dist/$stage/"
           Compress-Archive -Path "dist/$stage/*" -DestinationPath "dist/$stage.zip" -Force
 
@@ -150,7 +160,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release-assets/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "Blitz ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Blitz ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
