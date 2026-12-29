@@ -1244,6 +1244,7 @@ mod live {
             let now = Instant::now();
             self.servo.spin_event_loop();
             self.shared.holding.caught_up(now);
+            self.ask_for_names();
             self.shared.report_popups();
             self.shared.give_up(&PageFailure::NotReady, |one| {
                 one.since.elapsed() >= PAGE_PATIENCE
@@ -1283,6 +1284,20 @@ mod live {
             webview.load(url);
             let shared = Rc::clone(&self.shared);
             webview.evaluate_javascript("0", move |_| shared.ask_again.borrow_mut().push(view));
+        }
+
+        /// Find out which document each new page is, so that its pop-ups can be named.
+        fn ask_for_names(&self) {
+            for webview in self.views.values() {
+                let view = webview.id();
+                if self.shared.popups.is_unasked(view) {
+                    let (text, script) = self.shared.popups.question(view);
+                    let shared = Rc::clone(&self.shared);
+                    webview.evaluate_javascript(script, move |_| {
+                        shared.popups.question_answered(&text);
+                    });
+                }
+            }
         }
 
         fn leave_popups(&self, webview: &WebView) {

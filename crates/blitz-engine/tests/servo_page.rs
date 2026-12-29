@@ -345,12 +345,20 @@ impl Browser {
 
     /// Submit the form, and close the tab before Blitz has even heard of that.
     fn submit_and_close(&mut self) {
-        self.click_by_hand("Send");
-        // One spin lets the page submit. The request comes after it, and stays unheard of.
-        thread::sleep(QUIET);
-        self.spin();
-        thread::sleep(QUIET);
-        self.engine.destroy_webview(TAB);
+        for _ in 0..20 {
+            self.click_by_hand("Send");
+            // One spin lets the page submit. The request comes after it, and mostly stays unheard of.
+            thread::sleep(QUIET);
+            self.spin();
+            let Some((tab, id, _)) = self.held.pop_front() else {
+                thread::sleep(QUIET);
+                self.engine.destroy_webview(TAB);
+                return;
+            };
+            // It came during that very spin.
+            self.refuse(tab, id);
+        }
+        panic!("Blitz always heard of the submission");
     }
 
     /// Read until `text` is on the page, which can still be on its way.
@@ -465,6 +473,7 @@ fn pages_in_servo() {
     a_page_can_not_make_blitz_press_anything(&mut browser);
     pop_ups_are_reported_and_answered(&mut browser);
     a_pop_up_names_the_site_that_asked(&mut browser);
+    an_old_page_never_has_the_name_of_the_new_one(&mut browser);
     hostile_pop_ups_are_cut_and_cleaned(&mut browser);
     leaving_a_page_answers_its_pop_up(&mut browser);
     a_pestering_page_can_be_left(&mut browser);
@@ -1928,10 +1937,25 @@ fn pop_up(event: &EngineEvent) -> Option<PopUp> {
     }
 }
 
+/// The name of a site in a pop-up.
+fn host(site: &str) -> String {
+    site.replace("http://", "")
+}
+
 impl Browser {
-    /// The host and port of this site.
-    fn host(&self) -> String {
-        self.site.replace("http://", "")
+    /// Two sites whose pages run at the same time: Servo has a script thread for each host.
+    fn unrelated_sites(&self) -> [String; 2] {
+        let other = self.other_site.replace("127.0.0.1", "localhost");
+        [self.site.clone(), other]
+    }
+
+    /// The page asks, and has the name `site`.
+    fn asks_as(&mut self, site: &str) {
+        let asked = self.raise("Ask");
+        assert_eq!(asked.message, "Delete it?");
+        assert_eq!(asked.site, site);
+        self.engine.answer_dialog(asked.id, DialogAnswer::Cancel);
+        self.wait_to_read("Got false");
     }
 
     /// Click a button that raises a pop-up.
@@ -1966,7 +1990,7 @@ fn pop_ups_are_reported_and_answered(browser: &mut Browser) {
     browser.engine.set_guarded(TAB, false);
     browser.open("dialogs.html");
     let asked = browser.raise("Ask");
-    assert_eq!(asked.site, browser.host());
+    assert_eq!(asked.site, host(&browser.site));
     assert_eq!(asked.kind, DialogKind::Confirm);
     assert_eq!(asked.message, "Delete it?");
     // What is asked of the page meanwhile is answered once it goes on.
@@ -2007,51 +2031,51 @@ fn pop_ups_are_reported_and_answered(browser: &mut Browser) {
 }
 
 fn a_pop_up_names_the_site_that_asked(browser: &mut Browser) {
-    // Raised while its page is still taking over from another one, it must not get that one's name.
-    let (here, there) = (browser.site.clone(), browser.other_site.clone());
-    let mut from = here.clone();
-    for _ in 0..6 {
-        let to = if from == here { &there } else { &here };
-        let next = format!("{to}/dialogs.html%3Fnow");
-        let url = format!("{from}/dialogs.html?next={next}");
+    // The first page of a tab.
+    browser.engine.destroy_webview(TAB);
+    let sites = browser.unrelated_sites();
+    let url = format!("{}/dialogs.html", sites[0]);
+    let made = browser.engine.create_webview(TAB, &url, VIEW);
+    made.expect("a web view");
+    browser.wait_for_load("the first page");
+    browser.asks_as(&host(&sites[0]));
+
+    // Then one site after the other. A pop-up can come before the news that its page took over.
+    for turn in 0..6 {
+        let (from, to) = (&sites[turn % 2], &sites[(turn + 1) % 2]);
+        let url = format!("{from}/dialogs.html?next={to}/dialogs.html%3Fnow");
         browser.engine.navigate(TAB, &url).expect("a navigation");
-        browser.wait_for_load("the first page");
+        browser.wait_for_load("the page before");
+        browser.asks_as(&host(from));
         let asked = browser.raise("Leave");
         assert_eq!(asked.message, "While loading");
-        let own = to.replace("http://", "");
-        assert!(
-            asked.site == own || asked.site.is_empty(),
-            "{} for {own}",
-            asked.site
-        );
-        browser
-            .engine
-            .answer_dialog(asked.id, DialogAnswer::Ok(None));
+        assert_ne!(asked.site, host(from), "the page before was named");
+        assert!(asked.site.is_empty() || asked.site == host(to));
+        let ok = DialogAnswer::Ok(None);
+        browser.engine.answer_dialog(asked.id, ok);
         browser.wait_for_rest();
         browser.wait_to_read("Got true");
-        // Once it is in place there is no doubt.
-        let again = browser.raise("Ask");
-        assert!(again.site == own || again.site == asked.site);
-        browser.engine.answer_dialog(again.id, DialogAnswer::Cancel);
-        browser.wait_to_read("Got false");
-        from.clone_from(to);
+        browser.asks_as(&host(to));
     }
 
-    // The same page once more has the same name, also while loading.
-    browser.open("dialogs.html");
-    let url = format!("{here}/dialogs.html?now");
-    browser.engine.navigate(TAB, &url).expect("a navigation");
-    let asked = browser.wait("a pop-up", pop_up);
-    assert_eq!(asked.site, browser.host());
-    browser.engine.reload(TAB, &url).expect("a reload");
-    browser.wait_for_gone(asked.id);
-    let again = browser.wait("the pop-up of the new page", pop_up);
-    assert_eq!(again.site, browser.host());
-    browser
-        .engine
-        .answer_dialog(again.id, DialogAnswer::Ok(None));
-    browser.wait_for_rest();
-    browser.wait_to_read("Got true");
+    // Back to the site before, where Servo wakes the page up again.
+    browser.click_by_hand("Back");
+    let before = format!("{}/dialogs.html", sites[1]);
+    browser.wait("the page before", |event| {
+        let back = matches!(event, EngineEvent::UrlChanged { url, .. } if url.starts_with(&before));
+        back.then_some(())
+    });
+    browser.stay_quiet();
+    browser.asks_as(&host(&sites[1]));
+
+    // A page that has a `confirm` of its own is not asked, and has no name.
+    browser.open("dialogs.html?own");
+    browser.stay_quiet();
+    browser.wait_to_read("Nothing yet");
+    let told = browser.raise("Tell");
+    assert_eq!(told.site, "");
+    browser.engine.answer_dialog(told.id, DialogAnswer::Cancel);
+    browser.wait_to_read("Got undefined");
 
     let page = "data:text/html,<title>No site</title><button onclick=\"confirm('Who?')\">Ask";
     browser.engine.navigate(TAB, page).expect("a navigation");
@@ -2059,6 +2083,54 @@ fn a_pop_up_names_the_site_that_asked(browser: &mut Browser) {
     let asked = browser.raise("Ask");
     assert_eq!(asked.site, "");
     browser.engine.answer_dialog(asked.id, DialogAnswer::Cancel);
+}
+
+/// How a page can go on asking after another one took its place.
+#[derive(Debug, Clone, Copy)]
+enum Lingers {
+    AfterLeaving,
+    WhileUnloading,
+    WhileBlitzLeaves,
+}
+
+fn an_old_page_never_has_the_name_of_the_new_one(browser: &mut Browser) {
+    let sites = browser.unrelated_sites();
+    // Whether Blitz has seen it ask before makes a difference.
+    for (turn, asked_before) in [false, true, false, true].into_iter().enumerate() {
+        for lingers in [
+            Lingers::AfterLeaving,
+            Lingers::WhileUnloading,
+            Lingers::WhileBlitzLeaves,
+        ] {
+            let (from, to) = (&sites[turn / 2], &sites[1 - turn / 2]);
+            let next = format!("{to}/dialogs.html");
+            let unload = match lingers {
+                Lingers::AfterLeaving => "",
+                Lingers::WhileUnloading | Lingers::WhileBlitzLeaves => "unload&",
+            };
+            let url = format!("{from}/dialogs.html?{unload}next={next}");
+            browser.engine.navigate(TAB, &url).expect("a navigation");
+            browser.wait_for_load("the old page");
+            if asked_before {
+                browser.asks_as(&host(from));
+            }
+            match lingers {
+                Lingers::AfterLeaving => browser.click_by_hand("Linger"),
+                Lingers::WhileUnloading => browser.click_by_hand("Leave"),
+                Lingers::WhileBlitzLeaves => {
+                    browser.engine.navigate(TAB, &next).expect("a navigation");
+                }
+            }
+            for event in browser.spin_for(Duration::from_millis(2_500)) {
+                if let Some(old) = pop_up(&event) {
+                    assert_eq!(old.message, "Old words");
+                    assert_ne!(old.site, host(to), "{lingers:?}, {asked_before}");
+                    browser.engine.answer_dialog(old.id, DialogAnswer::Cancel);
+                }
+            }
+            browser.asks_as(&host(to));
+        }
+    }
 }
 
 fn hostile_pop_ups_are_cut_and_cleaned(browser: &mut Browser) {
@@ -2074,7 +2146,10 @@ fn hostile_pop_ups_are_cut_and_cleaned(browser: &mut Browser) {
     browser.click_by_hand("Pester from frames");
     let mut raised = 0;
     browser.wait("a few pop-ups", |event| {
-        raised += usize::from(pop_up(event).is_some());
+        if let Some(framed) = pop_up(event) {
+            assert_eq!(framed.site, "", "a frame is not the page around it");
+            raised += 1;
+        }
         (raised == 8).then_some(())
     });
     let more = browser.spin_for(QUIET);

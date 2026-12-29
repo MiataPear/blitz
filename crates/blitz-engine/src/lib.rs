@@ -3,6 +3,8 @@
 pub mod dns;
 #[cfg(feature = "servo-backend")]
 mod holding;
+#[cfg(feature = "servo-backend")]
+mod naming;
 pub mod page;
 #[cfg(feature = "servo-backend")]
 mod popups;

@@ -3,12 +3,9 @@
 //! A page's script stands still while its pop-up waits. Dropping a pop-up answers it: Cancel, or OK
 //! for an alert.
 //!
-//! Servo names the document that asks only by a number, and says apart from that when a page takes
-//! the place of another. So a pop-up raised around that time could be of either page. Rather than
-//! give one page's words the name of another, Blitz then names neither.
+//! A pop-up has the name of a site only if [`Naming`] is certain of it. Otherwise it has none.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use blitz_core::TabId;
@@ -18,17 +15,22 @@ use blitz_core::page::{
 use servo::{EmbedderControlId, SimpleDialog, WebViewId};
 use url::Url;
 
+use crate::naming::Naming;
+
 /// How many pop-ups wait for a WebView. A page raises one at a time, but its frames can add theirs.
 const MAX_WAITING: usize = 8;
 
-/// How long the news that a page took over can lag behind that page's first pop-up, or an old page's
-/// last pop-up behind that news.
+/// How long to hold a pop-up back that comes while a page starts. The news that this page took over
+/// is mostly there by then, which answers what the page before still asked. No name depends on it.
 const LAG: Duration = Duration::from_millis(100);
+
+/// How long to wait for the result of a question that a document has raised already.
+const RESULT: Duration = Duration::from_secs(1);
 
 /// How long a page that is being left has its pop-ups answered unseen, if no other page comes.
 const LEAVING: Duration = Duration::from_secs(15);
 
-/// How many documents that raised pop-ups are remembered.
+/// How many documents that asked or were asked are remembered.
 const MAX_ASKERS: usize = 256;
 
 struct PopUp {
@@ -43,9 +45,7 @@ struct PopUp {
 
 /// A document that raised a pop-up before.
 struct Asker {
-    document: EmbedderControlId,
-    /// Decided once, so that a page can't change its name by staying on after the next one came.
-    site: Option<String>,
+    document: Document,
     quiet: Quiet,
 }
 
@@ -57,11 +57,14 @@ enum Quiet {
     ForGood,
 }
 
-/// What a WebView shows.
-struct Place {
-    site: Option<String>,
-    /// When it last got another site.
-    changed: Option<Instant>,
+/// A document that raises pop-ups. Its other pop-ups have the same number.
+#[derive(Debug, Clone, Copy)]
+struct Document(EmbedderControlId);
+
+impl PartialEq for Document {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.webview_id == other.0.webview_id && self.0.pipeline_id == other.0.pipeline_id
+    }
 }
 
 /// The pop-ups of all WebViews. What was reported and is now gone is returned as news.
@@ -69,7 +72,7 @@ struct Place {
 pub struct PopUps {
     waiting: RefCell<Vec<PopUp>>,
     askers: RefCell<Vec<Asker>>,
-    places: RefCell<HashMap<WebViewId, Place>>,
+    naming: RefCell<Naming<WebViewId, Document>>,
     /// Whether the browser is closing.
     closing: Cell<bool>,
 }
@@ -77,9 +80,14 @@ pub struct PopUps {
 impl PopUps {
     /// Take in a pop-up. `sure` if its WebView is not about to show another page.
     pub fn raise(&self, from: EmbedderControlId, dialog: SimpleDialog, sure: bool) {
+        if let SimpleDialog::Confirm(_) = &dialog
+            && self.is_ours(from, dialog.message())
+        {
+            return;
+        }
         let now = Instant::now();
         let quiet = self.askers.borrow().iter().any(|one| {
-            same_document(one.document, from)
+            one.document == Document(from)
                 && match one.quiet {
                     Quiet::No => false,
                     Quiet::Until(end) => now < end,
@@ -101,6 +109,11 @@ impl PopUps {
             sure,
             told: None,
         });
+    }
+
+    fn is_ours(&self, from: EmbedderControlId, text: &str) -> bool {
+        let mut naming = self.naming.borrow_mut();
+        naming.is_ours(from.webview_id, Document(from), text)
     }
 
     /// Whether some pop-up is still to be reported.
@@ -145,31 +158,57 @@ impl PopUps {
         news
     }
 
-    /// The site to name for a pop-up, or `None` if it is too early to tell.
+    /// The site to name for a pop-up, or `None` if that may still become clear.
     fn site_of(&self, one: &PopUp) -> Option<String> {
-        let mut askers = self.askers.borrow_mut();
-        let known = askers
-            .iter()
-            .find(|asker| same_document(asker.document, one.from));
-        let site = if let Some(asker) = known {
-            asker.site.clone()
-        } else {
-            if !one.sure && one.since.elapsed() < LAG {
-                return None;
-            }
-            let places = self.places.borrow();
-            let site = places
-                .get(&one.from.webview_id)
-                .filter(|place| {
-                    place
-                        .changed
-                        .is_none_or(|at| one.since.saturating_duration_since(at) >= LAG)
-                })
-                .and_then(|place| place.site.clone());
-            remember(&mut askers, one.from, site.clone(), Quiet::No);
-            site
+        let naming = self.naming.borrow();
+        let (view, document) = (one.from.webview_id, Document(one.from));
+        let waited = one.since.elapsed();
+        let soon = (naming.is_almost_named(document) && waited < RESULT)
+            || (!naming.is_named(view, document) && !one.sure && waited < LAG);
+        if soon {
+            return None;
+        }
+        self.know(document);
+        Some(
+            naming
+                .site_of(view, document)
+                .unwrap_or_default()
+                .to_string(),
+        )
+    }
+
+    /// Whether Blitz should ask the page of a WebView to say which document it is.
+    pub fn is_unasked(&self, view: WebViewId) -> bool {
+        self.naming.borrow_mut().is_unasked(view)
+    }
+
+    /// The question for that: a text, and a script that raises a pop-up with it. A page that has a
+    /// `confirm` of its own is left alone, as it could show the text.
+    pub fn question(&self, view: WebViewId) -> (String, String) {
+        let text = self.naming.borrow_mut().ask(view);
+        let script = format!(
+            "(() => {{
+                const ask = window.confirm;
+                if (typeof ask !== 'function') return;
+                const code = Function.prototype.toString.call(ask);
+                if (code.includes('[native code]')) ask.call(window, '{text}');
+            }})()"
+        );
+        (text, script)
+    }
+
+    /// The question's script has run.
+    pub fn question_answered(&self, text: &str) {
+        let Some(document) = self.naming.borrow_mut().answered(text) else {
+            return;
         };
-        Some(site.unwrap_or_default())
+        self.know(document);
+        for one in self.askers.borrow_mut().iter_mut() {
+            // It is in place, or in place again.
+            if one.document == document && one.quiet == Quiet::ForGood {
+                one.quiet = Quiet::No;
+            }
+        }
     }
 
     /// Answer a pop-up, if it is still there.
@@ -195,11 +234,7 @@ impl PopUps {
 
     /// A page opened a WebView, and can write in it before anything is loaded there.
     pub fn opened(&self, view: WebViewId) {
-        let place = Place {
-            site: None,
-            changed: None,
-        };
-        self.places.borrow_mut().insert(view, place);
+        self.naming.borrow_mut().opened(view);
     }
 
     /// Blitz leaves a page, or stops it. Its pop-ups would only get in the way, and a page can raise
@@ -211,7 +246,7 @@ impl PopUps {
     /// The page stays after all.
     pub fn stay(&self, view: WebViewId) {
         for one in self.askers.borrow_mut().iter_mut() {
-            if one.document.webview_id == view && one.quiet != Quiet::ForGood {
+            if one.document.0.webview_id == view && one.quiet != Quiet::ForGood {
                 one.quiet = Quiet::No;
             }
         }
@@ -219,6 +254,7 @@ impl PopUps {
 
     /// A new page is in place. The old one can still be running.
     pub fn page_started(&self, view: WebViewId) -> Vec<PageNews> {
+        self.naming.borrow_mut().started(view);
         self.silence(view, Quiet::ForGood)
     }
 
@@ -232,41 +268,26 @@ impl PopUps {
         back: bool,
         ours: bool,
     ) -> Vec<PageNews> {
-        let site = site(url);
-        let moved = {
-            let mut places = self.places.borrow_mut();
-            match places.get_mut(&view) {
-                Some(place) if place.site == site => false,
-                Some(place) => {
-                    place.site = site;
-                    place.changed = Some(Instant::now());
-                    true
-                }
-                // What a new tab shows before its first page.
-                None if url.as_str() == "about:blank" => return Vec::new(),
-                None => {
-                    let place = Place {
-                        site,
-                        changed: None,
-                    };
-                    places.insert(view, place);
-                    false
-                }
-            }
-        };
+        let mut naming = self.naming.borrow_mut();
+        if url.as_str() == "about:blank" && !naming.shows(view) {
+            // What a new tab shows before its first page.
+            return Vec::new();
+        }
+        let moved = naming.arrived(view, site(url), back);
+        drop(naming);
         if back && !starting {
             // An earlier page can be woken up again, and may ask as before.
             let gone = self.drop_reported(view);
             self.askers
                 .borrow_mut()
-                .retain(|one| one.document.webview_id != view);
+                .retain(|one| one.document.0.webview_id != view);
             gone
         } else if moved || (ours && starting) {
             // Servo doesn't report the start of a page if the one before had only started too.
             // What is unreported can be from the new page.
             let gone = self.drop_reported(view);
             for one in self.askers.borrow_mut().iter_mut() {
-                if one.document.webview_id == view {
+                if one.document.0.webview_id == view {
                     one.quiet = Quiet::ForGood;
                 }
             }
@@ -285,8 +306,8 @@ impl PopUps {
         let gone = self.drop_all(view);
         self.askers
             .borrow_mut()
-            .retain(|one| one.document.webview_id != view);
-        self.places.borrow_mut().remove(&view);
+            .retain(|one| one.document.0.webview_id != view);
+        self.naming.borrow_mut().close(view);
         gone
     }
 
@@ -298,20 +319,32 @@ impl PopUps {
 
     /// Answer all that waits in a WebView, and what the same documents raise after it.
     fn silence(&self, view: WebViewId, quiet: Quiet) -> Vec<PageNews> {
-        let mut askers = self.askers.borrow_mut();
         for one in self.waiting.borrow().iter() {
-            let known = |asker: &Asker| same_document(asker.document, one.from);
-            if one.from.webview_id == view && !askers.iter().any(known) {
-                remember(&mut askers, one.from, None, quiet);
+            if one.from.webview_id == view {
+                self.know(Document(one.from));
             }
         }
-        for one in askers.iter_mut() {
-            if one.document.webview_id == view && one.quiet != Quiet::ForGood {
+        for one in self.askers.borrow_mut().iter_mut() {
+            if one.document.0.webview_id == view && one.quiet != Quiet::ForGood {
                 one.quiet = quiet;
             }
         }
-        drop(askers);
         self.drop_all(view)
+    }
+
+    /// Remember a document, unless it is already.
+    fn know(&self, document: Document) {
+        let mut askers = self.askers.borrow_mut();
+        if askers.iter().any(|one| one.document == document) {
+            return;
+        }
+        if askers.len() >= MAX_ASKERS {
+            askers.remove(0);
+        }
+        askers.push(Asker {
+            document,
+            quiet: Quiet::No,
+        });
     }
 
     fn drop_reported(&self, view: WebViewId) -> Vec<PageNews> {
@@ -333,26 +366,6 @@ impl PopUps {
         });
         gone
     }
-}
-
-fn same_document(one: EmbedderControlId, other: EmbedderControlId) -> bool {
-    one.webview_id == other.webview_id && one.pipeline_id == other.pipeline_id
-}
-
-fn remember(
-    askers: &mut Vec<Asker>,
-    document: EmbedderControlId,
-    site: Option<String>,
-    quiet: Quiet,
-) {
-    if askers.len() >= MAX_ASKERS {
-        askers.remove(0);
-    }
-    askers.push(Asker {
-        document,
-        site,
-        quiet,
-    });
 }
 
 /// A page's host, and its port if that is unusual.

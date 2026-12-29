@@ -7,6 +7,18 @@
       if (asked.has("now")) {
         window.early = confirm("While loading");
       }
+      if (asked.has("own")) {
+        window.confirm = (what) => say(what);
+      }
+      if (asked.has("unload")) {
+        addEventListener("unload", linger);
+      }
+      // Go on until another page has long taken over.
+      function linger() {
+        const end = Date.now() + 1200;
+        while (Date.now() < end);
+        confirm("Old words");
+      }
     </script>
   </head>
   <body>
@@ -18,6 +30,8 @@
     <button onclick="for (let i = 0; i < 300; i++) alert(i); say('over')">Pester</button>
     <button onclick="pesterFromFrames()">Pester from frames</button>
     <button onclick="setTimeout(() => (location = asked.get('next')))">Leave</button>
+    <button onclick="location = asked.get('next'); linger()">Linger</button>
+    <button onclick="history.back()">Back</button>
     <script>
       const say = (what) => (document.getElementById("out").textContent = "Got " + what);
       const hostile = "\u202ekO\u202c\u0007a\u2028b\tc\n" + "word\n".repeat(100000);
