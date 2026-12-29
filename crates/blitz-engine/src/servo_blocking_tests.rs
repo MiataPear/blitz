@@ -5,7 +5,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
-use std::time::{Duration, Instant};
 
 use blitz_adblock::{CompiledList, FilterList};
 use blitz_config::BlitzConfig;

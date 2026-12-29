@@ -6,7 +6,8 @@ use servo::Preferences;
 #[cfg(not(feature = "servo-backend"))]
 use servo_config::prefs::Preferences;
 
-const DARK_SURFACE_RGBA: [f64; 4] = [20.0 / 255.0, 21.0 / 255.0, 23.0 / 255.0, 1.0];
+/// Shown behind pages that set no background. Their default text is black, so it must be light.
+const PAGE_BACKGROUND_RGBA: [f64; 4] = [1.0, 1.0, 1.0, 1.0];
 
 pub(crate) fn build_low_ram_preferences(config: EngineConfig) -> Preferences {
     // Aggressive, layout-safe SpiderMonkey GC limits (keep compacting GC off per servo#47577),
@@ -26,7 +27,7 @@ pub(crate) fn build_low_ram_preferences(config: EngineConfig) -> Preferences {
         thread_pool_canvas_workers: 2,
         embedder_name: "Blitz".to_string(),
         user_agent: compatibility_user_agent().to_string(),
-        shell_background_color_rgba: DARK_SURFACE_RGBA,
+        shell_background_color_rgba: PAGE_BACKGROUND_RGBA,
         ..Preferences::default()
     };
     if config.privacy.reduce_device_exposure {
@@ -61,6 +62,15 @@ const fn compatibility_user_agent() -> &'static str {
 mod tests {
     use super::*;
     use blitz_config::BlitzConfig;
+
+    #[test]
+    fn pages_without_a_background_are_white() {
+        let prefs = build_low_ram_preferences(EngineConfig::from(&BlitzConfig::default()));
+        assert_eq!(
+            prefs.shell_background_color_rgba.map(f64::to_bits),
+            [1.0_f64.to_bits(); 4]
+        );
+    }
 
     #[test]
     fn privacy_defaults_disable_device_enumeration_at_the_engine_boundary() {

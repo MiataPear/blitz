@@ -132,7 +132,7 @@ or `#`.
 
 | Feature | Today | Where to plug it in |
 | --- | --- | --- |
-| Web pages | Live Servo 0.9 + SpiderMonkey rendering with zero-copy GPU compositing (`servo-backend` default) | `crates/blitz-engine/src/servo_backend.rs`, `crates/blitz-app/src/gl.rs` |
+| Web pages | Live Servo 0.9 + SpiderMonkey rendering with zero-copy GPU compositing (`servo-backend` default). Pages that set no background are white; a new tab stays dark until its page draws something | `crates/blitz-engine/src/servo_backend.rs`, `crates/blitz-app/src/gl.rs` |
 | Ad blocking | Live EasyList + EasyPrivacy request interception via Brave `adblock-rust` (`blitz-adblock`); the shield shows readiness, pause, and session counts | `crates/blitz-engine/src/servo_backend.rs` (`filter_resource`), live test in [adblock.md](adblock.md) |
 | Bolt's agents | With a model connected, Bolt chats and persists conversations in SQLite. `--demo` plays a scripted task through the same events real agents will use | Set `UiModel::agents_ready`, act on `UiCommand::Agent`, and report through `Ui::agent_event`, as `blitz-app/src/demo.rs` does. For cursors on real pages, answer `Scene::page_element` from the engine |
 | Downloads | Panel UI works with empty and active rows; commands log only | `UiCommand::{CancelDownload, OpenDownload, RetryDownload}` in `crates/blitz-app/src/app.rs` |

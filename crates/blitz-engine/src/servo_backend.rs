@@ -39,9 +39,11 @@ mod live {
     use std::fmt;
     use std::rc::Rc;
     use std::sync::Once;
+    use std::time::{Duration, Instant};
 
     use blitz_adblock::{ContentBlocker, ResourceKind, ResourceRequest, Verdict};
     use blitz_core::TabId;
+    use euclid::Box2D;
     use euclid::Scale;
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
     use servo::{
@@ -59,6 +61,9 @@ mod live {
 
     use crate::servo_preferences::build_low_ram_preferences;
 
+    /// How long a finished page may stay blank before it is shown anyway.
+    const BLANK_PAGE_GRACE: Duration = Duration::from_millis(100);
+
     static RUSTLS_INIT: Once = Once::new();
 
     /// Install the `aws-lc-rs` crypto provider required by Servo's TLS stack (idempotent).
@@ -68,11 +73,20 @@ mod live {
         });
     }
 
+    /// A new tab whose page has not drawn anything yet. Its surface is plain white, so Blitz keeps
+    /// its own dark window visible instead of flashing.
+    #[derive(Default)]
+    struct BlankTab {
+        has_new_frame: bool,
+        loaded: Option<Instant>,
+    }
+
     struct SharedState {
         blocker: RefCell<Rc<ContentBlocker>>,
         page_urls: RefCell<HashMap<WebViewId, Url>>,
         /// Prefetchable resources already counted as blocked on each tab's current page.
         counted: RefCell<HashMap<WebViewId, HashSet<ServoUrl>>>,
+        blank_tabs: RefCell<HashMap<WebViewId, BlankTab>>,
         webview_to_tab: RefCell<HashMap<WebViewId, TabId>>,
         last_history_index: RefCell<HashMap<WebViewId, usize>>,
         expecting_host_nav: RefCell<HashSet<WebViewId>>,
@@ -87,6 +101,7 @@ mod live {
                 blocker: RefCell::new(Rc::default()),
                 page_urls: RefCell::new(HashMap::new()),
                 counted: RefCell::new(HashMap::new()),
+                blank_tabs: RefCell::new(HashMap::new()),
                 webview_to_tab: RefCell::new(HashMap::new()),
                 last_history_index: RefCell::new(HashMap::new()),
                 expecting_host_nav: RefCell::new(HashSet::new()),
@@ -100,9 +115,34 @@ mod live {
             self.webview_to_tab.borrow().get(&webview.id()).copied()
         }
 
+        /// Whether the picture just painted on `surface` should be shown for this tab.
+        fn shows_page(&self, webview: &WebView, surface: &dyn RenderingContext) -> bool {
+            let mut blank_tabs = self.blank_tabs.borrow_mut();
+            let Some(tab) = blank_tabs.get_mut(&webview.id()) else {
+                return true;
+            };
+            // Reading pixels is slow, so look only at frames not seen before.
+            let shows = (std::mem::take(&mut tab.has_new_frame) && has_drawing(surface))
+                || tab
+                    .loaded
+                    .is_some_and(|loaded| loaded.elapsed() >= BLANK_PAGE_GRACE);
+            if shows {
+                blank_tabs.remove(&webview.id());
+            }
+            shows
+        }
+
         fn push(&self, event: EngineEvent) {
             self.events.borrow_mut().push(event);
         }
+    }
+
+    /// Whether anything but the white behind every page is on `surface`.
+    fn has_drawing(surface: &dyn RenderingContext) -> bool {
+        let size = surface.size2d().to_i32();
+        surface
+            .read_to_image(Box2D::from_size(size))
+            .is_none_or(|image| image.pixels().any(|pixel| pixel.0 != [u8::MAX; 4]))
     }
 
     struct BlitzWebViewDelegate {
@@ -188,6 +228,9 @@ mod live {
         }
 
         fn notify_new_frame_ready(&self, webview: WebView) {
+            if let Some(tab) = self.shared.blank_tabs.borrow_mut().get_mut(&webview.id()) {
+                tab.has_new_frame = true;
+            }
             if let Some(tab_id) = self.shared.tab_for(&webview) {
                 self.shared.push(EngineEvent::NewFrameReady { tab_id });
             }
@@ -242,6 +285,11 @@ mod live {
         }
 
         fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+            if matches!(status, LoadStatus::Complete | LoadStatus::Stopped)
+                && let Some(tab) = self.shared.blank_tabs.borrow_mut().get_mut(&webview.id())
+            {
+                tab.loaded = Some(Instant::now());
+            }
             if let Some(tab_id) = self.shared.tab_for(&webview) {
                 let loading = matches!(status, LoadStatus::Started | LoadStatus::HeadParsed);
                 self.shared
@@ -363,7 +411,7 @@ mod live {
 
         /// Paint the active Servo `WebView` into the shared offscreen GPU framebuffer.
         ///
-        /// Returns `true` if a live `WebView` was painted.
+        /// Returns `true` if a live `WebView` was painted and has a page to show.
         #[must_use]
         pub fn paint_active(&self) -> bool {
             let Some(webview) = self.active_webview() else {
@@ -371,7 +419,8 @@ mod live {
             };
             let _ = self.rendering_context.make_current();
             webview.paint();
-            true
+            self.shared
+                .shows_page(webview, self.rendering_context.as_ref())
         }
 
         /// Blit the offscreen GPU framebuffer straight onto the parent window framebuffer
@@ -434,6 +483,10 @@ mod live {
                 }
                 let webview = builder.build();
                 self.shared.page_urls.borrow_mut().insert(webview.id(), url);
+                self.shared
+                    .blank_tabs
+                    .borrow_mut()
+                    .insert(webview.id(), BlankTab::default());
                 self.shared
                     .webview_to_tab
                     .borrow_mut()
@@ -548,6 +601,7 @@ mod live {
             if let Some(webview) = self.views.remove(&tab_id) {
                 self.shared.page_urls.borrow_mut().remove(&webview.id());
                 self.shared.counted.borrow_mut().remove(&webview.id());
+                self.shared.blank_tabs.borrow_mut().remove(&webview.id());
                 self.shared
                     .webview_to_tab
                     .borrow_mut()
@@ -619,6 +673,7 @@ mod live {
             self.shared.webview_to_tab.borrow_mut().shrink_to_fit();
             self.shared.page_urls.borrow_mut().shrink_to_fit();
             self.shared.counted.borrow_mut().shrink_to_fit();
+            self.shared.blank_tabs.borrow_mut().shrink_to_fit();
             self.shared.last_history_index.borrow_mut().shrink_to_fit();
             self.shared.expecting_host_nav.borrow_mut().shrink_to_fit();
             self.shared.animating_views.borrow_mut().shrink_to_fit();
@@ -684,6 +739,7 @@ mod live {
     mod tests {
         use super::*;
         include!("servo_blocking_tests.rs");
+        include!("servo_background_tests.rs");
     }
 }
 
