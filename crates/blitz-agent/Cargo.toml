@@ -1,0 +1,17 @@
+[package]
+name = "blitz-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "What Bolt's agents may do: their tools and the safety rules."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+blitz-core.workspace = true
+psl.workspace = true
+serde_json.workspace = true
+url.workspace = true
