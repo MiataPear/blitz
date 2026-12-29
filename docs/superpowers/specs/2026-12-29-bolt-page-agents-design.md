@@ -1,6 +1,6 @@
 # Bolt's agents on real pages: design
 
-Status: waiting for approval.
+Status: approved on 2026-12-29. Plan: `docs/superpowers/plans/2026-12-29-bolt-page-agents.md`.
 
 ## Why
 
@@ -226,9 +226,9 @@ Blitz ignores two things pages ask for, which affects you as well as Bolt:
   them as untrusted: check types and sizes, and never build script from page or model text without
   encoding it as JSON.
 - Item numbers belong to one reading of one page. A new document makes old numbers invalid.
-- Site checks use `request_navigation`. Held form submissions use `load_web_resource` with
-  a page or frame destination and a method other than GET. Both can be answered later. Redirects show
-  up only in `load_web_resource`, marked `is_redirect`.
+- Site checks and held form submissions both use `load_web_resource`: a top-level page, or a page or
+  frame request with a method other than GET. It can be answered later and marks redirects with
+  `is_redirect`. `request_navigation` can't tell a page from an advert's frame, so it isn't used.
 - Agents can open only `http` and `https` addresses. Finding a site's registrable domain needs the
   public suffix list, so that two people's `github.io` pages count as different sites.
 - A page reading is capped at about 24,000 characters, with a way to ask for the next part. Old
