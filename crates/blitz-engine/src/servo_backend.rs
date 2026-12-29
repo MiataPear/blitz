@@ -2,7 +2,8 @@
 //!
 //! Built behind the `servo-backend` Cargo feature so fast headless unit tests and CI
 //! continue using [`crate::MockEngine`], while desktop Blitz renders real HTML5, CSS3,
-//! and `SpiderMonkey` `JavaScript` directly into `Scene::page` with zero-copy GPU blitting.
+//! and `SpiderMonkey` `JavaScript` directly into `Scene::page` with zero-copy GPU blitting
+//! and live [`blitz_adblock::ContentBlocker`] request interception.
 
 #[cfg(not(feature = "servo-backend"))]
 mod placeholder {

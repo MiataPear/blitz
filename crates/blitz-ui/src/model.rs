@@ -1,10 +1,12 @@
 //! Read-only data the chrome draws, assembled by the app from the backend each time it changes.
 
 use blitz_runtime::blitz_config::SearchEngine;
-use blitz_runtime::blitz_core::TabId;
-use blitz_runtime::blitz_storage::{Bookmark, HistoryEntry};
+use blitz_runtime::blitz_core::{TabId, TabState};
+use blitz_runtime::blitz_storage::{Bookmark, Chat, HistoryEntry};
 use blitz_runtime::{BrowserSnapshot, TabSnapshot};
 
+use crate::chat::ModelInfo;
+use crate::expenses::ExpensesPage;
 use crate::icons::Icon;
 
 /// URL of the native start page. The backend treats `about:` URLs as opaque, so it round-trips.
@@ -24,6 +26,22 @@ pub struct Protection {
     pub trackers_blocked: u32,
 }
 
+impl Protection {
+    /// Heading of the shield panel. Never claims protection the engine is not providing.
+    #[must_use]
+    pub const fn status(self, paused: bool) -> &'static str {
+        if paused {
+            "Blocking paused"
+        } else if !self.connected {
+            "Blocking unavailable"
+        } else if !self.filters_ready {
+            "Blocking starting"
+        } else {
+            "Blocking active"
+        }
+    }
+}
+
 /// Platform layout for custom borderless window buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WindowControlsStyle {
@@ -34,21 +52,65 @@ pub enum WindowControlsStyle {
     MacOs,
 }
 
+/// Current state of a download item.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DownloadState {
+    Downloading { progress: f32 },
+    Done,
+    Failed,
+}
+
+/// One row in the Downloads panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadItem {
+    pub id: u64,
+    pub filename: String,
+    pub detail: String,
+    pub state: DownloadState,
+}
+
+/// Error shown in place of a page that could not load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageError {
+    pub host: String,
+    pub detail: String,
+}
+
 /// Everything the chrome needs to draw a frame.
 #[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools)] // Independent feature and window flags.
 pub struct UiModel {
     pub tabs: Vec<TabSnapshot>,
     pub active_tab: Option<TabId>,
     /// Oldest first, so the bar grows to the right.
     pub bookmarks: Vec<Bookmark>,
     pub history: Vec<HistoryEntry>,
+    pub downloads: Vec<DownloadItem>,
+    pub loading_tabs: Vec<TabId>,
+    pub page_error: Option<PageError>,
     pub show_bookmarks_bar: bool,
     pub search_engine: SearchEngine,
     pub protection: Protection,
+    /// `false` until an AI model backend is connected.
+    pub ai_connected: bool,
+    /// The model Bolt chats with, if people connected one themselves.
+    pub assistant: Option<ModelInfo>,
+    /// Saved chats, the most recently used first.
+    pub chats: Vec<Chat>,
+    /// The saved chat being shown, if it is one.
+    pub chat: Option<i64>,
+    /// `true` when something can run tasks, so messages start or steer one. Otherwise they chat.
+    pub agents_ready: bool,
+    /// `true` when this build can record speech and turn it into text.
+    pub voice_ready: bool,
     /// Local time as `HH:MM`.
     pub clock: String,
+    /// Current Unix timestamp in seconds, used for History day grouping.
+    pub now_unix_secs: i64,
     pub maximized: bool,
     pub window_controls: WindowControlsStyle,
+    /// Contents of the sample page, when there is one.
+    pub expenses: Option<ExpensesPage>,
     /// `true` once the engine draws the page area itself.
     pub engine_paints_page: bool,
 }
@@ -58,13 +120,13 @@ impl UiModel {
     pub fn apply_snapshot(&mut self, snapshot: BrowserSnapshot) {
         self.tabs = snapshot.tabs;
         self.active_tab = snapshot.active_tab;
+        self.search_engine = snapshot.search_engine;
         self.protection = Protection {
             connected: snapshot.protection.connected,
             filters_ready: snapshot.protection.filters_ready,
             ads_blocked: snapshot.protection.ads_blocked,
             trackers_blocked: snapshot.protection.trackers_blocked,
         };
-        self.search_engine = snapshot.search_engine;
     }
 
     #[must_use]
@@ -72,9 +134,42 @@ impl UiModel {
         self.tab(self.active_tab?)
     }
 
+    /// Name of the chat being shown.
+    #[must_use]
+    pub fn chat_title(&self) -> Option<&str> {
+        let id = self.chat?;
+        let chat = self.chats.iter().find(|chat| chat.id == id)?;
+        Some(&chat.title)
+    }
+
     #[must_use]
     pub fn tab(&self, id: TabId) -> Option<&TabSnapshot> {
         self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    #[must_use]
+    pub fn is_tab_loading(&self, id: TabId) -> bool {
+        self.loading_tabs.contains(&id)
+    }
+
+    #[must_use]
+    pub fn is_tab_sleeping(&self, tab: &TabSnapshot) -> bool {
+        Some(tab.id) != self.active_tab
+            && tab.url != NEW_TAB_URL
+            && matches!(tab.state, TabState::Hibernated | TabState::Unloaded)
+    }
+
+    #[must_use]
+    pub fn active_download_progress(&self) -> Option<f32> {
+        let mut count = 0u32;
+        let mut sum = 0.0_f32;
+        for item in &self.downloads {
+            if let DownloadState::Downloading { progress } = item.state {
+                count += 1;
+                sum += progress.clamp(0.0, 1.0);
+            }
+        }
+        (count > 0).then(|| sum / count as f32)
     }
 
     #[must_use]
@@ -149,13 +244,13 @@ pub fn site_icon(url: &str) -> Icon {
         Icon::GitHub
     } else if is("figma.com") {
         Icon::Figma
-    } else if is("instructure.com") {
+    } else if is("instructure.com") || is("canvas.edu") {
         Icon::Canvas
     } else if host == "mail.google.com" {
         Icon::Mail
     } else if host == "keep.google.com" {
         Icon::Notes
-    } else if host == "typejournal.example" {
+    } else if is("typejournal.design") || is("typejournal.example") {
         Icon::Type
     } else {
         Icon::Web
@@ -216,5 +311,7 @@ mod tests {
         assert_eq!(site_icon("https://gist.github.com/x"), Icon::GitHub);
         assert_eq!(site_icon("https://notgithub.com"), Icon::Web);
         assert_eq!(site_icon("https://github.com.evil.example"), Icon::Web);
+        assert_eq!(site_icon("https://typejournal.design/shape"), Icon::Type);
+        assert_eq!(site_icon("https://typejournal.example/shape"), Icon::Type);
     }
 }

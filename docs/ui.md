@@ -1,12 +1,45 @@
 # Blitz Native UI
 
-The browser chrome from the Figma file "Browser Studies — Split B" (design 07), drawn natively and
-driven by `blitz-runtime`.
+The browser chrome from the Figma file "Browser Studies — Split B", drawn natively with a
+monochrome dark palette and driven by `blitz-runtime`.
 
 | Crate | Responsibility |
 | --- | --- |
 | `crates/blitz-ui` | Layout, painting, text, motion, input, and the accessibility tree. Has no window or OpenGL context of its own. |
+| `crates/blitz-assistant` | Bolt's connection to an OpenAI-compatible endpoint: requests, streamed replies, the chat so far, and keys in the system's own store. |
+| `crates/blitz-voice` | Optional voice input: records the microphone and turns speech into text on this PC. Only in builds with the `voice` feature. |
 | `crates/blitz-app` | The `blitz` binary: `winit` window, OpenGL context, clipboard, profile folder, and the bridge to `BrowserController`. |
+
+## Module map (`crates/blitz-ui/src`)
+
+- `theme.rs` — monochrome Split B palette (`ACCENT_MAIN #F6F5F2`, 8 dark surface levels, strokes, radii, `AI_OVERLAY_BREAKPOINT`, `TARGET_MIN`).
+- `geometry.rs` — `Rect`, rounded-corner helpers, angled tab paths, and dashed docked tab outlines.
+- `icons.rs` — embedded SVG icons (43 assets under `assets/icons/`) with `<defs>` stripping, `<path>`/`<rect rx>`/`<circle>` parsing, and rotation support.
+- `motion.rs` — timing curves, `RollingCounter`, `TabFlight` arc, tooltip delay/grace, stagger timings, and reduced-motion fade support.
+- `model.rs` — `UiModel`, `DownloadItem`, `DownloadState`, `PageError`, `Protection`, and helpers.
+- `scene.rs` — Taffy window band layout, tab collapse (narrow windows), suggestions dropdown, headerless menus vs headered panels, history day grouping, downloads panel, AI panel checklist/conversation/docked tabs, tooltips, and interactive `Region`s.
+- `state.rs` — `Ui`, `UiState`, `UiCommand`, keyboard navigation (`Up`/`Down`, `Esc` layering, `Ctrl+J`), AI state/notices, tooltip/copy timers.
+- `scene/ai.rs` — Bolt's panel: start view, conversation, tasks, approval card, docked tabs, attachments, and the chat bar.
+- `agent.rs` — what Bolt's agents report (`AgentEvent`), what people ask of them (`AgentCommand`), and the `Task` shown from both.
+- `scene/chats.rs`, `paint/chats.rs` — the saved chats, shown in place of the conversation.
+- `chat.rs`, `state/chat.rs` — the connect form, what the panel asks of the model (`ChatCommand`), and what comes back (`ChatEvent`).
+- `scene/context.rs`, `state/context.rs` — right-click menus: what each one offers, where it opens, and focus while it is open. Shift+F10 and the Menu key open them too.
+- `scene/connect.rs` — layout of the connect form.
+- `voice.rs` — voice input state, its commands, and attachments.
+- `butterfly.rs` — how the ASCII butterfly and the voice waveform move in each state.
+- `cursor.rs` — the agents' cursors: travel, click, pause, and fade. Agents name a page element; `Scene::page_element` says where it is.
+- `expenses.rs`, `scene/expenses.rs` — the sample expenses page the demo works on.
+- `access.rs` — AccessKit tree built from `Scene::regions`.
+- `paint/` — modular FemtoVG painters:
+  - `mod.rs` — `Artwork`, `Ui::paint`, shared `Painter` primitives, checkbox, switch, buttons, tooltip, drop shadow, and single-line fields.
+  - `chrome.rs` — tabs (including loading/sleeping/narrow/AI-shared states), toolbar, address bar, bookmarks bar, and `More bookmarks`.
+  - `page.rs` — start page (neutral butterflies, the clock from `clock.rs` drawn with the butterflies' characters, 56 px search bar, shortcuts, wallpaper controls), error page, and placeholder page.
+  - `popovers.rs` — suggestions dropdown, menus/panels, ad blocker monochrome card with rolling digits, and downloads empty/active rows.
+  - `ai.rs` — Bolt side panel, disconnected state, inline tab checklist, staggered contextual chips, conversation (bubbles, quote cards, actions, notices), docked angled tabs, and tab flight arc.
+  - `bolt.rs` — animated butterfly, agents with their cursors, steps, files, and the approval card.
+  - `connect.rs` — the form that connects a model.
+  - `expenses.rs` — the sample expenses page and the agents' cursors on it.
+  - `composer.rs` — 1–5 line chat bar, attachments, and the mic that stretches into a voice pill.
 
 ## Run it
 
@@ -25,16 +58,59 @@ cargo run -p blitz-app --features capture -- --demo
 cargo run -p blitz-app --features capture -- --capture shield.png --scene shield-paused --size 1440x900
 ```
 
-Scenes: `new-tab`, `shield`, `shield-paused`, `ai`, `ai-chat`, `menu`, `edit`, `address`, `page`,
-`typing`.
+The demo opens on a sample expenses page. Open Bolt, tick "Expense drafts", and press Send to
+watch Verifier and Exporter work through a scripted task on it. Add the `voice`
+feature to use the mic:
+
+```bash
+cargo run --release -p blitz-app --features capture,voice -- --demo
+```
+
+Builds with `voice` contain [tinyasr](https://github.com/dkaraush/tinyasr) and its model, so anyone
+who shares one must follow GPL-3.0 for it. Release builds leave it out. Linux needs
+`libasound2-dev` to build it. Speech takes about 55 MB of memory while in use, and is unloaded
+after a minute. A panic inside tinyasr would close the browser, because release builds abort.
+
+Scenes: `new-tab`, `narrow`, `typing-address`, `typing-search`, `menu`, `history`,
+`downloads-empty`, `downloads`, `folder`, `more-bookmarks`, `edit`, `shield`, `shield-paused`,
+`ai-disconnected`, `ai`, `ai-one-tab`, `ai-two-tabs`, `ai-reading`, `ai-answer`, `ai-error`,
+`expenses`, `bolt-moving`, `bolt-working`, `bolt-approval`, `bolt-paused`, `bolt-finished`, `bolt-listening`,
+`bolt-transcribing`, `bolt-attachments`, `bolt-mic-problem`, `page-error`, `page`.
+
+Right-click scenes: `right-tab`, `right-bookmark`, `right-field`, `right-page`, `right-corner`.
+
+Chat scenes: `chat-connect`, `chat-connect-checking`, `chat-connect-failed`, `chat-empty`, `chat`,
+`chat-waiting`, `chat-writing`, `chat-failed`, `chat-menu`,
+`chat-named`, `chats`, `chats-delete`.
+
+## Chatting with a model
+
+Open Bolt and enter the address of any OpenAI-compatible endpoint, its key if it needs one, and the
+model's name. Connect sends one short test message. After that Bolt can chat, but it can't read or
+use pages: it gets only the titles and addresses of tabs people share, without anything after `?`
+or `#`.
+
+- The key goes in Windows Credential Manager, the macOS Keychain, or the Linux Secret Service, filed
+  under the endpoint's address. It is never written to `config.toml`, shown, copied, or logged.
+- `config.toml` keeps the address, the model, and whether there is a key.
+- Unencrypted `http` works only for this PC and private networks. Redirects are not followed, so a
+  key never goes anywhere it was not entered for.
+- Each request has its own thread, which ends with the request. Stop, closing the panel, and
+  disconnecting cut the connection at once.
+- Chats are saved in `blitz.db` in the profile, unencrypted like history: what was said, and the
+  titles and addresses of tabs shared along with it. Keys are never in there. Deleting a chat also
+  overwrites it in the file. Disconnecting keeps saved chats; they are back once a model is
+  connected.
+- After its first complete answer, a new chat is named by the model. That is one extra small request
+  with the start of the first two messages. Until it works, the chat goes by its first message.
 
 ## How a frame works
 
 1. The app copies `BrowserController::snapshot()`, bookmarks, and history into a `UiModel`.
 2. `Ui::layout` builds a `Scene`. Taffy places the window's bands; offsets inside them come from
    Figma. The scene also lists every interactive `Region`.
-3. Hit testing, Tab-key focus, and the AccessKit tree all read those same regions, so a control
-   that can be clicked can also be reached by keyboard and screen reader.
+3. Hit testing, Tab-key focus, arrow-key navigation, and the AccessKit tree all read those same
+   regions, so a control that can be clicked can also be reached by keyboard and screen reader.
 4. `Ui::paint` draws the scene with FemtoVG. Text is shaped by Cosmic Text.
 5. Input goes to `Ui`, which returns `UiCommand`s. The app runs them and starts again at 1.
 
@@ -42,23 +118,28 @@ Scenes: `new-tab`, `shield`, `shield-paused`, `ai`, `ai-chat`, `menu`, `edit`, `
 
 - The event loop sleeps unless something is moving. `Ui::next_frame` says when to wake up.
 - Each wallpaper butterfly is rendered to a texture once, then animated as three textured quads.
-  Drawing the rotated ASCII art directly takes about 1,400 path fills per frame.
 - The wallpaper runs at 30 fps and stops when the window loses focus, when motion is paused, and
   with "Reduce motion" on.
+- Bolt's butterfly runs at 12 fps and stops when the window loses focus, while it waits for your
+  OK, and while a task is paused. While the model is writing it keeps moving in the
+  background too, because it is the only sign of progress.
+- The agents' cursors only ask for frames while they travel, click, or fade on the page being
+  shown.
+- Reduced motion stops movement and wallpaper animation while keeping the 180 ms opacity fade.
 - System fonts are only scanned when text needs a character the embedded fonts do not have.
 
 ## Not connected yet
 
 | Feature | Today | Where to plug it in |
 | --- | --- | --- |
-| Web pages | Placeholder, because `blitz-engine` only has `MockEngine` | Swap the engine in `blitz-app/src/backend.rs`, draw it in `Scene::page`, and set `UiModel::engine_paints_page` |
-| Ad blocking | Servo cancels matching HTTP(S) resources; shield shows readiness, pause, and live session counts | See coverage and the live regression test in [adblock.md](adblock.md) |
-| Blitz AI | Tab sharing and prompts work; replies say no model is connected | `Ui::send_prompt` in `blitz-ui/src/state.rs` |
-| Downloads | Always empty | `PopoverKind::Downloads` in `blitz-ui/src/scene.rs` |
+| Web pages | Live Servo 0.9 + SpiderMonkey rendering with zero-copy GPU compositing (`servo-backend` default) | `crates/blitz-engine/src/servo_backend.rs`, `crates/blitz-app/src/gl.rs` |
+| Ad blocking | Live EasyList + EasyPrivacy request interception via Brave `adblock-rust` (`blitz-adblock`); the shield shows readiness, pause, and session counts | `crates/blitz-engine/src/servo_backend.rs` (`filter_resource`), live test in [adblock.md](adblock.md) |
+| Bolt's agents | With a model connected, Bolt chats and persists conversations in SQLite. `--demo` plays a scripted task through the same events real agents will use | Set `UiModel::agents_ready`, act on `UiCommand::Agent`, and report through `Ui::agent_event`, as `blitz-app/src/demo.rs` does. For cursors on real pages, answer `Scene::page_element` from the engine |
+| Downloads | Panel UI works with empty and active rows; commands log only | `UiCommand::{CancelDownload, OpenDownload, RetryDownload}` in `crates/blitz-app/src/app.rs` |
 
 ## Fonts and icons
 
 Inter 3.19 is bundled on purpose: it is the release Figma renders this file with, and 4.x has
 different widths. Inter and IBM Plex Mono are under the SIL Open Font License; the licences are in
-`crates/blitz-ui/assets/fonts`. Icons are Figma's SVG exports. The GitHub, Figma, Canvas, and Gmail
-marks belong to their owners.
+`crates/blitz-ui/assets/fonts`. Icons are Figma's SVG exports stored locally under
+`crates/blitz-ui/assets/icons`. The GitHub, Figma, Canvas, and Gmail marks belong to their owners.

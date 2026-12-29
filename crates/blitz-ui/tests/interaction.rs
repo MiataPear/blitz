@@ -1,13 +1,17 @@
 //! Drives the interface the way a person would and checks what it asks the app to do.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use blitz_runtime::blitz_core::{TabId, TabState};
-use blitz_runtime::blitz_storage::Bookmark;
+use blitz_runtime::blitz_storage::{Bookmark, Chat};
 use blitz_runtime::{BrowserCommand, TabSnapshot};
 use blitz_ui::{
-    Artwork, Key, Modifiers, NEW_TAB_URL, PopoverKind, Target, Ui, UiCommand, UiModel,
-    WindowCommand, access_tree, target_for_node,
+    Agent, AgentCommand, AgentEvent, AiNotice, AiQuote, AiStatus, Approval, Artwork, ChatCommand,
+    ChatEvent, ConnectRequest, ConnectStatus, ContextMenu, CursorStyle, EXPENSES_URL, ExpensesPage,
+    Key, MIN_WINDOW, Message, ModelInfo, Modifiers, NEW_TAB_URL, PopoverKind, Protection,
+    StepState, Target, TaskFile, TaskStatus, Ui, UiCommand, UiModel, VoiceCommand, WindowCommand,
+    access_tree, target_for_node,
 };
 use femtovg::Canvas;
 use femtovg::renderer::Void;
@@ -118,14 +122,106 @@ fn clicking_the_address_selects_the_url_so_typing_replaces_it() {
 }
 
 #[test]
+fn escape_dismisses_suggestions_then_blurs_then_closes_ai() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    app.model.bookmarks = vec![Bookmark {
+        id: 1,
+        url: "https://servo.org/docs".to_string(),
+        title: "Servo Docs".to_string(),
+        folder: "default".to_string(),
+        created_at: 0,
+    }];
+    app.click(Target::Ai);
+    app.ui.state.shared_tabs.push(TabId(1));
+    app.key(Key::Char('l'), CTRL);
+    app.typing("ser");
+    assert!(app.ui.scene().suggestions.is_some());
+
+    // First Esc hides the suggestions dropdown.
+    app.key(Key::Escape, PLAIN);
+    assert!(app.ui.scene().suggestions.is_none());
+    assert_eq!(app.ui.focused(), Some(Target::Address));
+
+    // Second Esc blurs the address field.
+    app.key(Key::Escape, PLAIN);
+    assert_eq!(app.ui.focused(), None);
+    assert!(app.ui.state.ai_open);
+
+    // Third Esc closes the AI panel and clears shared tabs.
+    app.key(Key::Escape, PLAIN);
+    assert!(!app.ui.state.ai_open);
+    assert!(app.ui.state.shared_tabs.is_empty());
+}
+
+#[test]
 fn escape_abandons_an_address_edit() {
     let mut app = Harness::new(&["https://servo.org/"]);
     app.key(Key::Char('l'), CTRL);
     app.typing("half typed");
+    // Dismiss suggestions first, then blur.
+    app.key(Key::Escape, PLAIN);
     app.key(Key::Escape, PLAIN);
     assert_eq!(app.ui.focused(), None);
     app.key(Key::Char('l'), CTRL);
     assert_eq!(app.ui.state.address.text(), "https://servo.org/");
+}
+
+#[test]
+fn arrow_keys_navigate_suggestions_and_inline_completion() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    app.model.bookmarks = vec![
+        Bookmark {
+            id: 1,
+            url: "https://github.com".to_string(),
+            title: "GitHub".to_string(),
+            folder: "default".to_string(),
+            created_at: 0,
+        },
+        Bookmark {
+            id: 2,
+            url: "https://git.example.org".to_string(),
+            title: "Git Mirror".to_string(),
+            folder: "default".to_string(),
+            created_at: 0,
+        },
+    ];
+    app.typing("git");
+    let suggestions = app.ui.scene().suggestions.as_ref().expect("suggestions");
+    assert_eq!(suggestions.inline_completion.as_deref(), Some("hub.com"));
+    assert_eq!(suggestions.rows.len(), 3);
+    assert!(suggestions.rows[0].selected);
+
+    app.key(Key::Down, PLAIN);
+    assert_eq!(app.ui.state.selected_suggestion, 1);
+    app.key(Key::Up, PLAIN);
+    assert_eq!(app.ui.state.selected_suggestion, 0);
+    assert_eq!(app.key(Key::Enter, PLAIN), navigate("https://github.com"));
+}
+
+#[test]
+fn arrow_keys_navigate_popover_rows_and_escape_restores_trigger_focus() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    app.ui.focus_on(Target::Menu, true, &app.model, app.now);
+    app.key(Key::Enter, PLAIN);
+    assert_eq!(app.ui.state.open_popover(), Some(PopoverKind::Menu));
+
+    app.key(Key::Down, PLAIN);
+    assert_eq!(app.ui.focused(), Some(Target::Row(0)));
+    app.key(Key::Down, PLAIN);
+    assert_eq!(app.ui.focused(), Some(Target::Row(1)));
+    app.key(Key::Up, PLAIN);
+    assert_eq!(app.ui.focused(), Some(Target::Row(0)));
+
+    app.key(Key::Escape, PLAIN);
+    assert_eq!(app.ui.state.open_popover(), None);
+    assert_eq!(app.ui.focused(), Some(Target::Menu));
+}
+
+#[test]
+fn ctrl_j_opens_downloads_panel() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    app.key(Key::Char('j'), CTRL);
+    assert_eq!(app.ui.state.open_popover(), Some(PopoverKind::Downloads));
 }
 
 #[test]
@@ -172,6 +268,23 @@ fn empty_title_bar_drags_and_double_click_maximizes() {
         double,
         vec![UiCommand::Window(WindowCommand::ToggleMaximize)]
     );
+}
+
+#[test]
+fn shield_never_claims_protection_it_does_not_have() {
+    let ready = Protection {
+        connected: true,
+        filters_ready: true,
+        ..Protection::default()
+    };
+    let starting = Protection {
+        filters_ready: false,
+        ..ready
+    };
+    assert_eq!(ready.status(false), "Blocking active");
+    assert_eq!(starting.status(false), "Blocking starting");
+    assert_eq!(Protection::default().status(false), "Blocking unavailable");
+    assert_eq!(starting.status(true), "Blocking paused");
 }
 
 #[test]
@@ -258,27 +371,152 @@ fn bookmarking_uses_the_page_and_folders_list_their_links() {
 }
 
 #[test]
+fn ai_disconnected_state_blocks_typing_and_shows_no_checklist() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    app.model.ai_connected = false;
+    app.click(Target::Ai);
+    let ai = app.ui.scene().ai.as_ref().expect("ai panel");
+    assert!(!ai.connected);
+    assert!(ai.check_rows.is_empty());
+    assert!(ai.chips.is_empty());
+    // The connect form takes the chat bar's place, so there is nowhere to type a message.
+    assert!(ai.connect.is_some());
+    for target in [Target::Prompt, Target::AiMic, Target::AiAttach] {
+        assert!(app.ui.scene().region(target).is_none(), "{target:?}");
+    }
+    app.typing("hello");
+    assert!(app.ui.state.prompt.text().is_empty());
+}
+
+#[test]
 fn ai_panel_shares_tabs_and_never_invents_an_answer() {
     let mut app = Harness::new(&["https://servo.org", "https://rust-lang.org"]);
+    app.model.ai_connected = true;
+    app.model.agents_ready = true;
     app.click(Target::Ai);
-    app.click(Target::Suggestion(0));
+    assert!(app.ui.state.shared_tabs.is_empty());
+
+    // Inline tab checklist checks tabs directly.
+    app.click(Target::AiTabCheck(TabId(1)));
     assert_eq!(app.ui.state.shared_tabs, vec![TabId(1)]);
+
+    // Suggestion fills prompt without sending or adding tabs.
+    app.click(Target::AiSuggestion(0));
+    assert_eq!(app.ui.state.prompt.text(), "Summarize it");
+    assert!(app.ui.state.conversation.is_empty());
+
+    // Add a second tab via the picker popover.
     app.click(Target::AddTab);
     app.click(Target::Row(1));
     assert_eq!(app.ui.state.shared_tabs, vec![TabId(1), TabId(2)]);
 
     app.ui.focus_on(Target::Prompt, false, &app.model, app.now);
-    assert_eq!(app.key(Key::Enter, PLAIN), Vec::new());
-    let [question, answer] = app.ui.state.conversation.as_slice() else {
-        panic!("expected a question and a notice");
+    assert!(matches!(
+        app.key(Key::Enter, PLAIN).as_slice(),
+        [UiCommand::Agent(AgentCommand::Start { .. })]
+    ));
+    let [question] = app.ui.state.conversation.as_slice() else {
+        panic!("expected only the question");
     };
-    assert_eq!(question.text, "Summarize a page");
-    assert!(answer.text.contains("isn’t connected"));
+    assert_eq!(question.text, "Summarize it");
 
-    // A closed tab must not stay shared.
+    // Closing a shared tab emits a TabClosed notice.
     app.model.tabs.remove(1);
     app.layout();
     assert_eq!(app.ui.state.shared_tabs, vec![TabId(1)]);
+    assert!(matches!(
+        app.ui.state.ai_notices.as_slice(),
+        [AiNotice::TabClosed { .. }]
+    ));
+
+    app.event(AgentEvent::Finished {
+        result: "Done".to_string(),
+    });
+    // A new chat clears conversation and notices while keeping shared tabs.
+    app.click(Target::AiNewChat);
+    assert!(app.ui.state.conversation.is_empty());
+    assert!(app.ui.state.ai_notices.is_empty());
+    assert_eq!(app.ui.state.shared_tabs, vec![TabId(1)]);
+}
+
+#[test]
+fn ai_copy_quote_and_notice_actions_are_clickable() {
+    let mut app = Harness::new(&["https://servo.org", "https://rust-lang.org"]);
+    app.model.ai_connected = true;
+    app.click(Target::Ai);
+    app.ui.state.shared_tabs = vec![TabId(1)];
+    app.ui.state.conversation = vec![Message {
+        from_user: false,
+        text: "Answer body.".to_string(),
+        quote: Some(AiQuote {
+            quote: "Quoted passage.".to_string(),
+            tab_id: Some(TabId(2)),
+            tab_title: "rust-lang.org".to_string(),
+            url: "https://rust-lang.org".to_string(),
+        }),
+        follow_up: None,
+        show_actions: true,
+        ..Message::default()
+    }];
+    app.ui.state.ai_notices = vec![AiNotice::TabClosed {
+        title: "Old tab".to_string(),
+        url: "https://example.com".to_string(),
+    }];
+    app.layout();
+
+    assert_eq!(
+        app.click(Target::AiQuote(0)),
+        vec![UiCommand::Browser(BrowserCommand::ActivateTab(TabId(2)))]
+    );
+    let copied = app.click(Target::AiCopy(0));
+    assert!(matches!(copied.as_slice(), [UiCommand::Copy(text)] if text.contains("Answer body.")));
+    assert!(app.ui.next_frame(app.now).is_some());
+    app.ui.tick(&app.model, app.now + Duration::from_secs(3));
+    assert_eq!(app.ui.next_frame(app.now + Duration::from_secs(3)), None);
+
+    let reopen = app.click(Target::AiNoticeAction(0, 0));
+    assert!(matches!(
+        reopen.as_slice(),
+        [UiCommand::Browser(BrowserCommand::OpenTab { url, .. })] if url == "https://example.com"
+    ));
+}
+
+#[test]
+fn tooltip_waits_500ms_and_switches_instantly_while_warm() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    let shield_center = app
+        .ui
+        .scene()
+        .region(Target::Shield)
+        .expect("shield")
+        .rect
+        .center();
+    app.ui
+        .pointer_moved(shield_center.0, shield_center.1, app.now);
+    app.ui.tick(&app.model, app.now);
+    assert!(app.ui.scene().tooltip.is_none());
+
+    let shown_at = app.now + Duration::from_millis(520);
+    app.ui.tick(&app.model, shown_at);
+    assert_eq!(
+        app.ui.scene().tooltip.as_ref().map(|t| t.label.as_str()),
+        Some("Ad blocker")
+    );
+
+    // Moving straight to Menu switches the tooltip instantly.
+    let menu_center = app
+        .ui
+        .scene()
+        .region(Target::Menu)
+        .expect("menu")
+        .rect
+        .center();
+    app.ui.pointer_moved(menu_center.0, menu_center.1, shown_at);
+    app.ui.tick(&app.model, shown_at);
+    assert_eq!(
+        app.ui.scene().tooltip.as_ref().map(|t| t.label.as_str()),
+        Some("More options")
+    );
 }
 
 #[test]
@@ -306,11 +544,18 @@ fn interface_goes_idle_when_nothing_moves() {
 }
 
 #[test]
-fn reduced_motion_opens_popovers_instantly() {
-    let mut app = Harness::new(&["https://servo.org"]);
+fn reduced_motion_keeps_fade_and_stops_movement() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
     app.ui.state.reduced_motion = true;
+    app.layout();
+    assert!(!app.ui.wallpaper_playing());
     app.click(Target::Menu);
-    assert_eq!(app.ui.next_frame(app.now), None);
+    // Fades still animate for 180 ms under reduced motion, then stop.
+    assert!(app.ui.next_frame(app.now).is_some());
+    assert_eq!(
+        app.ui.next_frame(app.now + Duration::from_millis(200)),
+        None
+    );
 }
 
 #[test]
@@ -325,7 +570,8 @@ fn screen_readers_see_the_same_controls() {
         .iter()
         .filter(|r| r.target.is_some())
         .count();
-    assert_eq!(update.nodes.len(), targets + 1);
+    // The window and the clock come on top of the controls.
+    assert_eq!(update.nodes.len(), targets + 2);
     assert_eq!(target_for_node(&app.ui, update.focus), Some(Target::Search));
     for (_, node) in &update.nodes {
         assert!(node.label().is_some_and(|label| !label.is_empty()));
@@ -333,8 +579,25 @@ fn screen_readers_see_the_same_controls() {
 }
 
 #[test]
+fn the_clock_matches_figma_and_reads_as_plain_text() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    app.model.clock = "21:08".to_string();
+    app.layout();
+    let clock = app.ui.scene().start.as_ref().expect("start page").clock;
+    // Figma: 551, 308, 338 x 101.92 in a 1440 x 900 window.
+    for (value, expected) in [(clock.x, 551.0), (clock.y, 308.0), (clock.w, 338.0)] {
+        assert!((value - expected).abs() < 1.0, "{clock:?}");
+    }
+    let update = access_tree(&app.ui, &app.model, 1.0);
+    let read = update.nodes.iter().any(|(_, n)| n.value() == Some("21:08"));
+    assert!(read, "the time is read as text");
+}
+
+#[test]
 fn every_state_paints_without_a_gpu() {
     let mut app = Harness::new(&[NEW_TAB_URL, "https://servo.org"]);
+    app.model.ai_connected = true;
+    app.model.assistant = Some(info());
     let mut canvas = Canvas::new_with_text_context(Void, app.ui.text_context()).expect("canvas");
     let mut artwork = Artwork::default();
     canvas.set_size(1440, 900, 1.0);
@@ -345,8 +608,14 @@ fn every_state_paints_without_a_gpu() {
         PopoverKind::History,
         PopoverKind::SearchEngines,
         PopoverKind::Folder(0),
+        PopoverKind::MoreBookmarks,
         PopoverKind::EditStartPage,
         PopoverKind::TabPicker,
+        PopoverKind::Assistant,
+        PopoverKind::Context(ContextMenu::Tab(TabId(1))),
+        PopoverKind::Context(ContextMenu::Field(Target::Address)),
+        PopoverKind::Context(ContextMenu::Page),
+        PopoverKind::Context(ContextMenu::StartPage),
     ] {
         for tab in [1, 2] {
             app.model.active_tab = Some(TabId(tab));
@@ -475,4 +744,1369 @@ fn menu_switches_search_engine_between_google_and_duckduckgo() {
         app.click(Target::Row(0)),
         vec![UiCommand::SetSearchEngine(blitz_ui::SearchEngine::Google)]
     );
+}
+
+// --- Bolt: tasks, voice, attachments ------------------------------------------------------------
+
+/// A panel with one shared tab and something that can run tasks.
+fn bolt() -> Harness {
+    let mut app = Harness::new(&["https://servo.org", "https://rust-lang.org"]);
+    app.model.ai_connected = true;
+    app.model.agents_ready = true;
+    app.model.voice_ready = true;
+    app.click(Target::Ai);
+    app.click(Target::AiTabCheck(TabId(1)));
+    app
+}
+
+fn agent(name: &str, cursor: CursorStyle) -> Agent {
+    Agent {
+        name: name.to_string(),
+        activity: "Reading".to_string(),
+        cursor,
+    }
+}
+
+fn approval() -> AgentEvent {
+    AgentEvent::ApprovalNeeded(Approval {
+        title: "Submit 12 expenses?".to_string(),
+        detail: "$842.50 on Brex. One is over your $400 limit.".to_string(),
+    })
+}
+
+impl Harness {
+    fn send(&mut self, text: &str) -> Vec<UiCommand> {
+        self.ui
+            .focus_on(Target::Prompt, false, &self.model, self.now);
+        self.typing(text);
+        self.key(Key::Enter, PLAIN)
+    }
+
+    fn event(&mut self, event: AgentEvent) {
+        self.ui.agent_event(event, self.now);
+        self.layout();
+    }
+
+    fn start_task(&mut self, steps: usize) {
+        let commands = self.send("Check the receipts");
+        assert!(matches!(
+            commands.as_slice(),
+            [UiCommand::Agent(AgentCommand::Start { text, tabs, .. })]
+                if text == "Check the receipts" && tabs == &[TabId(1)]
+        ));
+        self.event(AgentEvent::Planned {
+            agents: vec![
+                agent("Verifier", CursorStyle::Solid),
+                agent("Exporter", CursorStyle::Outlined),
+            ],
+            steps: (1..=steps).map(|n| format!("Step {n}")).collect(),
+        });
+    }
+
+    fn status(&self) -> TaskStatus {
+        self.ui.state.tasks.last().expect("a task").status()
+    }
+
+    fn header(&self) -> Vec<&'static str> {
+        let ai = self.ui.scene().ai.as_ref().expect("ai panel");
+        ai.header_buttons.iter().map(|b| b.label).collect()
+    }
+}
+
+const fn agents(command: AgentCommand) -> UiCommand {
+    UiCommand::Agent(command)
+}
+
+#[test]
+fn bolt_is_the_only_name_people_see_or_hear() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    for connected in [false, true] {
+        app.model.ai_connected = connected;
+        app.ui.set_ai_open(true, app.now);
+        app.layout();
+        let ai = app.ui.scene().ai.as_ref().expect("ai panel");
+        let heading = ai.heading.as_ref().expect("introduction").lines.join(" ");
+        assert_eq!(heading, "Meet Bolt, your browsing companion");
+        let labels = app.ui.scene().regions.iter().map(|r| r.label.as_str());
+        assert!(labels.clone().any(|label| label == "Bolt"));
+        assert!(labels.into_iter().all(|label| !label.contains("Blitz AI")));
+    }
+}
+
+#[test]
+fn task_waits_for_a_click_before_submitting() {
+    let mut app = bolt();
+    app.start_task(4);
+    assert_eq!(app.header(), ["Pause"]);
+    app.event(approval());
+    assert_eq!(app.status(), TaskStatus::NeedsApproval);
+    assert!(
+        app.ui
+            .state
+            .announcement()
+            .is_some_and(|a| a.contains("OK. Submit 12"))
+    );
+
+    assert_eq!(
+        app.click(Target::AiApprove),
+        vec![agents(AgentCommand::Approve)]
+    );
+    assert!(
+        app.ui.scene().region(Target::AiApprove).is_none(),
+        "answered once"
+    );
+    app.event(AgentEvent::Finished {
+        result: "Submitted.".to_string(),
+    });
+    assert_eq!(app.status(), TaskStatus::Finished);
+    assert_eq!(app.header(), ["New chat"]);
+    assert_eq!(app.ui.state.tasks[0].steps.len(), 4, "steps stay");
+}
+
+#[test]
+fn pausing_during_approval_brings_the_question_back() {
+    let mut app = bolt();
+    app.start_task(4);
+    app.event(approval());
+    assert_eq!(
+        app.click(Target::AiPause),
+        vec![agents(AgentCommand::Pause)]
+    );
+    assert_eq!(app.status(), TaskStatus::Paused);
+    assert_eq!(app.header(), ["Stop", "Resume"]);
+    assert!(app.ui.scene().region(Target::AiApprove).is_none());
+    assert_eq!(
+        app.click(Target::AiPause),
+        vec![agents(AgentCommand::Resume)]
+    );
+    assert!(app.ui.scene().region(Target::AiApprove).is_some());
+
+    assert_eq!(
+        app.click(Target::AiDecline),
+        vec![agents(AgentCommand::Decline)]
+    );
+    assert_eq!(app.status(), TaskStatus::Paused, "Not yet pauses");
+    assert_eq!(app.click(Target::AiStop), vec![agents(AgentCommand::Stop)]);
+    assert_eq!(app.status(), TaskStatus::Finished);
+}
+
+#[test]
+fn steering_while_paused_keeps_the_task_paused() {
+    let mut app = bolt();
+    app.start_task(4);
+    app.click(Target::AiPause);
+    // Steering still works after the last shared tab is taken away.
+    app.ui.state.shared_tabs.clear();
+    let commands = app.send("Skip the taxi rides");
+    assert!(matches!(
+        commands.as_slice(),
+        [UiCommand::Agent(AgentCommand::Steer { text, .. })] if text == "Skip the taxi rides"
+    ));
+    assert_eq!(app.status(), TaskStatus::Paused);
+    assert_eq!(app.ui.state.tasks.len(), 1);
+    app.event(AgentEvent::Said("Noted.".to_string()));
+    let last = app.ui.state.conversation.last().expect("a reply");
+    assert!(!last.from_user && last.text == "Noted.");
+}
+
+#[test]
+fn closing_the_panel_pauses_work_and_closes_the_microphone() {
+    let mut app = bolt();
+    app.start_task(4);
+    app.click(Target::AiMic);
+    assert_eq!(
+        app.click(Target::CloseAi),
+        vec![
+            UiCommand::Voice(VoiceCommand::Cancel),
+            agents(AgentCommand::Pause)
+        ]
+    );
+    assert!(app.ui.state.voice.is_none());
+    assert_eq!(app.status(), TaskStatus::Paused);
+    assert_eq!(app.ui.state.shared_tabs, vec![TabId(1)]);
+}
+
+#[test]
+fn long_tasks_scroll_under_a_pinned_question() {
+    let mut app = bolt();
+    app.start_task(24);
+    app.event(approval());
+    app.ui.layout(820.0, 600.0, &app.model);
+    let ai = app.ui.scene().ai.clone().expect("ai panel");
+    let card = ai.approval.expect("approval card").rect;
+    assert!(card.bottom() <= ai.composer.y && card.y >= ai.header.bottom());
+    assert!(ai.conversation.bottom() <= card.y);
+    assert!(ai.max_scroll > 0.0);
+    assert!(
+        (ai.scroll - ai.max_scroll).abs() < 0.5,
+        "follows the newest"
+    );
+
+    let (x, y) = ai.conversation.center();
+    app.ui.pointer_moved(x, y, app.now);
+    assert!(app.ui.scroll(-120.0));
+    app.ui.layout(820.0, 600.0, &app.model);
+    let up = app.ui.scene().ai.as_ref().expect("ai panel").scroll;
+    assert!((up - (ai.max_scroll - 120.0)).abs() < 0.5);
+
+    // The visible part is short here, so getting back takes more than one page.
+    for _ in 0..3 {
+        app.ui.key(Key::PageDown, PLAIN, &app.model, app.now);
+        app.ui.layout(820.0, 600.0, &app.model);
+    }
+    assert_eq!(app.ui.state.ai_scroll, None, "back to following");
+    assert!(!app.ui.scroll(50.0), "already at the end");
+}
+
+#[test]
+fn butterfly_moves_only_when_it_should() {
+    let mut canvas_app = bolt();
+    let mut canvas =
+        Canvas::new_with_text_context(Void, canvas_app.ui.text_context()).expect("canvas");
+    let mut artwork = Artwork::default();
+    canvas.set_size(1440, 900, 1.0);
+    let mut settle = |app: &mut Harness| {
+        app.ui.focus_on(Target::Send, false, &app.model, app.now);
+        for _ in 0..40 {
+            app.now += Duration::from_millis(100);
+            app.ui
+                .paint(&mut canvas, &mut artwork, &app.model, 1.0, app.now);
+        }
+        canvas.flush_to_output(());
+        app.ui.next_frame(app.now)
+    };
+    let app = &mut canvas_app;
+    app.start_task(2);
+    assert!(settle(app).is_some(), "working");
+    app.ui.window_focus(false, app.now);
+    assert_eq!(settle(app), None, "another window has focus");
+    app.ui.window_focus(true, app.now);
+    app.event(approval());
+    assert_eq!(settle(app), None, "asking holds still");
+    app.click(Target::AiPause);
+    assert_eq!(settle(app), None, "paused holds still");
+    app.click(Target::AiPause);
+    app.click(Target::AiApprove);
+    app.ui.state.reduced_motion = true;
+    assert_eq!(settle(app), None, "reduced motion");
+}
+
+#[test]
+fn voice_adds_editable_text_and_never_sends_it() {
+    let mut app = bolt();
+    app.ui.focus_on(Target::Prompt, false, &app.model, app.now);
+    app.typing("Check the");
+    assert_eq!(
+        app.click(Target::AiMic),
+        vec![UiCommand::Voice(VoiceCommand::Start)]
+    );
+    app.ui.voice_level(0.8);
+    let later = app.now + Duration::from_secs(1);
+    assert!(
+        app.ui.next_frame(later).is_some(),
+        "waveform and timer move"
+    );
+    assert!(app.ui.scene().region(Target::AiMic).is_none());
+
+    // Send has become Done, and Enter presses it.
+    assert_eq!(
+        app.key(Key::Enter, PLAIN),
+        vec![UiCommand::Voice(VoiceCommand::Finish)]
+    );
+    assert_eq!(app.key(Key::Enter, PLAIN), Vec::new(), "only once");
+    app.ui.voice_text(" Q4 receipts. ", app.now);
+    app.layout();
+    assert_eq!(app.ui.state.prompt.text(), "Check the Q4 receipts.");
+    assert!(app.ui.state.conversation.is_empty());
+    assert_eq!(app.ui.focused(), Some(Target::Prompt));
+}
+
+#[test]
+fn cancelling_voice_keeps_typed_text_and_ignores_late_speech() {
+    let mut app = bolt();
+    app.ui.focus_on(Target::Prompt, false, &app.model, app.now);
+    app.typing("Check the");
+    for by_key in [true, false] {
+        app.click(Target::AiMic);
+        let commands = if by_key {
+            app.key(Key::Escape, PLAIN)
+        } else {
+            app.click(Target::AiVoiceCancel)
+        };
+        assert_eq!(commands, vec![UiCommand::Voice(VoiceCommand::Cancel)]);
+        app.ui.voice_text("too late", app.now);
+        assert_eq!(app.ui.state.prompt.text(), "Check the");
+        assert!(app.ui.state.ai_open);
+    }
+}
+
+#[test]
+fn voice_problems_are_explained_above_the_chat_bar() {
+    let mut app = bolt();
+    app.click(Target::AiMic);
+    app.ui.voice_failed("No microphone found.", app.now);
+    app.layout();
+    assert!(app.ui.state.voice.is_none());
+    let ai = app.ui.scene().ai.as_ref().expect("ai panel");
+    let note = ai.note.as_ref().expect("a note");
+    assert_eq!(note.lines.join(" "), "No microphone found.");
+    assert!(note.top < ai.docked_strip.y);
+
+    // The next try starts clean, and silence is explained too.
+    app.click(Target::AiMic);
+    assert!(app.ui.state.composer_note.is_none());
+    app.ui.voice_text("  ", app.now);
+    assert!(app.ui.state.composer_note.is_some());
+    assert!(app.ui.state.prompt.text().is_empty());
+}
+
+#[test]
+fn attachments_are_listed_once_scroll_and_go_with_the_message() {
+    let mut app = bolt();
+    assert_eq!(app.click(Target::AiAttach), vec![UiCommand::PickFiles]);
+    let long = format!("C:/docs/{}.pdf", "very long name ".repeat(12));
+    let mut paths: Vec<PathBuf> = vec!["C:/docs/policy.pdf".into(), long.into()];
+    paths.push("C:/docs/policy.pdf".into());
+    app.ui.attach(paths);
+    app.layout();
+    assert_eq!(app.ui.state.attachments.len(), 2, "duplicates are skipped");
+
+    app.ui
+        .attach((0..9).map(|n| format!("C:/docs/{n}.csv").into()).collect());
+    app.layout();
+    let ai = app.ui.scene().ai.clone().expect("ai panel");
+    assert!(ai.attachment_rows > 2);
+    for chip in ai.attachments.iter().filter(|chip| chip.rect.w > 0.0) {
+        assert!(chip.rect.right() <= ai.composer.right() && chip.rect.y >= ai.composer.y);
+        assert!(chip.rect.bottom() <= ai.prompt.y);
+    }
+    // Keyboard focus brings a hidden attachment into view.
+    let first = Target::AiRemoveAttachment(0);
+    app.ui.focus_on(first, true, &app.model, app.now);
+    app.layout();
+    let shown = app.ui.scene().region(first).expect("first attachment");
+    assert!(shown.rect.w > 0.0);
+
+    app.click(first);
+    assert_eq!(app.ui.state.attachments.len(), 10);
+    let commands = app.send("Use these");
+    assert!(matches!(
+        commands.as_slice(),
+        [UiCommand::Agent(AgentCommand::Start { attachments, .. })] if attachments.len() == 10
+    ));
+    assert!(app.ui.state.attachments.is_empty());
+    assert_eq!(app.ui.state.conversation[0].attachments.len(), 10);
+}
+
+#[test]
+fn voice_and_attachments_wait_until_they_can_work() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    app.model.ai_connected = true;
+    app.click(Target::Ai);
+    for target in [Target::AiMic, Target::AiAttach] {
+        let region = app.ui.scene().region(target).expect("in the chat bar");
+        assert!(!region.enabled, "{target:?}");
+    }
+    assert_eq!(app.click(Target::AiMic), Vec::new());
+}
+
+#[test]
+fn every_bolt_state_paints_and_is_announced() {
+    let mut app = bolt();
+    let mut canvas = Canvas::new_with_text_context(Void, app.ui.text_context()).expect("canvas");
+    let mut artwork = Artwork::default();
+    canvas.set_size(1440, 900, 1.0);
+    let mut paint = |app: &mut Harness| {
+        app.layout();
+        app.now += Duration::from_millis(100);
+        app.ui
+            .paint(&mut canvas, &mut artwork, &app.model, 1.0, app.now);
+        canvas.flush_to_output(());
+        let update = access_tree(&app.ui, &app.model, 1.0);
+        let live = update.nodes.iter().filter(|(_, n)| n.live().is_some());
+        assert_eq!(live.count(), 1, "one status line");
+    };
+    app.start_task(3);
+    app.event(AgentEvent::FileReady(TaskFile {
+        name: "Q4.csv".to_string(),
+        detail: "12 rows".to_string(),
+    }));
+    app.event(AgentEvent::Step {
+        index: 0,
+        label: "Flagged one".to_string(),
+        state: StepState::Flagged,
+    });
+    paint(&mut app);
+    assert_eq!(
+        app.click(Target::AiTaskFile(0, 0)),
+        vec![agents(AgentCommand::OpenFile("Q4.csv".to_string()))]
+    );
+    app.event(approval());
+    paint(&mut app);
+    app.click(Target::AiPause);
+    paint(&mut app);
+    app.click(Target::AiMic);
+    app.ui.voice_level(1.0);
+    paint(&mut app);
+    app.ui.voice_transcribing();
+    paint(&mut app);
+}
+
+#[test]
+fn start_view_stays_below_the_header_in_a_small_window() {
+    let urls: Vec<String> = (0..8).map(|n| format!("https://site{n}.org")).collect();
+    let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let mut app = Harness::new(&urls);
+    app.model.ai_connected = true;
+    app.model.active_tab = Some(TabId(8));
+    app.click(Target::Ai);
+    app.ui.state.prompt.set("a long message ".repeat(40));
+    app.ui
+        .attach((0..9).map(|n| format!("C:/docs/{n}.csv").into()).collect());
+    for (width, height) in [MIN_WINDOW, (820.0, 600.0), (1440.0, 900.0)] {
+        app.ui.layout(width, height, &app.model);
+        let ai = app.ui.scene().ai.as_ref().expect("ai panel");
+        for row in &ai.check_rows {
+            assert!(row.rect.y >= ai.header.bottom());
+        }
+        if let Some(top) = ai.question_top {
+            assert!(top >= ai.header.bottom());
+            assert!(ai.check_rows.iter().any(|row| row.tab_id == TabId(8)));
+        }
+    }
+    let ai = app.ui.scene().ai.as_ref().expect("ai panel");
+    assert!(ai.question_top.is_some(), "room for the list at full size");
+}
+
+// --- Agents' cursors on the page ----------------------------------------------------------------
+
+/// A task under way on the sample page, which is tab 1.
+fn on_expenses() -> Harness {
+    let mut app = Harness::new(&[EXPENSES_URL, "https://rust-lang.org"]);
+    app.model.ai_connected = true;
+    app.model.agents_ready = true;
+    app.model.expenses = Some(ExpensesPage::default());
+    app.click(Target::Ai);
+    app.click(Target::AiTabCheck(TabId(1)));
+    app.start_task(4);
+    app
+}
+
+fn point(agent: usize, tab: u64, element: &str) -> AgentEvent {
+    AgentEvent::Point {
+        agent,
+        tab: TabId(tab),
+        element: element.to_string(),
+        click: true,
+    }
+}
+
+/// Paint so cursors catch up with their task, then ask when the next frame is due.
+fn paint_at(app: &mut Harness, millis: u64) -> Option<Instant> {
+    let mut canvas = Canvas::new_with_text_context(Void, app.ui.text_context()).expect("canvas");
+    let mut artwork = Artwork::default();
+    canvas.set_size(1440, 900, 1.0);
+    app.now += Duration::from_millis(millis);
+    app.ui
+        .paint(&mut canvas, &mut artwork, &app.model, 1.0, app.now);
+    canvas.flush_to_output(());
+    app.ui.next_frame(app.now)
+}
+
+#[test]
+fn every_element_the_agents_use_is_visible_at_every_size() {
+    let mut app = on_expenses();
+    for (width, height) in [
+        MIN_WINDOW,
+        (1000.0, 700.0),
+        (1440.0, 900.0),
+        (2560.0, 1440.0),
+    ] {
+        app.ui.layout(width, height, &app.model);
+        let scene = app.ui.scene();
+        let visible = scene.visible_page();
+        for name in [
+            "export",
+            "submit",
+            "total",
+            "receipts:0",
+            "receipts:3",
+            "amount:1",
+            "category:2",
+        ] {
+            let rect = scene.page_element(TabId(1), name).expect(name);
+            assert!(rect.w > 40.0 && rect.h > 20.0, "{name} at {width}");
+            assert!(rect.x >= visible.x && rect.right() <= visible.right() + 0.5);
+            assert!(rect.y >= visible.y && rect.bottom() <= visible.bottom());
+        }
+        let page = scene.expenses.as_ref().expect("sample page");
+        assert!(page.export.x >= page.submit.right() || page.submit.x >= page.export.right());
+        assert_eq!(scene.page_element(TabId(1), "amount:9"), None);
+        assert_eq!(scene.page_element(TabId(2), "submit"), None);
+    }
+}
+
+#[test]
+fn cursors_travel_pause_and_leave_with_their_task() {
+    let mut app = on_expenses();
+    app.event(point(0, 1, "receipts:0"));
+    app.event(point(1, 1, "export"));
+    app.event(point(0, 1, "receipts:1"));
+    assert_eq!(app.ui.cursors().len(), 2, "one each");
+    app.ui.state.motion_paused = true;
+
+    paint_at(&mut app, 200);
+    let to = (100.0, 100.0);
+    app.click(Target::AiPause);
+    paint_at(&mut app, 0);
+    let held = app.ui.cursors()[0].position(to, false, app.now);
+    paint_at(&mut app, 5000);
+    let cursor = &app.ui.cursors()[0];
+    assert!(cursor.is_held() && !cursor.arrived(app.now));
+    assert_eq!(cursor.position(to, false, app.now), held);
+
+    app.click(Target::AiPause);
+    paint_at(&mut app, 0);
+    paint_at(&mut app, 1000);
+    assert!(app.ui.cursors().iter().all(|c| c.arrived(app.now)));
+
+    app.click(Target::AiPause);
+    app.click(Target::AiStop);
+    paint_at(&mut app, 0);
+    paint_at(&mut app, 500);
+    assert!(app.ui.cursors().is_empty(), "gone once the task is over");
+}
+
+#[test]
+fn cursors_only_go_where_bolt_may() {
+    let mut app = on_expenses();
+    app.event(point(0, 2, "submit"));
+    app.event(point(7, 1, "submit"));
+    assert!(app.ui.cursors().is_empty(), "unshared tab, unknown agent");
+    app.event(point(0, 1, "submit"));
+    app.click(Target::AiRemoveTab(TabId(1)));
+    paint_at(&mut app, 0);
+    paint_at(&mut app, 500);
+    assert!(app.ui.cursors().is_empty(), "no longer shared");
+}
+
+#[test]
+fn cursors_on_another_tab_draw_nothing() {
+    let mut app = on_expenses();
+    app.event(point(0, 1, "submit"));
+    app.event(approval()); // The butterfly holds still too.
+    app.ui.focus_on(Target::Send, false, &app.model, app.now);
+    assert!(paint_at(&mut app, 10).is_some(), "travelling");
+    app.model.active_tab = Some(TabId(2));
+    app.layout();
+    for _ in 0..5 {
+        paint_at(&mut app, 100); // Let the wings settle.
+    }
+    app.event(point(0, 1, "total"));
+    assert_eq!(paint_at(&mut app, 10), None);
+}
+
+// --- Bolt: chatting with a model ----------------------------------------------------------------
+
+const KEY: &str = "sk-test-123";
+
+fn info() -> ModelInfo {
+    ModelInfo {
+        address: "https://api.example.com/v1".to_string(),
+        model: "small".to_string(),
+        has_key: true,
+        models: vec!["large".to_string(), "small".to_string()],
+    }
+}
+
+fn chatting() -> Harness {
+    let mut app = Harness::new(&["https://servo.org", "https://rust-lang.org"]);
+    app.model.ai_connected = true;
+    app.model.assistant = Some(info());
+    app.click(Target::Ai);
+    app
+}
+
+const fn chat(command: ChatCommand) -> UiCommand {
+    UiCommand::Chat(command)
+}
+
+impl Harness {
+    fn chat_event(&mut self, event: ChatEvent) {
+        self.ui.chat_event(event, self.now);
+        self.layout();
+    }
+
+    fn says(&mut self, text: &str) {
+        self.chat_event(ChatEvent::Text(text.to_string()));
+    }
+}
+
+#[test]
+fn connecting_sends_what_was_typed_and_hides_the_key() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    app.click(Target::Ai);
+    for (target, text) in [
+        (Target::ConnectAddress, " https://api.example.com/v1 "),
+        (Target::ConnectKey, KEY),
+        (Target::ConnectModel, "small"),
+    ] {
+        app.click(target);
+        assert_eq!(app.ui.focused(), Some(target));
+        app.typing(text);
+    }
+
+    // Nothing people, screen readers, or logs can see has the key in it.
+    let nodes = format!("{:?}", access_tree(&app.ui, &app.model, 1.0));
+    assert!(nodes.contains("small") && !nodes.contains(KEY));
+    assert!(!format!("{:?}", app.ui.state).contains(KEY));
+    app.ui
+        .focus_on(Target::ConnectKey, false, &app.model, app.now);
+    app.key(Key::Char('a'), CTRL);
+    for key in ['c', 'x'] {
+        assert_eq!(app.key(Key::Char(key), CTRL), Vec::new());
+    }
+    assert_eq!(app.ui.state.connect.key.text(), KEY);
+
+    let request = ConnectRequest {
+        address: "https://api.example.com/v1".to_string(),
+        model: "small".to_string(),
+        key: KEY.to_string(),
+        keep_key: false,
+    };
+    assert!(!format!("{request:?}").contains(KEY));
+    let commands = app.key(Key::Enter, PLAIN);
+    assert_eq!(commands, [chat(ChatCommand::Connect(request))]);
+
+    // While it is checked, the form can't change and can only be cancelled.
+    assert!(app.ui.scene().region(Target::Connect).is_none());
+    app.typing("!");
+    assert_eq!(app.ui.state.connect.key.text(), KEY);
+    let commands = app.click(Target::ConnectCancel);
+    assert_eq!(commands, [chat(ChatCommand::CancelConnect)]);
+
+    app.click(Target::Connect);
+    app.chat_event(ChatEvent::ConnectFailed("Your key was refused.".into()));
+    assert_eq!(
+        app.ui.state.announcement().as_deref(),
+        Some("Your key was refused.")
+    );
+    assert_eq!(
+        app.ui.state.connect.address.text().trim(),
+        request_address()
+    );
+
+    app.click(Target::Connect);
+    app.model.ai_connected = true;
+    app.model.assistant = Some(info());
+    app.chat_event(ChatEvent::Connected);
+    assert!(app.ui.state.connect.key.text().is_empty());
+    assert_eq!(app.ui.focused(), Some(Target::Prompt));
+}
+
+const fn request_address() -> &'static str {
+    "https://api.example.com/v1"
+}
+
+#[test]
+fn closing_the_panel_forgets_an_unused_key_and_stops_checking() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    app.click(Target::Ai);
+    app.click(Target::ConnectKey);
+    app.typing(KEY);
+    app.click(Target::Connect);
+    let commands = app.click(Target::CloseAi);
+    assert_eq!(commands, [chat(ChatCommand::CancelConnect)]);
+    assert!(app.ui.state.connect.key.text().is_empty());
+    assert_eq!(app.ui.state.connect.status, ConnectStatus::Idle);
+}
+
+#[test]
+fn chat_shows_the_answer_as_it_is_written() {
+    let mut app = chatting();
+    let ai = app.ui.scene().ai.as_ref().expect("ai panel");
+    assert!(ai.chips.is_empty(), "suggestions need page text");
+    app.click(Target::AiTabCheck(TabId(2)));
+    let ask = ChatCommand::Ask {
+        text: "Hi".to_string(),
+        tabs: vec![TabId(2)],
+    };
+    assert_eq!(app.send("Hi"), [chat(ask)]);
+    assert_eq!(app.ui.state.ai_status, AiStatus::Waiting);
+    assert_eq!(app.send("Again"), Vec::new(), "one answer at a time");
+    app.ui.state.prompt.clear();
+
+    app.says("Hel");
+    app.says("lo \n");
+    assert_eq!(app.ui.state.ai_status, AiStatus::Writing);
+    app.chat_event(ChatEvent::Finished);
+    let [_, answer] = app.ui.state.conversation.as_slice() else {
+        panic!("expected a question and an answer");
+    };
+    assert_eq!((answer.text.as_str(), answer.show_actions), ("Hello", true));
+    assert_eq!(app.ui.state.announcement().as_deref(), Some("Hello"));
+
+    // Another try replaces the answer.
+    assert_eq!(app.click(Target::AiRetry(1)), [chat(ChatCommand::Retry)]);
+    assert_eq!(app.ui.state.conversation.len(), 1);
+    app.says("Hey");
+    assert_eq!(app.click(Target::Send), [chat(ChatCommand::Stop)]);
+    assert_eq!(app.ui.state.conversation[1].text, "Hey");
+    app.says("!");
+    assert_eq!(app.ui.state.conversation[1].text, "Hey", "too late");
+
+    app.send("More");
+    let commands = app.click(Target::CloseAi);
+    assert_eq!(commands, [chat(ChatCommand::Stop)]);
+    app.click(Target::Ai);
+    assert_eq!(app.click(Target::AiNewChat), [chat(ChatCommand::New)]);
+    assert!(app.ui.state.conversation.is_empty());
+}
+
+#[test]
+fn the_butterfly_keeps_flapping_until_the_answer_is_complete() {
+    let mut app = chatting();
+    let mut canvas = Canvas::new_with_text_context(Void, app.ui.text_context()).expect("canvas");
+    let mut artwork = Artwork::default();
+    canvas.set_size(1440, 900, 1.0);
+    let mut wakes = |app: &mut Harness| {
+        for _ in 0..40 {
+            app.now += Duration::from_millis(100);
+            app.ui
+                .paint(&mut canvas, &mut artwork, &app.model, 1.0, app.now);
+        }
+        canvas.flush_to_output(());
+        app.ui.next_frame(app.now)
+    };
+    let shown = |app: &Harness| {
+        app.ui
+            .scene()
+            .ai
+            .as_ref()
+            .is_some_and(|ai| ai.butterfly.is_some())
+    };
+    app.send("Hi");
+    // It is the only sign of progress, so it moves even when another window has focus.
+    app.ui.window_focus(false, app.now);
+    assert!(shown(&app) && wakes(&mut app).is_some(), "thinking");
+    app.says("Hel");
+    assert!(shown(&app) && wakes(&mut app).is_some(), "writing");
+    app.ui.state.reduced_motion = true;
+    assert_eq!(wakes(&mut app), None, "reduced motion");
+    app.ui.state.reduced_motion = false;
+    app.chat_event(ChatEvent::Finished);
+    assert!(!shown(&app));
+    assert_eq!(wakes(&mut app), None, "done");
+}
+
+#[test]
+fn a_refused_key_leads_to_the_connect_form() {
+    let mut app = chatting();
+    app.send("Hi");
+    app.chat_event(ChatEvent::Failed {
+        title: "Your key was refused".to_string(),
+        detail: "Enter it again.".to_string(),
+        needs_edit: true,
+    });
+    app.click(Target::AiNoticeAction(0, 0));
+    assert_eq!(app.ui.focused(), Some(Target::ConnectKey));
+    assert_eq!(app.ui.state.connect.model.text(), "small");
+    let commands = app.click(Target::Connect);
+    assert!(matches!(
+        commands.as_slice(),
+        [UiCommand::Chat(ChatCommand::Connect(request))] if request.keep_key
+    ));
+    app.chat_event(ChatEvent::Connected);
+    assert_eq!(
+        app.click(Target::AiNoticeAction(0, 1)),
+        [chat(ChatCommand::Retry)]
+    );
+    assert!(app.ui.state.ai_notices.is_empty());
+}
+
+#[test]
+fn the_menu_switches_models_and_disconnects() {
+    let mut app = chatting();
+    assert_eq!(app.click(Target::AiMenu), Vec::new());
+    assert_eq!(
+        app.click(Target::Row(0)),
+        [chat(ChatCommand::UseModel("large".to_string()))]
+    );
+    app.model.assistant.as_mut().expect("info").models.clear();
+    app.layout();
+    assert_eq!(
+        app.click(Target::AiMenu),
+        [chat(ChatCommand::ListModels)],
+        "the list is only asked for when someone wants it"
+    );
+    app.click(Target::Row(1));
+    assert!(app.ui.state.connect.editing);
+    app.click(Target::ConnectCancel);
+    assert!(!app.ui.state.connect.editing);
+
+    app.click(Target::AiMenu);
+    let commands = app.click(Target::Row(2));
+    assert_eq!(commands, [chat(ChatCommand::Disconnect)]);
+}
+
+#[test]
+fn the_connect_form_fits_and_paints_at_every_size() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    let mut canvas = Canvas::new_with_text_context(Void, app.ui.text_context()).expect("canvas");
+    let mut artwork = Artwork::default();
+    app.click(Target::Ai);
+    for (width, height) in [SIZE, MIN_WINDOW, (820.0, 600.0)] {
+        for status in [
+            ConnectStatus::Idle,
+            ConnectStatus::Checking,
+            ConnectStatus::Failed("The address isn’t right. ".repeat(4)),
+        ] {
+            app.ui.state.connect.status = status;
+            app.ui.layout(width, height, &app.model);
+            let ai = app.ui.scene().ai.clone().expect("ai panel");
+            assert!(ai.heading.is_some(), "the form says what it is for");
+            let form = ai.connect.expect("form");
+            assert!(form.fields[0].rect.y > ai.close.bottom(), "{height}");
+            assert!(form.status.top + 18.0 <= ai.rect.bottom());
+            canvas.set_size(width as u32, height as u32, 1.0);
+            app.ui
+                .paint(&mut canvas, &mut artwork, &app.model, 1.0, app.now);
+            canvas.flush_to_output(());
+        }
+    }
+}
+
+fn with_chats(count: i64) -> Harness {
+    let mut app = chatting();
+    app.model.now_unix_secs = 1_800_000_000;
+    app.model.chats = (0..count)
+        .map(|n| Chat {
+            id: 100 + n,
+            title: format!("Chat {n}"),
+            named: true,
+            updated_at: app.model.now_unix_secs - n * 40_000,
+        })
+        .collect();
+    app.layout();
+    app
+}
+
+fn saved(text: &str) -> Vec<Message> {
+    vec![Message {
+        from_user: true,
+        text: text.to_string(),
+        ..Message::default()
+    }]
+}
+
+#[test]
+fn saved_chats_open_from_the_header() {
+    let app = with_chats(0);
+    assert!(app.ui.scene().region(Target::AiChats).is_none());
+    let mut app = with_chats(3);
+    app.click(Target::AiChats);
+    let commands = app.click(Target::AiChat(1));
+    assert_eq!(commands, [chat(ChatCommand::Open(101))]);
+    app.ui.open_chat(saved("Earlier"));
+    app.model.chat = Some(101);
+    app.layout();
+    assert!(app.ui.scene().region(Target::AiChat(1)).is_none());
+    assert_eq!(app.ui.state.conversation[0].text, "Earlier");
+    let ai = app.ui.scene().ai.as_ref().expect("ai panel");
+    assert_eq!(ai.chat_title.as_deref(), Some("Chat 1"));
+
+    // Looking at the list doesn't disturb an answer, and choosing the same chat goes back to it.
+    app.send("Hi");
+    app.click(Target::AiChats);
+    app.says("Hel");
+    assert_eq!(app.click(Target::AiChat(1)), Vec::new());
+    assert_eq!(app.ui.state.ai_status, AiStatus::Writing);
+    app.chat_event(ChatEvent::Finished);
+
+    // Sending from the list shows the conversation.
+    app.click(Target::AiChats);
+    app.send("Again");
+    assert!(!app.ui.state.chats_open);
+    assert_eq!(app.click(Target::AiNewChat), [chat(ChatCommand::New)]);
+    assert!(app.ui.state.conversation.is_empty());
+}
+
+#[test]
+fn deleting_a_chat_takes_two_different_clicks() {
+    let mut app = with_chats(2);
+    app.ui.open_chat(saved("Earlier"));
+    app.model.chat = Some(100);
+    app.layout();
+    app.click(Target::AiChats);
+    // A double click only asks and takes it back.
+    for asking in [true, false, true] {
+        assert_eq!(app.click(Target::AiDeleteChat(0)), Vec::new());
+        let confirm = app.ui.scene().region(Target::AiConfirmDelete(0));
+        assert_eq!(confirm.is_some(), asking);
+    }
+    app.key(Key::Escape, PLAIN);
+    assert!(app.ui.state.deleting_chat.is_none() && app.ui.state.chats_open);
+
+    app.click(Target::AiDeleteChat(0));
+    let commands = app.click(Target::AiConfirmDelete(0));
+    assert_eq!(commands, [chat(ChatCommand::Delete(100))]);
+    assert!(app.ui.state.conversation.is_empty(), "it was on screen");
+    app.model.chats.remove(0);
+    app.model.chat = None;
+    app.layout();
+    app.click(Target::AiDeleteChat(0));
+    app.click(Target::AiConfirmDelete(0));
+    assert!(!app.ui.state.chats_open, "nothing left to list");
+}
+
+#[test]
+fn a_long_list_of_chats_scrolls_and_follows_the_arrow_keys() {
+    let mut app = with_chats(60);
+    let mut canvas = Canvas::new_with_text_context(Void, app.ui.text_context()).expect("canvas");
+    let mut artwork = Artwork::default();
+    canvas.set_size(1440, 900, 1.0);
+    app.click(Target::AiChats);
+    assert!(app.ui.scene().region(Target::AiChat(59)).is_none());
+    app.ui
+        .focus_on(Target::AiChat(0), true, &app.model, app.now);
+    for n in 1..60 {
+        app.key(Key::Down, PLAIN);
+        assert_eq!(app.ui.focused(), Some(Target::AiChat(n)));
+        let area = app.ui.scene().ai.as_ref().expect("ai").conversation;
+        let row = app.ui.scene().region(Target::AiChat(n)).expect("in view");
+        assert!(row.rect.y >= area.y - 0.5 && row.rect.bottom() <= area.bottom() + 0.5);
+        assert!((row.rect.h - 44.0).abs() < 0.5, "all of it");
+    }
+    app.click(Target::AiDeleteChat(59));
+    app.ui
+        .paint(&mut canvas, &mut artwork, &app.model, 1.0, app.now);
+    canvas.flush_to_output(());
+    let (x, y) = app
+        .ui
+        .scene()
+        .region(Target::AiChat(59))
+        .expect("row")
+        .rect
+        .center();
+    app.ui.pointer_moved(x, y, app.now);
+    assert!(app.ui.scroll(-10_000.0));
+    app.layout();
+    assert!(app.ui.scene().region(Target::AiChat(0)).is_some());
+}
+
+// --- Right-click menus ---------------------------------------------------------------------------
+
+const SHIFT: Modifiers = Modifiers {
+    shift: true,
+    ..PLAIN
+};
+
+impl Harness {
+    fn right_click(&mut self, target: Target) {
+        let region = self.ui.scene().region(target).expect("target is on screen");
+        let (x, y) = region.rect.center();
+        self.right_click_at(x, y);
+    }
+
+    fn right_click_at(&mut self, x: f32, y: f32) {
+        self.ui.pointer_moved(x, y, self.now);
+        self.ui.right_click(&self.model, self.now);
+        self.layout();
+    }
+
+    /// Rows of the open menu. Unavailable ones are in brackets.
+    fn rows(&self) -> Vec<String> {
+        let popover = self.ui.scene().popover.as_ref().expect("a menu is open");
+        let rows = popover.rows.iter();
+        rows.map(|row| {
+            if row.enabled {
+                row.label.clone()
+            } else {
+                format!("[{}]", row.label)
+            }
+        })
+        .collect()
+    }
+
+    fn choose(&mut self, label: &str) -> Vec<UiCommand> {
+        let popover = self.ui.scene().popover.as_ref().expect("a menu is open");
+        let at = popover.rows.iter().position(|row| row.label == label);
+        self.click(Target::Row(at.expect("the menu has the row")))
+    }
+
+    fn page_point(&self) -> (f32, f32) {
+        let page = self.ui.scene().page;
+        (page.x + 40.0, page.y + 40.0)
+    }
+}
+
+fn browser(commands: impl IntoIterator<Item = BrowserCommand>) -> Vec<UiCommand> {
+    commands.into_iter().map(UiCommand::Browser).collect()
+}
+
+fn bookmark(url: &str) -> Bookmark {
+    Bookmark {
+        id: 1,
+        url: url.to_string(),
+        title: "Servo".to_string(),
+        folder: "default".to_string(),
+        created_at: 0,
+    }
+}
+
+const FOUR: [&str; 4] = [
+    "https://a.example",
+    "https://b.example",
+    "https://c.example",
+    "https://d.example",
+];
+
+#[test]
+fn a_tab_menu_closes_exactly_the_tabs_it_says() {
+    let mut app = Harness::new(&FOUR);
+    app.right_click(Target::Tab(TabId(2)));
+    assert_eq!(app.model.active_tab, Some(TabId(1)), "does not switch tabs");
+    assert_eq!(
+        app.rows(),
+        [
+            "Reload",
+            "Duplicate",
+            "Close tab",
+            "Close other tabs",
+            "Close tabs to the right"
+        ]
+    );
+    let close = |id| BrowserCommand::CloseTab(TabId(id));
+    let show = |id| BrowserCommand::ActivateTab(TabId(id));
+    // The active tab is among the closed ones, so the kept one shows first.
+    assert_eq!(
+        app.choose("Close other tabs"),
+        browser([show(2), close(1), close(3), close(4)])
+    );
+    assert!(app.ui.context_menu().is_none(), "choosing closes the menu");
+    app.right_click(Target::Tab(TabId(2)));
+    assert_eq!(
+        app.choose("Close tabs to the right"),
+        browser([close(3), close(4)])
+    );
+    app.right_click(Target::Tab(TabId(2)));
+    assert_eq!(app.choose("Close tab"), browser([close(2)]));
+    app.right_click(Target::Tab(TabId(3)));
+    assert_eq!(
+        app.choose("Reload"),
+        browser([BrowserCommand::Reload(TabId(3))])
+    );
+    app.right_click(Target::Tab(TabId(3)));
+    assert_eq!(
+        app.choose("Duplicate"),
+        browser([BrowserCommand::OpenTab {
+            url: FOUR[2].to_string(),
+            title: Some("c.example".to_string()),
+            activate: true,
+        }])
+    );
+
+    app.right_click(Target::Tab(TabId(4)));
+    assert!(
+        app.rows()
+            .contains(&"[Close tabs to the right]".to_string())
+    );
+    assert!(app.choose("Close tabs to the right").is_empty());
+    assert!(app.ui.context_menu().is_some(), "a gray row does nothing");
+
+    let mut app = Harness::new(&FOUR[..1]);
+    app.right_click(Target::Tab(TabId(1)));
+    assert!(app.rows().contains(&"[Close other tabs]".to_string()));
+}
+
+#[test]
+fn a_menu_closes_when_its_tab_does() {
+    let mut app = Harness::new(&FOUR);
+    app.right_click(Target::Tab(TabId(4)));
+    app.model.tabs.pop();
+    app.layout();
+    assert!(app.ui.context_menu().is_none());
+    assert!(app.ui.scene().popover.is_none());
+}
+
+#[test]
+fn bookmark_and_shortcut_menus() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    app.model.bookmarks = vec![bookmark("https://servo.org")];
+    app.layout();
+    app.right_click(Target::Bookmark(0));
+    assert_eq!(
+        app.rows(),
+        ["Open", "Open in new tab", "Copy address", "Remove bookmark"]
+    );
+    assert_eq!(app.choose("Open"), navigate("https://servo.org"));
+    app.right_click(Target::Bookmark(0));
+    assert_eq!(
+        app.choose("Open in new tab"),
+        browser([BrowserCommand::OpenTab {
+            url: "https://servo.org".to_string(),
+            title: None,
+            activate: false,
+        }])
+    );
+    app.right_click(Target::Bookmark(0));
+    assert_eq!(
+        app.choose("Copy address"),
+        vec![UiCommand::Copy("https://servo.org".to_string())]
+    );
+    app.right_click(Target::Bookmark(0));
+    assert_eq!(
+        app.choose("Remove bookmark"),
+        browser([BrowserCommand::ToggleBookmark {
+            url: "https://servo.org".to_string(),
+            title: "Servo".to_string(),
+            folder: "default".to_string(),
+        }])
+    );
+    app.right_click(Target::Shortcut(0));
+    assert_eq!(app.rows(), ["Open", "Open in new tab", "Copy address"]);
+}
+
+#[test]
+fn a_page_menu_follows_the_page() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    let (x, y) = app.page_point();
+    app.right_click_at(x, y);
+    assert_eq!(
+        app.rows(),
+        [
+            "[Back]",
+            "[Forward]",
+            "Reload",
+            "Bookmark this page",
+            "Copy address"
+        ]
+    );
+    app.model.tabs[0].can_go_back = true;
+    app.model.bookmarks = vec![bookmark("https://servo.org")];
+    app.model.ai_connected = true;
+    app.layout();
+    assert_eq!(
+        app.rows(),
+        [
+            "Back",
+            "[Forward]",
+            "Reload",
+            "Remove bookmark",
+            "Copy address",
+            "Share with Bolt"
+        ]
+    );
+    assert_eq!(
+        app.choose("Back"),
+        browser([BrowserCommand::GoBack(TabId(1))])
+    );
+}
+
+#[test]
+fn sharing_from_a_menu_opens_bolt_and_sends_nothing() {
+    let mut app = Harness::new(&["https://servo.org", NEW_TAB_URL]);
+    app.model.ai_connected = true;
+    app.model.assistant = Some(info());
+    app.right_click(Target::Tab(TabId(1)));
+    assert!(app.choose("Share with Bolt").is_empty());
+    assert!(app.ui.state.ai_open);
+    assert_eq!(app.ui.state.shared_tabs, [TabId(1)]);
+    app.right_click(Target::Tab(TabId(1)));
+    assert!(app.choose("Stop sharing with Bolt").is_empty());
+    assert!(app.ui.state.shared_tabs.is_empty() && app.ui.state.ai_open);
+    app.right_click(Target::Tab(TabId(2)));
+    assert!(!app.rows().iter().any(|row| row.contains("Bolt")));
+}
+
+#[test]
+fn the_new_tab_page_menu() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    let (x, y) = app.page_point();
+    app.right_click_at(x, y);
+    assert_eq!(
+        app.rows(),
+        ["Edit new tab page", "Pause motion", "Bookmarks bar"]
+    );
+    assert_eq!(
+        app.choose("Bookmarks bar"),
+        vec![UiCommand::ShowBookmarksBar(false)]
+    );
+    assert!(app.ui.context_menu().is_some(), "switches keep it open");
+    app.choose("Pause motion");
+    assert!(app.ui.state.motion_paused);
+    app.right_click_at(x, y);
+    assert_eq!(app.rows()[1], "Play motion");
+    app.choose("Edit new tab page");
+    assert_eq!(
+        app.ui.state.open_popover(),
+        Some(PopoverKind::EditStartPage)
+    );
+}
+
+#[test]
+fn field_menus_edit_text() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    // The first right-click selects the address, so Copy works at once.
+    app.right_click(Target::Address);
+    assert_eq!(
+        app.rows(),
+        ["Cut", "Copy", "Paste", "Paste and go", "Select all"]
+    );
+    assert_eq!(
+        app.choose("Copy"),
+        vec![UiCommand::Copy("https://servo.org/".to_string())]
+    );
+    assert_eq!(app.ui.focused(), Some(Target::Address));
+
+    // An edit in progress survives a trip through the menu by keyboard.
+    app.typing("half typed");
+    app.key(Key::ContextMenu, PLAIN);
+    assert_eq!(
+        app.rows(),
+        ["[Cut]", "[Copy]", "Paste", "Paste and go", "Select all"]
+    );
+    assert_eq!(app.ui.focused(), Some(Target::Row(2)), "skips gray rows");
+    app.typing("x");
+    app.key(Key::Escape, PLAIN);
+    assert_eq!(app.ui.focused(), Some(Target::Address));
+    assert_eq!(app.ui.state.address.text(), "half typed");
+    app.key(Key::ContextMenu, PLAIN);
+    app.key(Key::Up, PLAIN);
+    app.key(Key::Down, PLAIN);
+    app.key(Key::Down, PLAIN);
+    app.key(Key::Down, PLAIN);
+    app.key(Key::Enter, PLAIN);
+    assert_eq!(app.ui.state.address.selected_text(), "half typed");
+    app.right_click(Target::Address);
+    assert_eq!(
+        app.choose("Cut"),
+        vec![UiCommand::Copy("half typed".to_string())]
+    );
+    assert_eq!(app.ui.state.address.text(), "");
+
+    app.right_click(Target::Address);
+    assert_eq!(app.choose("Paste"), vec![UiCommand::Paste { go: false }]);
+    app.typing("pasted");
+    assert_eq!(app.ui.state.address.text(), "pasted");
+    app.right_click(Target::Address);
+    assert_eq!(
+        app.choose("Paste and go"),
+        vec![UiCommand::Paste { go: true }]
+    );
+    let go = app.ui.paste_and_go(" rust-lang.org\n", &app.model, app.now);
+    assert_eq!(go, navigate("rust-lang.org"));
+
+    app.ui.state.can_paste = false;
+    app.layout();
+    app.right_click(Target::Address);
+    assert!(app.rows().contains(&"[Paste]".to_string()));
+}
+
+#[test]
+fn a_right_click_beside_the_selection_moves_the_caret() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    app.typing("one two");
+    app.key(Key::Char('a'), CTRL);
+    app.right_click(Target::Search);
+    assert_eq!(app.ui.state.search.selected_text(), "one two");
+    app.key(Key::Escape, PLAIN);
+    app.key(Key::End, PLAIN);
+    app.key(Key::Left, SHIFT);
+    let search = app.ui.scene().region(Target::Search).expect("search").rect;
+    app.right_click_at(search.x + 60.0, search.y + 20.0);
+    assert_eq!(app.ui.state.search.selected_text(), "");
+    assert_eq!(app.ui.state.search.caret(), 0);
+}
+
+#[test]
+fn a_key_cannot_be_copied_from_its_menu() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    app.click(Target::Ai);
+    app.ui
+        .focus_on(Target::ConnectKey, false, &app.model, app.now);
+    app.typing("secret");
+    app.key(Key::Char('a'), CTRL);
+    app.right_click(Target::ConnectKey);
+    assert_eq!(app.rows(), ["Paste", "Select all"]);
+}
+
+#[test]
+fn menus_stay_inside_the_smallest_window() {
+    let (w, h) = MIN_WINDOW;
+    for url in [NEW_TAB_URL, "https://servo.org"] {
+        let mut app = Harness::new(&[url]);
+        app.model.ai_connected = true;
+        app.ui.layout(w, h, &app.model);
+        let page = app.ui.scene().page;
+        for x in [page.x + 1.0, page.right() - 1.0] {
+            for y in [page.y + 1.0, page.center().1, page.bottom() - 1.0] {
+                app.ui.pointer_moved(x, y, app.now);
+                app.ui.right_click(&app.model, app.now);
+                app.ui.layout(w, h, &app.model);
+                let rect = app.ui.scene().popover.as_ref().expect("menu").rect;
+                assert!(rect.x >= 8.0 && rect.right() <= w - 8.0, "{rect:?}");
+                assert!(rect.y >= 8.0 && rect.bottom() <= h - 8.0, "{rect:?}");
+                app.ui.key(Key::Escape, PLAIN, &app.model, app.now);
+            }
+        }
+    }
+}
+
+#[test]
+fn right_click_menus_close_like_menus() {
+    let mut app = Harness::new(&FOUR);
+    let (x, y) = app.page_point();
+    let open = |app: &mut Harness| {
+        app.layout();
+        app.right_click_at(x, y);
+        assert_eq!(app.ui.context_menu(), Some(ContextMenu::Page));
+    };
+    open(&mut app);
+    app.click_at(x + 600.0, y + 500.0);
+    assert!(app.ui.context_menu().is_none(), "click outside");
+    open(&mut app);
+    assert!(app.ui.scroll(40.0));
+    assert!(app.ui.context_menu().is_none(), "scroll");
+    open(&mut app);
+    app.ui.layout(1200.0, 800.0, &app.model);
+    assert!(app.ui.context_menu().is_none(), "resize");
+    app.layout();
+    open(&mut app);
+    app.ui.window_focus(false, app.now);
+    assert!(app.ui.context_menu().is_none(), "another window");
+    app.ui.window_focus(true, app.now);
+    open(&mut app);
+    app.right_click(Target::Tab(TabId(3)));
+    assert_eq!(app.ui.context_menu(), Some(ContextMenu::Tab(TabId(3))));
+    app.right_click(Target::Back);
+    assert!(app.ui.context_menu().is_none(), "nothing to offer there");
+    // From the keyboard, focus goes back to the tab.
+    app.ui
+        .focus_on(Target::Tab(TabId(3)), true, &app.model, app.now);
+    app.key(Key::ContextMenu, PLAIN);
+    assert_eq!(app.ui.focused(), Some(Target::Row(0)));
+    app.key(Key::ContextMenu, PLAIN);
+    assert_eq!(app.ui.focused(), Some(Target::Tab(TabId(3))));
+}
+
+#[test]
+fn screen_readers_hear_a_menu_with_its_items() {
+    let mut app = Harness::new(&FOUR);
+    app.right_click(Target::Tab(TabId(1)));
+    let update = access_tree(&app.ui, &app.model, 1.0);
+    let menu = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Tab menu"));
+    let (_, menu) = menu.expect("the menu is announced");
+    assert_eq!(menu.children().len(), app.rows().len());
+}
+
+#[test]
+fn nothing_moves_while_a_menu_is_open() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    let (x, y) = app.page_point();
+    app.right_click_at(x, y);
+    assert_eq!(app.ui.next_frame(app.now + Duration::from_secs(2)), None);
 }

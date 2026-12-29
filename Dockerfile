@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     curl \
     libx11-dev \
-    libxcb1-dev \
+    libxcb-dev \
     libxcb-render0-dev \
     libxcb-shape0-dev \
     libxcb-xfixes0-dev \
@@ -25,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libatk1.0-dev \
     libegl1-mesa-dev \
     libgl1-mesa-dev \
+    libasound2-dev \
     fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 

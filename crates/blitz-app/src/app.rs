@@ -1,6 +1,8 @@
 //! Window event loop: translates winit events for the interface and live web engine,
 //! and composites Servo web pages beneath Blitz's native FemtoVG chrome.
 
+mod chat;
+
 use std::error::Error;
 #[cfg(feature = "servo-backend")]
 use std::rc::Rc;
@@ -11,16 +13,18 @@ use accesskit_winit::Adapter;
 use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_adblock::FilterUpdate;
 use blitz_runtime::blitz_engine::ViewportRect;
+#[cfg(feature = "capture")]
+use blitz_ui::AgentEvent;
 use blitz_ui::{
-    Artwork, Key as UiKey, MIN_WINDOW, Modifiers, Ui, UiCommand, WindowCommand, access_tree,
-    target_for_node,
+    AgentCommand, Artwork, ContextMenu, Key as UiKey, MIN_WINDOW, Modifiers, Target, Ui, UiCommand,
+    VoiceCommand, WindowCommand, access_tree, target_for_node,
 };
 use chrono::Timelike;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-#[cfg(feature = "servo-backend")]
-use winit::event::MouseScrollDelta;
-use winit::event::{ElementState, Ime, KeyEvent, MouseButton, StartCause, WindowEvent};
+use winit::event::{
+    ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
@@ -37,12 +41,22 @@ const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
 /// Frame interval while an active web page is running CSS/RAF animations (~60 fps).
 #[cfg(feature = "servo-backend")]
 const ENGINE_ANIMATION_FRAME: Duration = Duration::from_millis(16);
+/// Pixels scrolled by one notch of the mouse wheel.
+const WHEEL_NOTCH: f32 = 64.0;
 
 /// Messages delivered to the event loop from other threads.
 #[derive(Debug)]
 pub enum UserEvent {
     Access(accesskit_winit::Event),
     Filters(FilterUpdate),
+    /// News from the model Bolt is connected to.
+    Assistant(blitz_assistant::News),
+    /// Files chosen in the system picker.
+    #[cfg(feature = "capture")]
+    Picked(Vec<std::path::PathBuf>),
+    /// Something happened in the recording with this number.
+    #[cfg(feature = "voice")]
+    Voice(u64, blitz_voice::VoiceEvent),
     #[cfg(feature = "servo-backend")]
     ServoWake,
     #[cfg(feature = "servo-backend")]
@@ -85,9 +99,15 @@ struct Clicks {
 }
 
 /// The running browser.
+#[allow(clippy::struct_excessive_bools)] // Unrelated facts, not one state.
 pub struct App {
     backend: Backend,
     ui: Ui,
+    assistant: blitz_assistant::Assistant,
+    /// Something changed that is not on screen yet.
+    stale: bool,
+    /// Whether input methods may see what is typed. They may not see keys.
+    ime_allowed: bool,
     proxy: EventLoopProxy<UserEvent>,
     shell: Option<Shell>,
     clipboard: Option<arboard::Clipboard>,
@@ -106,6 +126,16 @@ pub struct App {
     live_capture_ready: Option<Instant>,
     #[cfg(feature = "capture")]
     live_capture_deadline: Option<Instant>,
+    #[cfg(feature = "capture")]
+    demo: crate::demo::Demo,
+    #[cfg(feature = "capture")]
+    picking: bool,
+    /// Created when the mic is first used.
+    #[cfg(feature = "voice")]
+    recorder: Option<blitz_voice::Recorder>,
+    /// The recording the pill belongs to.
+    #[cfg(feature = "voice")]
+    recording: u64,
 }
 
 impl App {
@@ -114,6 +144,9 @@ impl App {
         let mut app = Self {
             backend,
             ui: Ui::new(),
+            assistant: chat::assistant(proxy.clone()),
+            stale: false,
+            ime_allowed: true,
             proxy,
             shell: None,
             clipboard: None,
@@ -132,7 +165,16 @@ impl App {
             live_capture_ready: None,
             #[cfg(feature = "capture")]
             live_capture_deadline: None,
+            #[cfg(feature = "capture")]
+            demo: crate::demo::Demo::default(),
+            #[cfg(feature = "capture")]
+            picking: false,
+            #[cfg(feature = "voice")]
+            recorder: None,
+            #[cfg(feature = "voice")]
+            recording: 0,
         };
+        app.resume_chat();
         app.tick_minute(now);
         app
     }
@@ -161,6 +203,7 @@ impl App {
     fn tick_minute(&mut self, now: Instant) {
         let time = chrono::Local::now();
         self.backend.model.clock = format!("{:02}:{:02}", time.hour(), time.minute());
+        self.backend.model.now_unix_secs = time.timestamp();
         let left = 60 - u64::from(time.second().min(59));
         self.next_minute = now + Duration::from_secs(left);
         self.backend.dispatch(BrowserCommand::TickHibernation);
@@ -207,6 +250,7 @@ impl App {
 
     /// Lay out again, tell the engine and screen readers what moved, and schedule a repaint.
     fn refresh(&mut self) {
+        self.stale = false;
         let scale = self.scale();
         let Some(shell) = self.shell.as_mut() else {
             return;
@@ -223,6 +267,11 @@ impl App {
         shell
             .access
             .update_if_active(|| access_tree(ui, model, f64::from(scale)));
+        let ime_allowed = self.ui.focused() != Some(Target::ConnectKey);
+        if self.ime_allowed != ime_allowed {
+            self.ime_allowed = ime_allowed;
+            shell.window.set_ime_allowed(ime_allowed);
+        }
         shell.window.request_redraw();
 
         let page = self.ui.scene().page;
@@ -251,8 +300,11 @@ impl App {
             return;
         }
         let now = Instant::now();
+        self.ui.tick(&self.backend.model, now);
         let live_page = self.backend.model.engine_paints_page
             && !self.backend.model.on_new_tab_page()
+            && self.ui.scene().page_error.is_none()
+            && self.backend.model.expenses.is_none()
             && self.backend.has_live_webview();
 
         // 1. Render Blitz chrome & popovers (or Start Page) into FemtoVG's target.
@@ -336,9 +388,153 @@ impl App {
                         eprintln!("blitz: could not copy: {error}");
                     }
                 }
+                UiCommand::Paste { go } => {
+                    let now = Instant::now();
+                    if let Some(text) = self.clipboard_text() {
+                        if go {
+                            let go = self.ui.paste_and_go(&text, &self.backend.model, now);
+                            self.run(go, event_loop);
+                        } else {
+                            self.ui.text_input(&text, &self.backend.model, now);
+                        }
+                    }
+                }
                 UiCommand::ShowBookmarksBar(show) => self.backend.show_bookmarks_bar(show),
                 UiCommand::SetSearchEngine(engine) => self.backend.set_search_engine(engine),
+                UiCommand::CancelDownload(id) => {
+                    eprintln!("blitz: cancel download {id} (not connected yet)");
+                }
+                UiCommand::OpenDownload(id) => {
+                    eprintln!("blitz: open download {id} (not connected yet)");
+                }
+                UiCommand::RetryDownload(id) => {
+                    eprintln!("blitz: retry download {id} (not connected yet)");
+                }
+                // The panel only offers these when something can carry them out.
+                UiCommand::Agent(command) => self.agent_command(&command),
+                UiCommand::Chat(command) => self.chat_command(command),
+                UiCommand::PickFiles => self.pick_files(),
+                UiCommand::Voice(command) => self.voice_command(command),
             }
+        }
+        self.refresh();
+    }
+
+    #[cfg(not(feature = "capture"))]
+    #[allow(clippy::unused_self)] // Real agents will plug in here.
+    const fn agent_command(&self, _: &AgentCommand) {}
+
+    #[cfg(feature = "capture")]
+    fn agent_command(&mut self, command: &AgentCommand) {
+        if let AgentCommand::OpenFile(name) = command {
+            self.ui.show_note(format!(
+                "{name} is a sample from the demo, so there’s no file to open."
+            ));
+        }
+        let now = Instant::now();
+        let tab = self.demo_tab();
+        if let Some(reply) = self.demo.command(command, tab, now) {
+            self.ui.agent_event(reply, now);
+        }
+    }
+
+    /// The sample page's tab, if Bolt may use it.
+    #[cfg(feature = "capture")]
+    fn demo_tab(&self) -> Option<blitz_runtime::blitz_core::TabId> {
+        let shared = &self.ui.state.shared_tabs;
+        let tabs = &self.backend.model.tabs;
+        let tab = tabs
+            .iter()
+            .find(|tab| tab.url == blitz_ui::EXPENSES_URL && shared.contains(&tab.id));
+        tab.map(|tab| tab.id)
+    }
+
+    /// Show whatever the demo script has reached.
+    #[cfg(feature = "capture")]
+    fn play_demo(&mut self) {
+        use crate::demo::{Cue, TAB_GONE};
+        let now = Instant::now();
+        let working = self.ui.state.active_task().is_some();
+        if working && self.demo.tab().is_some() && self.demo.tab() != self.demo_tab() {
+            // Closed, taken to another address, or no longer shared.
+            self.demo = crate::demo::Demo::default();
+            let result = TAB_GONE.to_string();
+            self.ui.agent_event(AgentEvent::Finished { result }, now);
+            self.refresh();
+            return;
+        }
+        let cues = self.demo.poll(now);
+        if !cues.is_empty() {
+            for cue in cues {
+                match cue {
+                    Cue::Agent(event) => self.ui.agent_event(event, now),
+                    Cue::Page(change) => {
+                        if let Some(page) = &mut self.backend.model.expenses {
+                            change.apply(page);
+                        }
+                    }
+                }
+            }
+            self.refresh();
+        }
+    }
+
+    #[cfg(not(feature = "capture"))]
+    #[allow(clippy::unused_self)] // Attaching needs agents that can use the files.
+    const fn pick_files(&self) {}
+
+    #[cfg(feature = "capture")]
+    fn pick_files(&mut self) {
+        if self.picking {
+            return;
+        }
+        if let Some(shell) = &self.shell {
+            self.picking = true;
+            let proxy = self.proxy.clone();
+            crate::picker::pick_files(&shell.window, move |files| {
+                // Fails only when the browser is closing.
+                let _ = proxy.send_event(UserEvent::Picked(files));
+            });
+        }
+    }
+
+    #[cfg(not(feature = "voice"))]
+    #[allow(clippy::unused_self)] // The mic is dimmed in builds without voice.
+    const fn voice_command(&self, _: VoiceCommand) {}
+
+    #[cfg(feature = "voice")]
+    fn voice_command(&mut self, command: VoiceCommand) {
+        let proxy = std::sync::Mutex::new(self.proxy.clone());
+        let recorder = self.recorder.get_or_insert_with(|| {
+            blitz_voice::Recorder::new(move |recording, event| {
+                if let Ok(proxy) = proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::Voice(recording, event));
+                }
+            })
+        });
+        match command {
+            VoiceCommand::Start => self.recording = recorder.start(),
+            VoiceCommand::Finish => recorder.finish(),
+            VoiceCommand::Cancel => recorder.cancel(),
+        }
+    }
+
+    #[cfg(feature = "voice")]
+    fn voice_event(&mut self, recording: u64, event: blitz_voice::VoiceEvent) {
+        use blitz_voice::VoiceEvent;
+        if recording != self.recording {
+            return; // Late news from a recording that was cancelled.
+        }
+        let now = Instant::now();
+        match event {
+            VoiceEvent::Level(level) => {
+                // The pill already redraws while it is open.
+                self.ui.voice_level(level);
+                return;
+            }
+            VoiceEvent::Transcribing => self.ui.voice_transcribing(),
+            VoiceEvent::Text(text) => self.ui.voice_text(&text, now),
+            VoiceEvent::Failed(error) => self.ui.voice_failed(voice_problem(error), now),
         }
         self.refresh();
     }
@@ -367,6 +563,7 @@ impl App {
     }
 
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        self.put_chat_away();
         if let Some(shell) = &self.shell
             && !self.backend.model.maximized
         {
@@ -386,6 +583,24 @@ impl App {
             self.clipboard = arboard::Clipboard::new().ok();
         }
         self.clipboard.as_mut()
+    }
+
+    fn clipboard_text(&mut self) -> Option<String> {
+        let text = self.clipboard()?.get_text().ok()?;
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Whether Paste works is only looked up when a menu is about to offer it.
+    fn check_paste(&mut self) {
+        if let Some(ContextMenu::Field(_)) = self.ui.context_menu() {
+            self.ui.state.can_paste = self.clipboard_text().is_some();
+        }
+    }
+
+    fn right_click(&mut self) {
+        self.ui.right_click(&self.backend.model, Instant::now());
+        self.check_paste();
+        self.refresh();
     }
 
     // --- Input ---------------------------------------------------------------------------------
@@ -470,6 +685,11 @@ impl App {
     }
 
     fn pointer_pressed(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        if button == MouseButton::Left && cfg!(target_os = "macos") && self.modifiers.control_key()
+        {
+            self.right_click();
+            return;
+        }
         if button == MouseButton::Left
             && let (Some(direction), Some(shell)) = (self.resize_direction(), &self.shell)
         {
@@ -587,7 +807,15 @@ impl App {
         let now = Instant::now();
         // AltGr reports as Ctrl+Alt on Windows and types characters, so it is not a shortcut.
         let shortcut = mods.primary && !mods.alt;
-        let key = ui_key(event, shortcut);
+        let key = match event.logical_key {
+            Key::Named(NamedKey::F10) if mods.shift => Some(UiKey::ContextMenu),
+            _ => ui_key(event, shortcut),
+        };
+        if event.repeat && key == Some(UiKey::ContextMenu) {
+            return; // Holding the key would open and close the menu over and over.
+        }
+        // Space can choose a row, which gives focus back to a field. It must not type there too.
+        let in_menu = self.ui.context_menu().is_some();
 
         // When page content owns keyboard focus, only global browser shortcuts stay in Blitz chrome.
         if self.page_owns_keyboard() {
@@ -630,7 +858,7 @@ impl App {
         }
 
         if shortcut && key == Some(UiKey::Char('v')) {
-            if let Some(Ok(text)) = self.clipboard().map(arboard::Clipboard::get_text) {
+            if let Some(text) = self.clipboard_text() {
                 self.ui.text_input(&text, &self.backend.model, now);
             }
             self.refresh();
@@ -639,7 +867,8 @@ impl App {
         let commands = key.map_or_else(Vec::new, |key| {
             self.ui.key(key, mods, &self.backend.model, now)
         });
-        let types_text = !shortcut && !matches!(key, Some(k) if k != UiKey::Space);
+        self.check_paste();
+        let types_text = !shortcut && !in_menu && !matches!(key, Some(k) if k != UiKey::Space);
         if commands.is_empty()
             && types_text
             && let Some(text) = &event.text
@@ -669,6 +898,21 @@ impl App {
     }
 }
 
+/// What to tell people when recording did not work.
+#[cfg(feature = "voice")]
+const fn voice_problem(error: blitz_voice::VoiceError) -> &'static str {
+    use blitz_voice::VoiceError;
+    match error {
+        VoiceError::NoMicrophone => "No microphone found. Plug one in, then try again.",
+        VoiceError::NoPermission => {
+            "Blitz isn’t allowed to use the microphone. Allow it in your system’s privacy settings."
+        }
+        VoiceError::Busy => "Another app is using the microphone. Close it, then try again.",
+        VoiceError::Interrupted => "The microphone was disconnected. Nothing was added.",
+        VoiceError::Failed => "Voice input didn’t work this time. Try again.",
+    }
+}
+
 /// Map a winit key to one the interface understands.
 fn ui_key(event: &KeyEvent, shortcut: bool) -> Option<UiKey> {
     match &event.logical_key {
@@ -681,9 +925,14 @@ fn ui_key(event: &KeyEvent, shortcut: bool) -> Option<UiKey> {
             NamedKey::Delete => Some(UiKey::Delete),
             NamedKey::ArrowLeft => Some(UiKey::Left),
             NamedKey::ArrowRight => Some(UiKey::Right),
+            NamedKey::ArrowUp => Some(UiKey::Up),
+            NamedKey::ArrowDown => Some(UiKey::Down),
             NamedKey::Home => Some(UiKey::Home),
             NamedKey::End => Some(UiKey::End),
+            NamedKey::PageUp => Some(UiKey::PageUp),
+            NamedKey::PageDown => Some(UiKey::PageDown),
             NamedKey::F5 => Some(UiKey::F5),
+            NamedKey::ContextMenu => Some(UiKey::ContextMenu),
             _ => None,
         },
         Key::Character(text) if shortcut => {
@@ -709,6 +958,7 @@ const fn physical_letter(key: PhysicalKey) -> Option<char> {
         KeyCode::KeyD => 'd',
         KeyCode::KeyH => 'h',
         KeyCode::KeyI => 'i',
+        KeyCode::KeyJ => 'j',
         KeyCode::KeyL => 'l',
         KeyCode::KeyR => 'r',
         KeyCode::KeyT => 't',
@@ -847,10 +1097,6 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Filters(update) => {
-                self.backend.apply_filter_update(update);
-                self.refresh();
-            }
             UserEvent::Access(event) => match event.window_event {
                 accesskit_winit::WindowEvent::InitialTreeRequested => self.refresh(),
                 accesskit_winit::WindowEvent::ActionRequested(request) => {
@@ -858,6 +1104,19 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
             },
+            UserEvent::Filters(update) => {
+                self.backend.apply_filter_update(update);
+                self.refresh();
+            }
+            UserEvent::Assistant(news) => self.chat_news(news),
+            #[cfg(feature = "capture")]
+            UserEvent::Picked(files) => {
+                self.picking = false;
+                self.ui.attach(files);
+                self.refresh();
+            }
+            #[cfg(feature = "voice")]
+            UserEvent::Voice(recording, event) => self.voice_event(recording, event),
             #[cfg(feature = "servo-backend")]
             UserEvent::ServoWake => self.sync_engine(),
             #[cfg(feature = "servo-backend")]
@@ -903,7 +1162,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.visible = !occluded;
                 if occluded {
                     self.ui.trim_memory();
-                    shell.artwork.release_wallpaper(&mut shell.gpu.canvas);
+                    shell.artwork.release_start_page(&mut shell.gpu.canvas);
                     self.backend.reclaim_memory();
                 }
                 self.refresh();
@@ -925,12 +1184,26 @@ impl ApplicationHandler<UserEvent> for App {
                     shell.window.request_redraw();
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => match state {
-                ElementState::Pressed => self.pointer_pressed(button, event_loop),
-                ElementState::Released => self.pointer_released(button, event_loop),
+            WindowEvent::MouseWheel { delta, .. } => {
+                // Scrolling down reports a negative distance.
+                let distance = match delta {
+                    MouseScrollDelta::LineDelta(_, lines) => -lines * WHEEL_NOTCH,
+                    MouseScrollDelta::PixelDelta(by) => {
+                        -(by.y / shell.window.scale_factor()) as f32
+                    }
+                };
+                if self.ui.scroll(distance) {
+                    self.refresh();
+                } else {
+                    #[cfg(feature = "servo-backend")]
+                    self.mouse_wheel(delta);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
+                (MouseButton::Right, ElementState::Released) => self.right_click(),
+                (_, ElementState::Pressed) => self.pointer_pressed(button, event_loop),
+                (_, ElementState::Released) => self.pointer_released(button, event_loop),
             },
-            #[cfg(feature = "servo-backend")]
-            WindowEvent::MouseWheel { delta, .. } => self.mouse_wheel(delta),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
@@ -965,7 +1238,16 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(feature = "capture")]
+        self.play_demo();
+        if self.stale {
+            self.refresh();
+        }
         let mut wake = self.next_minute;
+        #[cfg(feature = "capture")]
+        if let Some(cue) = self.demo.next() {
+            wake = wake.min(cue);
+        }
         if self.visible
             && let Some(frame) = self.ui.next_frame(self.last_frame)
         {

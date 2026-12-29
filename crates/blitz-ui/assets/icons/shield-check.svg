@@ -1,6 +1,6 @@
 <svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="17.9" height="20.9" viewBox="0 0 17.9 20.9" fill="none" xmlns="http://www.w3.org/2000/svg">
 <g id="shield-check">
-<path id="Vector" d="M8.95 0.95L16.95 3.95V9.65C16.95 14.05 14.05 17.65 8.95 19.95C3.85 17.65 0.95 14.05 0.95 9.65V3.95L8.95 0.95Z" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" stroke="#78E1B1"/>
-<path id="Vector_2" d="M4.95 9.95L7.65 12.65L12.95 7.35" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" stroke="#78E1B1"/>
+<path id="Vector" d="M8.95 0.95L16.95 3.95V9.65C16.95 14.05 14.05 17.65 8.95 19.95C3.85 17.65 0.95 14.05 0.95 9.65V3.95L8.95 0.95Z" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" stroke="#F6F5F2"/>
+<path id="Vector_2" d="M4.95 9.95L7.65 12.65L12.95 7.35" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" stroke="#F6F5F2"/>
 </g>
 </svg>

@@ -63,10 +63,10 @@ pub enum BrowserCommand {
         title: String,
         folder: String,
     },
-    /// Pause or resume the ad blocker for every site. Lasts until Blitz restarts.
-    SetBlockingPaused(bool),
     /// Switch the active omnibox search engine (Google or `DuckDuckGo`).
     SetSearchEngine(SearchEngine),
+    /// Pause or resume the ad blocker for every site. Lasts until Blitz restarts.
+    SetBlockingPaused(bool),
     /// Run an idle sweep to hibernate inactive background tabs and reclaim engine RAM.
     TickHibernation,
     /// Persist open tabs to SQLite for lazy startup restore.
@@ -161,6 +161,7 @@ pub struct BrowserController<E: WebEngine> {
     engine: E,
     /// Shared with `engine`, which asks it about every request.
     blocker: Rc<ContentBlocker>,
+    /// Counts at the last sync, to notice blocks that arrive without any other page event.
     last_blocked: [u32; 2],
     viewport: ViewportRect,
 }
@@ -304,13 +305,13 @@ impl<E: WebEngine> BrowserController<E> {
             BrowserCommand::ToggleBookmark { url, title, folder } => {
                 self.handle_toggle_bookmark(&url, &title, &folder, now_secs)
             }
-            BrowserCommand::SetBlockingPaused(paused) => {
-                self.blocker.set_paused(paused);
-                Ok(Vec::new())
-            }
             BrowserCommand::SetSearchEngine(engine) => {
                 self.config.general.set_search_engine(engine);
                 Ok(vec![BrowserEvent::SearchEngineChanged(engine)])
+            }
+            BrowserCommand::SetBlockingPaused(paused) => {
+                self.blocker.set_paused(paused);
+                Ok(Vec::new())
             }
             BrowserCommand::TickHibernation => Ok(self.handle_hibernation_tick(now_secs)),
             BrowserCommand::SaveSession => self.handle_save_session(),
@@ -444,6 +445,11 @@ impl<E: WebEngine> BrowserController<E> {
     /// Fetch a cached asset by key, updating LRU recency.
     pub fn cache_get(&mut self, key: &str) -> Option<&[u8]> {
         self.cache.get(&key.to_string()).map(Vec::as_slice)
+    }
+
+    /// The profile's storage, for features that keep data of their own.
+    pub const fn storage_mut(&mut self) -> &mut Storage {
+        &mut self.storage
     }
 
     /// List all persisted bookmarks from SQLite.
@@ -1163,6 +1169,79 @@ mod tests {
     }
 
     #[test]
+    fn switching_search_engine_routes_queries_to_duckduckgo_and_back_to_google() {
+        let mut ctrl = test_controller();
+        assert_eq!(ctrl.snapshot().search_engine, SearchEngine::Google);
+        assert_eq!(
+            ctrl.resolve_omnibox_input("hello chat"),
+            "https://www.google.com/search?q=hello+chat"
+        );
+
+        let events = ctrl
+            .dispatch(
+                BrowserCommand::SetSearchEngine(SearchEngine::DuckDuckGo),
+                10,
+            )
+            .expect("switch to duckduckgo");
+        assert_eq!(
+            events,
+            vec![BrowserEvent::SearchEngineChanged(SearchEngine::DuckDuckGo)]
+        );
+        assert_eq!(ctrl.snapshot().search_engine, SearchEngine::DuckDuckGo);
+        assert_eq!(
+            ctrl.resolve_omnibox_input("hello chat"),
+            "https://duckduckgo.com/?q=hello+chat"
+        );
+
+        ctrl.dispatch(BrowserCommand::SetSearchEngine(SearchEngine::Google), 20)
+            .expect("switch back to google");
+        assert_eq!(ctrl.snapshot().search_engine, SearchEngine::Google);
+        assert_eq!(
+            ctrl.resolve_omnibox_input("hello chat"),
+            "https://www.google.com/search?q=hello+chat"
+        );
+    }
+
+    #[test]
+    fn redirect_url_replacement_preserves_single_step_back_navigation() {
+        let mut ctrl = test_controller();
+        ctrl.dispatch(
+            BrowserCommand::OpenTab {
+                url: "about:newtab".to_string(),
+                title: Some("New tab".to_string()),
+                activate: true,
+            },
+            10,
+        )
+        .expect("open start page");
+        let tab_id = ctrl.snapshot().active_tab.expect("active tab");
+        ctrl.dispatch(
+            BrowserCommand::Navigate {
+                tab_id,
+                input: "hello chat".to_string(),
+            },
+            20,
+        )
+        .expect("search");
+
+        // Simulate Google appending `&sei=...` via history.replaceState.
+        ctrl.tabs.replace_current_url(
+            tab_id,
+            "https://www.google.com/search?q=hello+chat&sei=abc123",
+            "hello chat - Google Search",
+        );
+        assert_eq!(
+            ctrl.snapshot().active_url,
+            "https://www.google.com/search?q=hello+chat&sei=abc123"
+        );
+
+        // One Back press returns straight to Start Page instead of looping on the pre-redirect URL.
+        ctrl.dispatch(BrowserCommand::GoBack(tab_id), 30)
+            .expect("go back");
+        assert_eq!(ctrl.snapshot().active_url, "about:newtab");
+    }
+
+    #[test]
     fn requests_are_blocked_counted_and_paused_through_the_controller() {
         let config = BlitzConfig::default();
         let engine = MockEngine::new(EngineConfig::from(&config.security)).with_request_blocking();
@@ -1290,78 +1369,5 @@ mod tests {
         let ctrl = BrowserController::new(config, Storage::open_in_memory().unwrap(), engine);
         let url = "https://shop.example/?utm_source=mail&id=3";
         assert_eq!(ctrl.resolve_omnibox_input(url), url);
-    }
-
-    #[test]
-    fn switching_search_engine_routes_queries_to_duckduckgo_and_back_to_google() {
-        let mut ctrl = test_controller();
-        assert_eq!(ctrl.snapshot().search_engine, SearchEngine::Google);
-        assert_eq!(
-            ctrl.resolve_omnibox_input("hello chat"),
-            "https://www.google.com/search?q=hello+chat"
-        );
-
-        let events = ctrl
-            .dispatch(
-                BrowserCommand::SetSearchEngine(SearchEngine::DuckDuckGo),
-                10,
-            )
-            .expect("switch to duckduckgo");
-        assert_eq!(
-            events,
-            vec![BrowserEvent::SearchEngineChanged(SearchEngine::DuckDuckGo)]
-        );
-        assert_eq!(ctrl.snapshot().search_engine, SearchEngine::DuckDuckGo);
-        assert_eq!(
-            ctrl.resolve_omnibox_input("hello chat"),
-            "https://duckduckgo.com/?q=hello+chat"
-        );
-
-        ctrl.dispatch(BrowserCommand::SetSearchEngine(SearchEngine::Google), 20)
-            .expect("switch back to google");
-        assert_eq!(ctrl.snapshot().search_engine, SearchEngine::Google);
-        assert_eq!(
-            ctrl.resolve_omnibox_input("hello chat"),
-            "https://www.google.com/search?q=hello+chat"
-        );
-    }
-
-    #[test]
-    fn redirect_url_replacement_preserves_single_step_back_navigation() {
-        let mut ctrl = test_controller();
-        ctrl.dispatch(
-            BrowserCommand::OpenTab {
-                url: "about:newtab".to_string(),
-                title: Some("New tab".to_string()),
-                activate: true,
-            },
-            10,
-        )
-        .expect("open start page");
-        let tab_id = ctrl.snapshot().active_tab.expect("active tab");
-        ctrl.dispatch(
-            BrowserCommand::Navigate {
-                tab_id,
-                input: "hello chat".to_string(),
-            },
-            20,
-        )
-        .expect("search");
-
-        // Simulate Google appending `&sei=...` via history.replaceState.
-        ctrl.tabs.replace_current_url(
-            tab_id,
-            "https://www.google.com/search?q=hello+chat&sei=abc123",
-            "hello chat - Google Search",
-        );
-        assert_eq!(
-            ctrl.snapshot().active_url,
-            "https://www.google.com/search?q=hello+chat&sei=abc123"
-        );
-
-        // One Back press returns straight to Start Page instead of looping on the pre-redirect URL.
-        ctrl.dispatch(BrowserCommand::GoBack(tab_id), 30)
-            .expect("go back");
-        assert_eq!(ctrl.snapshot().active_url, "about:newtab");
     }
 }

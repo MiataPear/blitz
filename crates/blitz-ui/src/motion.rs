@@ -1,6 +1,9 @@
-//! Timing and easing from the "Motion and input" page of the design system.
+//! Timing, easing, rolling digits, and arc flights from the "Motion" page.
 
 use std::time::{Duration, Instant};
+
+use crate::geometry::Rect;
+use crate::icons::Icon;
 
 /// Popovers and panels appearing.
 pub const ENTER: Duration = Duration::from_millis(180);
@@ -8,12 +11,29 @@ pub const ENTER: Duration = Duration::from_millis(180);
 pub const EXIT: Duration = Duration::from_millis(140);
 /// Elements travelling between two visible positions.
 pub const MOVE: Duration = Duration::from_millis(220);
+/// The mic stretching into the voice pill and back.
+pub const VOICE_MORPH: Duration = Duration::from_millis(280);
 /// Toolbar press feedback.
 pub const PRESS: Duration = Duration::from_millis(80);
+/// Only the changed digit rolls over this duration.
+pub const DIGIT_ROLL: Duration = Duration::from_millis(180);
+/// Delay before the first tooltip appears.
+pub const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+/// Time after a tooltip closes during which the next opens immediately.
+pub const TOOLTIP_GRACE: Duration = Duration::from_millis(300);
+/// Stagger delay between entering AI suggestions.
+pub const STAGGER_STEP: Duration = Duration::from_millis(70);
+/// Maximum total duration for staggered suggestions.
+pub const STAGGER_MAX: Duration = Duration::from_millis(250);
+/// How long "Copied" feedback stays visible.
+pub const COPIED_FEEDBACK: Duration = Duration::from_millis(2000);
+
 /// Visual size of a pressed toolbar button.
 pub const PRESS_SCALE: f32 = 0.97;
 /// Starting scale of an entering popover.
 pub const ENTER_SCALE: f32 = 0.95;
+/// Peak scale of a tab travelling in an arc to the AI message box.
+pub const TAB_ARC_PEAK_SCALE: f32 = 1.30;
 
 /// Easing curves defined by the design system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +134,110 @@ impl Transition {
     }
 }
 
+/// Tracks a numeric counter so only the changed digits roll vertically.
+#[derive(Debug, Clone)]
+pub struct RollingCounter {
+    previous: String,
+    current: String,
+    value: u32,
+    started: Option<Instant>,
+    initialized: bool,
+}
+
+impl Default for RollingCounter {
+    fn default() -> Self {
+        Self {
+            previous: "0".to_string(),
+            current: "0".to_string(),
+            value: 0,
+            started: None,
+            initialized: false,
+        }
+    }
+}
+
+impl RollingCounter {
+    /// Update the displayed value. Only animates after the first value is set.
+    pub fn set(&mut self, value: u32, animate: bool, now: Instant) {
+        if !self.initialized {
+            self.value = value;
+            self.current = value.to_string();
+            self.previous = self.current.clone();
+            self.initialized = true;
+            return;
+        }
+        if value == self.value {
+            return;
+        }
+        self.previous = self.current.clone();
+        self.current = value.to_string();
+        self.value = value;
+        self.started = animate.then_some(now);
+    }
+
+    #[must_use]
+    pub fn is_active(&self, now: Instant) -> bool {
+        self.started
+            .is_some_and(|started| now.saturating_duration_since(started) < DIGIT_ROLL)
+    }
+
+    /// Progress in `0.0..=1.0`, eased out.
+    #[must_use]
+    pub fn progress(&self, now: Instant) -> f32 {
+        let Some(started) = self.started else {
+            return 1.0;
+        };
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed >= DIGIT_ROLL {
+            return 1.0;
+        }
+        Easing::Out.apply(elapsed.as_secs_f32() / DIGIT_ROLL.as_secs_f32())
+    }
+
+    /// Returns `(previous_text, current_text, progress)`.
+    #[must_use]
+    pub fn digits(&self, now: Instant) -> (&str, &str, f32) {
+        (
+            self.previous.as_str(),
+            self.current.as_str(),
+            self.progress(now),
+        )
+    }
+}
+
+/// A tab flying along an arc from the checklist to the AI message box.
+#[derive(Debug, Clone)]
+pub struct TabFlight {
+    pub start: Rect,
+    pub end: Rect,
+    pub icon: Icon,
+    pub title: String,
+    pub started: Instant,
+}
+
+impl TabFlight {
+    #[must_use]
+    pub fn is_active(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started) < MOVE
+    }
+
+    /// Returns `(center_x, center_y, scale, shadow_alpha)` for the flying chip.
+    #[must_use]
+    pub fn sample(&self, now: Instant) -> (f32, f32, f32, f32) {
+        let raw = (now.saturating_duration_since(self.started).as_secs_f32() / MOVE.as_secs_f32())
+            .clamp(0.0, 1.0);
+        let t = Easing::InOut.apply(raw);
+        let (sx, sy) = self.start.center();
+        let (ex, ey) = self.end.center();
+        let arc = (t * std::f32::consts::PI).sin();
+        let x = sx + (ex - sx) * t - arc * 28.0;
+        let y = sy + (ey - sy) * t - arc * 16.0;
+        let scale = 1.0 + (TAB_ARC_PEAK_SCALE - 1.0) * arc;
+        let shadow = 0.25 + 0.35 * arc;
+        (x, y, scale, shadow)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,8 +272,29 @@ mod tests {
 
     #[test]
     fn every_ui_animation_stays_under_300_ms() {
-        for duration in [ENTER, EXIT, MOVE, PRESS] {
+        for duration in [
+            ENTER,
+            EXIT,
+            MOVE,
+            VOICE_MORPH,
+            PRESS,
+            DIGIT_ROLL,
+            STAGGER_MAX,
+        ] {
             assert!(duration < Duration::from_millis(300));
         }
+    }
+
+    #[test]
+    fn rolling_counter_animates_only_after_initial_value() {
+        let now = Instant::now();
+        let mut counter = RollingCounter::default();
+        counter.set(24, true, now);
+        assert!(!counter.is_active(now));
+        counter.set(25, true, now);
+        assert!(counter.is_active(now));
+        assert_eq!(counter.digits(now).0, "24");
+        assert_eq!(counter.digits(now).1, "25");
+        assert!(!counter.is_active(now + DIGIT_ROLL));
     }
 }

@@ -9,6 +9,8 @@ members = [
     "crates/blitz-runtime",
     "crates/blitz-ui",
     "crates/blitz-app",
+    "crates/blitz-assistant",
+    "crates/blitz-voice",
 ]
 
 [workspace.package]
@@ -28,9 +30,9 @@ thiserror = "2"
 # Storage
 rusqlite = { version = "0.38", features = ["bundled"] }
 
-# Ad blocking
+# Ad blocking & HTTP
 adblock = "0.14"
-ureq = "3"
+ureq = { version = "3", features = ["native-tls"] }
 
 # Profiling
 dhat = "0.3"
@@ -57,14 +59,29 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 servo = { version = "0.9.0", default-features = false, features = ["aws-lc-rs", "baked-in-resources", "harfrust", "js_jit", "multiprocess"] }
 url = "2.5"
 
+# Voice (only in builds with the `voice` feature; tinyasr is GPL-3.0-or-later)
+cpal = "0.18"
+flate2 = "1"
+tinyasr = "=0.1.0"
+
+# Bolt's model connection. TLS and key storage are the operating system's own.
+keyring = { version = "3.6", default-features = false, features = ["windows-native", "apple-native", "async-secret-service", "async-io", "crypto-rust"] }
+serde_json = "1"
+native-tls = { version = "0.2", features = ["vendored"] }
+
+# System file picker
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
 # Internal Workspace Crates
 blitz-adblock = { path = "crates/blitz-adblock" }
+blitz-assistant = { path = "crates/blitz-assistant" }
 blitz-config = { path = "crates/blitz-config" }
 blitz-storage = { path = "crates/blitz-storage" }
 blitz-core = { path = "crates/blitz-core" }
 blitz-engine = { path = "crates/blitz-engine" }
 blitz-runtime = { path = "crates/blitz-runtime" }
 blitz-ui = { path = "crates/blitz-ui" }
+blitz-voice = { path = "crates/blitz-voice" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
@@ -93,6 +110,13 @@ debug = false
 [profile.dev.package.servo-script]
 opt-level = 1
 debug = false
+
+# Speech recognition is unusably slow without optimization, even while developing.
+[profile.dev.package.tinyasr]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

@@ -153,13 +153,6 @@ pub trait WebEngine {
     /// Destroy a tab's WebView (used on tab close and automatic hibernation to reclaim RAM).
     fn destroy_webview(&mut self, tab_id: TabId);
 
-    /// Share the blocker to consult before every network request.
-    fn attach_blocker(&mut self, blocker: Rc<ContentBlocker>);
-
-    /// `true` only if this engine cancels the requests its blocker rejects.
-    ///
-    /// Filter lists are downloaded, and the UI claims protection, based on this answer.
-    fn blocks_requests(&self) -> bool;
     /// Reload an existing live WebView (defaults to re-navigating when unsupported).
     fn reload(&mut self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
         self.navigate(tab_id, url)
@@ -185,6 +178,14 @@ pub trait WebEngine {
     fn drain_events(&mut self) -> Vec<EngineEvent> {
         Vec::new()
     }
+
+    /// Share the blocker to consult before every network request.
+    fn attach_blocker(&mut self, blocker: Rc<ContentBlocker>);
+
+    /// `true` only if this engine cancels the requests its blocker rejects.
+    ///
+    /// Filter lists are downloaded, and the UI claims protection, based on this answer.
+    fn blocks_requests(&self) -> bool;
 
     /// Pump one tick of the engine event loop (maps to `Servo::spin_event_loop`).
     fn spin_event_loop(&mut self);
