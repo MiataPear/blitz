@@ -6,6 +6,7 @@
 //! or Servo engine internals.
 
 use blitz_config::{BlitzConfig, SearchEngine};
+use blitz_core::page::PageNews;
 use blitz_core::{BoundedCache, TabId, TabManager, TabPolicy, TabState};
 use blitz_engine::{EngineError, EngineEvent, IsolationMode, PageCursor, ViewportRect, WebEngine};
 use blitz_storage::{Bookmark, HistoryEntry, SavedSessionTab, Storage, StorageError};
@@ -124,7 +125,7 @@ pub struct BrowserSnapshot {
 }
 
 /// Summary of UI-relevant changes observed while pumping the live rendering engine.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EngineSync {
     /// Tab metadata (URL, title, history) changed and UI layout should refresh.
     pub ui_changed: bool,
@@ -132,6 +133,8 @@ pub struct EngineSync {
     pub frame_ready: bool,
     /// Updated cursor requested by web page content under the pointer.
     pub cursor: Option<PageCursor>,
+    /// News from pages, oldest first.
+    pub page: Vec<PageNews>,
 }
 
 /// Core backend orchestrator combining configuration, SQLite persistence,
@@ -362,11 +365,15 @@ impl<E: WebEngine> BrowserController<E> {
                     sync.ui_changed = true;
                     session_dirty = true;
                 }
-                EngineEvent::WebViewOpened { url } => {
-                    self.adopt_webview(&url, now_secs);
+                EngineEvent::WebViewOpened { url, opener } => {
+                    let tab = self.adopt_webview(&url, now_secs);
+                    if let Some(opener) = opener {
+                        sync.page.push(PageNews::Opened { tab, opener });
+                    }
                     sync.ui_changed = true;
                     session_dirty = true;
                 }
+                EngineEvent::Page(news) => sync.page.push(news),
             }
         }
 
@@ -550,7 +557,7 @@ impl<E: WebEngine> BrowserController<E> {
     }
 
     /// Give a WebView that a page opened (`target="_blank"`, `window.open`) a tab of its own.
-    fn adopt_webview(&mut self, url: &str, now_secs: u64) {
+    fn adopt_webview(&mut self, url: &str, now_secs: u64) -> TabId {
         let (tab_id, evicted) = self
             .tabs
             .open_tab(url, derive_title_from_url(url), true, now_secs);
@@ -559,6 +566,7 @@ impl<E: WebEngine> BrowserController<E> {
         }
         self.engine.adopt_webview(tab_id, self.viewport);
         self.engine.set_active_tab(Some(tab_id));
+        tab_id
     }
 
     fn handle_close_tab(
@@ -867,6 +875,7 @@ fn derive_title_from_url(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use blitz_core::page::{ControlId, HeldId, HeldWhat, PageNews};
     use blitz_engine::{EngineConfig, MockEngine};
 
     use super::*;
@@ -1314,9 +1323,10 @@ mod tests {
     fn a_page_that_opens_a_window_gets_an_active_tab_for_it() {
         let (mut ctrl, first) = scripted();
         let url = "https://book.servo.org/".to_string();
-        ctrl.engine_mut()
-            .events
-            .push(EngineEvent::WebViewOpened { url: url.clone() });
+        ctrl.engine_mut().events.push(EngineEvent::WebViewOpened {
+            url: url.clone(),
+            opener: None,
+        });
         assert!(ctrl.spin_and_sync(2).expect("sync").ui_changed);
         let snapshot = ctrl.snapshot();
         assert_eq!(snapshot.tabs.len(), 2);
@@ -1324,5 +1334,40 @@ mod tests {
         let opened = snapshot.active_tab.expect("active tab");
         assert_ne!(opened, first);
         assert_eq!(ctrl.engine().adopted, [opened]);
+    }
+
+    #[test]
+    fn page_news_reaches_the_app_in_order() {
+        let (mut ctrl, tab) = scripted();
+        let news = [
+            PageNews::ControlGone {
+                tab,
+                id: ControlId(7),
+            },
+            PageNews::Held {
+                tab,
+                id: HeldId(1),
+                what: HeldWhat::Page {
+                    url: "https://example.com/".to_string(),
+                },
+            },
+        ];
+        ctrl.engine_mut()
+            .events
+            .extend(news.clone().map(EngineEvent::Page));
+        assert_eq!(ctrl.spin_and_sync(2).expect("sync").page, news);
+    }
+
+    #[test]
+    fn a_window_opened_by_a_page_says_who_opened_it() {
+        let (mut ctrl, first) = scripted();
+        ctrl.engine_mut().events.push(EngineEvent::WebViewOpened {
+            url: "https://book.servo.org/".to_string(),
+            opener: Some(first),
+        });
+        let sync = ctrl.spin_and_sync(2).expect("sync");
+        let tab = ctrl.snapshot().active_tab.expect("active tab");
+        assert_ne!(tab, first);
+        assert_eq!(sync.page, [PageNews::Opened { tab, opener: first }]);
     }
 }

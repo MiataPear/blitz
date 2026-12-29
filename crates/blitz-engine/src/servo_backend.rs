@@ -175,6 +175,7 @@ mod live {
             self.shared.unadopted.borrow_mut().push_back(webview);
             self.shared.push(EngineEvent::WebViewOpened {
                 url: url.map_or_else(|| "about:blank".to_string(), String::from),
+                opener: self.shared.tab_for(&parent),
             });
         }
 

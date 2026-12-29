@@ -1,0 +1,225 @@
+//! Words for web pages, shared by the engine and the agents: items, readings, requests and answers.
+
+use crate::TabId;
+
+/// Names one [`PageRequest`], so its answer can be matched to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RequestId(pub u64);
+
+/// Names a load that Blitz is holding until it is allowed or cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HeldId(pub u64);
+
+/// Names a dropdown or pop-up that is waiting for an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ControlId(pub u64);
+
+/// An item on a page. `document` changes with every new page, so old numbers stop working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ItemRef {
+    pub document: u64,
+    pub number: u32,
+}
+
+/// Where something is, in logical pixels from the page's top left.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// What sort of thing an [`Item`] is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ItemKind {
+    Link,
+    Button,
+    Field,
+    Area,
+    Checkbox,
+    Radio,
+    Dropdown,
+    Other,
+}
+
+/// Whether using an item sends a form, and what sort.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Submits {
+    No,
+    Search,
+    Form,
+}
+
+/// Something on a page that can be acted on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub at: ItemRef,
+    pub kind: ItemKind,
+    pub name: String,
+    /// `None` for secret fields.
+    pub value: Option<String>,
+    pub options: Vec<String>,
+    pub secret: bool,
+    pub submits: Submits,
+    /// Where a link leads.
+    pub destination: Option<String>,
+}
+
+/// What a decision was based on. An action runs only if this is still true.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub item: Item,
+    pub form: Vec<(String, String)>,
+}
+
+/// One part of a page, as text with its items.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageReading {
+    pub document: u64,
+    pub url: String,
+    pub title: String,
+    /// Items appear in place, as `[12 button] Save`.
+    pub text: String,
+    pub items: Vec<Item>,
+    /// Where to read from next, if there is more.
+    pub next: Option<usize>,
+    pub hidden_frames: Vec<String>,
+}
+
+/// A key that can be pressed on an item.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageKey {
+    Enter,
+    Tab,
+    Escape,
+    Space,
+    Backspace,
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// Something to do to an item.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageAction {
+    Click,
+    Type {
+        text: String,
+        replace: bool,
+    },
+    Choose(String),
+    Press(PageKey),
+    /// In screens; negative goes up.
+    Scroll {
+        down: f32,
+    },
+}
+
+/// Something asked of the page in a tab.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageRequest {
+    Read { from: usize },
+    Find(String),
+    Locate(ItemRef),
+    Act { seen: Seen, action: PageAction },
+    ScrollPage { down: f32 },
+}
+
+/// The page's reply to a [`PageRequest`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageAnswer {
+    Read(PageReading),
+    Found(Vec<Item>),
+    Located { seen: Seen, rect: PageRect },
+    Acted,
+    Failed(PageFailure),
+}
+
+/// Why a [`PageRequest`] could not be carried out.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageFailure {
+    Asleep,
+    NotReady,
+    Gone,
+    Changed,
+    Hidden,
+    Covered(String),
+    NoSuchOption,
+    Secret,
+    Broken,
+}
+
+/// The kind of load being held.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeldWhat {
+    Page { url: String },
+    Submission { url: String },
+}
+
+/// Which pop-up a page raised.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DialogKind {
+    Alert,
+    Confirm,
+    Prompt { value: String },
+}
+
+/// The reply to a pop-up.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DialogAnswer {
+    Ok(Option<String>),
+    Cancel,
+}
+
+/// One entry in a dropdown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub id: usize,
+    pub label: String,
+    pub group: Option<String>,
+    pub enabled: bool,
+}
+
+/// Something the engine has to tell the app about a page.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageNews {
+    Answer {
+        tab: TabId,
+        request: RequestId,
+        answer: PageAnswer,
+    },
+    Held {
+        tab: TabId,
+        id: HeldId,
+        what: HeldWhat,
+    },
+    Dialog {
+        tab: TabId,
+        id: ControlId,
+        site: String,
+        kind: DialogKind,
+        message: String,
+    },
+    Dropdown {
+        tab: TabId,
+        id: ControlId,
+        at: PageRect,
+        choices: Vec<Choice>,
+        chosen: Vec<usize>,
+        several: bool,
+    },
+    ControlGone {
+        tab: TabId,
+        id: ControlId,
+    },
+    Opened {
+        tab: TabId,
+        opener: TabId,
+    },
+}

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use blitz_config::SecurityConfig;
 use blitz_core::TabId;
+use blitz_core::page::{ControlId, DialogAnswer, HeldId, PageNews, PageRequest, RequestId};
 use thiserror::Error;
 
 pub use dns::{DnsError, DnsLookup, DnsRecord, DnsResolver, DnsTransport, SystemDnsTransport};
@@ -33,7 +34,7 @@ pub enum PageCursor {
 }
 
 /// Asynchronous notifications emitted by a live rendering engine (such as Servo).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
     TitleChanged {
         tab_id: TabId,
@@ -62,7 +63,11 @@ pub enum EngineEvent {
     /// A page opened a WebView that is waiting for a tab. See [`WebEngine::adopt_webview`].
     WebViewOpened {
         url: String,
+        /// The tab whose page asked for it, if known.
+        opener: Option<TabId>,
     },
+    /// An answer, held load, pop-up or dropdown from a page.
+    Page(PageNews),
 }
 
 /// Process-isolation strategy enforced by the engine backend.
@@ -151,6 +156,21 @@ pub trait WebEngine {
 
     /// Attach the oldest WebView announced by [`EngineEvent::WebViewOpened`] to `tab_id`.
     fn adopt_webview(&mut self, _tab_id: TabId, _viewport: ViewportRect) {}
+
+    /// Ask the page in `tab` something. The answer arrives as [`PageNews::Answer`].
+    fn page_request(&mut self, _tab: TabId, _request: RequestId, _what: PageRequest) {}
+
+    /// Hold the page loads of `tab` until they are answered with [`WebEngine::answer_held`].
+    fn set_guarded(&mut self, _tab: TabId, _guarded: bool) {}
+
+    /// Let a held load go on, or cancel it.
+    fn answer_held(&mut self, _id: HeldId, _allow: bool) {}
+
+    /// Answer a page's pop-up.
+    fn answer_dialog(&mut self, _id: ControlId, _answer: DialogAnswer) {}
+
+    /// Answer a page's dropdown; `None` keeps its value.
+    fn answer_dropdown(&mut self, _id: ControlId, _chosen: Option<Vec<usize>>) {}
 
     /// Notify the engine which tab is currently visible in the viewport.
     fn set_active_tab(&mut self, _tab_id: Option<TabId>) {}
