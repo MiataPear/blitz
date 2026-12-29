@@ -16,8 +16,10 @@ pub const BOOKMARKS_BAR_FOLDER: &str = "default";
 /// Whether the backend can block requests, and what it has blocked this session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Protection {
-    /// `false` until a content blocker is wired into the engine.
+    /// `false` until the web engine cancels the requests the blocker rejects.
     pub connected: bool,
+    /// `false` until the filter lists are downloaded.
+    pub filters_ready: bool,
     pub ads_blocked: u32,
     pub trackers_blocked: u32,
 }
@@ -52,11 +54,17 @@ pub struct UiModel {
 }
 
 impl UiModel {
-    /// Copy tab state out of a backend snapshot.
+    /// Copy tab and ad blocker state out of a backend snapshot.
     pub fn apply_snapshot(&mut self, snapshot: BrowserSnapshot) {
         self.tabs = snapshot.tabs;
         self.active_tab = snapshot.active_tab;
         self.search_engine = snapshot.search_engine;
+        self.protection = Protection {
+            connected: snapshot.protection.connected,
+            filters_ready: snapshot.protection.filters_ready,
+            ads_blocked: snapshot.protection.ads_blocked,
+            trackers_blocked: snapshot.protection.trackers_blocked,
+        };
     }
 
     #[must_use]

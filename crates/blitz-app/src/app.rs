@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use accesskit::{Action, ActionRequest};
 use accesskit_winit::Adapter;
 use blitz_runtime::BrowserCommand;
+use blitz_runtime::blitz_adblock::FilterUpdate;
 use blitz_runtime::blitz_engine::ViewportRect;
 use blitz_ui::{
     Artwork, Key as UiKey, MIN_WINDOW, Modifiers, Ui, UiCommand, WindowCommand, access_tree,
@@ -41,6 +42,7 @@ const ENGINE_ANIMATION_FRAME: Duration = Duration::from_millis(16);
 #[derive(Debug)]
 pub enum UserEvent {
     Access(accesskit_winit::Event),
+    Filters(FilterUpdate),
     #[cfg(feature = "servo-backend")]
     ServoWake,
     #[cfg(feature = "servo-backend")]
@@ -805,6 +807,10 @@ impl ApplicationHandler<UserEvent> for App {
                         on_frame_ready,
                         clipboard,
                     );
+                    let updates = self.proxy.clone();
+                    self.backend.start_filter_updates(move |update| {
+                        let _ = updates.send_event(UserEvent::Filters(update));
+                    });
                 }
                 #[cfg(not(feature = "servo-backend"))]
                 let _ = scale;
@@ -847,6 +853,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
             },
+            UserEvent::Filters(update) => {
+                self.backend.apply_filter_update(update);
+                self.refresh();
+            }
             #[cfg(feature = "servo-backend")]
             UserEvent::ServoWake => self.sync_engine(),
             #[cfg(feature = "servo-backend")]

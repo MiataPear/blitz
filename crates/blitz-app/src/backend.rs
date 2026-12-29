@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use blitz_runtime::blitz_adblock::{FilterStore, FilterUpdate, FilterUpdater, HttpSource};
 use blitz_runtime::blitz_config::{BlitzConfig, SearchEngine};
 use blitz_runtime::blitz_engine::{EngineConfig, MockEngine};
 #[cfg(feature = "servo-backend")]
@@ -34,7 +35,11 @@ pub struct Backend {
     controller: Option<EngineController>,
     config: BlitzConfig,
     config_path: Option<PathBuf>,
+    filter_updater: Option<FilterUpdater>,
     pub model: UiModel,
+    /// Numbers to show instead of the real ones in design screenshots.
+    #[cfg(feature = "capture")]
+    pub sample_protection: Option<blitz_ui::Protection>,
 }
 
 impl Backend {
@@ -86,6 +91,9 @@ impl Backend {
             ))),
             config,
             config_path,
+            filter_updater: None,
+            #[cfg(feature = "capture")]
+            sample_protection: None,
         };
         backend.refresh();
         backend
@@ -130,6 +138,37 @@ impl Backend {
             self.open_new_tab();
         }
         self.model.engine_paints_page = true;
+        self.refresh();
+    }
+
+    /// Download the filter lists and keep them fresh, once the web engine can use them.
+    pub fn start_filter_updates(&mut self, deliver: impl FnMut(FilterUpdate) + Send + 'static) {
+        if self.filter_updater.is_some() || !self.model.protection.connected {
+            return;
+        }
+        let store = profile_dir().map(|dir| FilterStore::new(dir.join("filters")));
+        match FilterUpdater::start(HttpSource::default(), store, deliver) {
+            Ok(updater) => self.filter_updater = Some(updater),
+            Err(error) => eprintln!("blitz: ads won't be blocked this session: {error}"),
+        }
+    }
+
+    /// Use a filter list that arrived from the background, or log why it did not.
+    pub fn apply_filter_update(&mut self, update: FilterUpdate) {
+        match update {
+            Ok(filters) => {
+                let result = match self.controller.as_ref() {
+                    Some(EngineController::Mock(ctrl)) => ctrl.load_filters(&filters),
+                    #[cfg(feature = "servo-backend")]
+                    Some(EngineController::Servo(ctrl)) => ctrl.load_filters(&filters),
+                    None => Ok(()),
+                };
+                if let Err(error) = result {
+                    eprintln!("blitz: {error}");
+                }
+            }
+            Err(error) => eprintln!("blitz: {error}"),
+        }
         self.refresh();
     }
 
@@ -346,6 +385,10 @@ impl Backend {
 
     fn refresh(&mut self) {
         self.model.apply_snapshot(self.snapshot());
+        #[cfg(feature = "capture")]
+        if let Some(sample) = self.sample_protection {
+            self.model.protection = sample;
+        }
         match self.load_lists() {
             Ok(()) => {}
             Err(error) => eprintln!("blitz: could not read bookmarks or history: {error}"),

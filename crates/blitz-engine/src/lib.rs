@@ -4,7 +4,9 @@ pub mod dns;
 pub mod servo_backend;
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
+use blitz_adblock::{ContentBlocker, ResourceKind, ResourceRequest, Verdict};
 use blitz_config::SecurityConfig;
 use blitz_core::TabId;
 use thiserror::Error;
@@ -56,6 +58,7 @@ pub enum EngineEvent {
     NewFrameReady {
         tab_id: TabId,
     },
+    ContentBlocked,
     OpenNewTab {
         url: String,
     },
@@ -163,6 +166,14 @@ pub trait WebEngine {
         Vec::new()
     }
 
+    /// Share the blocker to consult before every network request.
+    fn attach_blocker(&mut self, blocker: Rc<ContentBlocker>);
+
+    /// `true` only if this engine cancels the requests its blocker rejects.
+    ///
+    /// Filter lists are downloaded, and the UI claims protection, based on this answer.
+    fn blocks_requests(&self) -> bool;
+
     /// Pump one tick of the engine event loop (maps to `Servo::spin_event_loop`).
     fn spin_event_loop(&mut self);
 
@@ -180,6 +191,8 @@ pub struct MockEngine {
     config: EngineConfig,
     views: HashMap<TabId, MockView>,
     dns: DnsResolver,
+    blocker: Rc<ContentBlocker>,
+    blocks_requests: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -195,7 +208,36 @@ impl MockEngine {
             config,
             views: HashMap::new(),
             dns: DnsResolver::system(256, 600),
+            blocker: Rc::default(),
+            blocks_requests: false,
         }
+    }
+
+    /// Act like an engine that loads resources and honours the blocker, for tests.
+    #[must_use]
+    pub const fn with_request_blocking(mut self) -> Self {
+        self.blocks_requests = true;
+        self
+    }
+
+    /// Pretend the page in `tab_id` wants to load `url`, and return what happens to the request.
+    pub fn simulate_request(
+        &self,
+        tab_id: TabId,
+        url: &str,
+        kind: ResourceKind,
+    ) -> Result<Verdict, EngineError> {
+        let page_url = self
+            .current_url(tab_id)
+            .ok_or(EngineError::UnknownTab(tab_id))?;
+        if !self.blocks_requests {
+            return Ok(Verdict::Allow);
+        }
+        Ok(self.blocker.check(&ResourceRequest {
+            url,
+            page_url,
+            kind,
+        }))
     }
 
     /// Borrow the engine's bounded DNS resolver.
@@ -285,6 +327,14 @@ impl WebEngine for MockEngine {
 
     fn destroy_webview(&mut self, tab_id: TabId) {
         self.views.remove(&tab_id);
+    }
+
+    fn attach_blocker(&mut self, blocker: Rc<ContentBlocker>) {
+        self.blocker = blocker;
+    }
+
+    fn blocks_requests(&self) -> bool {
+        self.blocks_requests
     }
 
     fn spin_event_loop(&mut self) {}

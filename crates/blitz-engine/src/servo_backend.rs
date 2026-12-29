@@ -2,7 +2,8 @@
 //!
 //! Built behind the `servo-backend` Cargo feature so fast headless unit tests and CI
 //! continue using [`crate::MockEngine`], while desktop Blitz renders real HTML5, CSS3,
-//! and `SpiderMonkey` `JavaScript` directly into `Scene::page` with zero-copy GPU blitting.
+//! and `SpiderMonkey` `JavaScript` directly into `Scene::page` with zero-copy GPU blitting
+//! and live [`blitz_adblock::ContentBlocker`] request interception.
 
 #[cfg(not(feature = "servo-backend"))]
 mod placeholder {
@@ -39,13 +40,14 @@ mod live {
     use std::rc::Rc;
     use std::sync::Once;
 
+    use blitz_adblock::{ContentBlocker, ResourceKind, ResourceRequest, Verdict};
     use blitz_core::TabId;
     use euclid::Scale;
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
     use servo::{
         ClipboardDelegate, Cursor, EventLoopWaker, InputEvent, LoadStatus,
         OffscreenRenderingContext, Opts, Preferences, RenderingContext, Servo, ServoBuilder,
-        WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+        WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
     };
     use url::Url;
 
@@ -68,8 +70,10 @@ mod live {
 
     struct SharedState {
         webview_to_tab: RefCell<HashMap<WebViewId, TabId>>,
+        webview_urls: RefCell<HashMap<WebViewId, String>>,
         last_history_index: RefCell<HashMap<WebViewId, usize>>,
         expecting_host_nav: RefCell<HashSet<WebViewId>>,
+        blocker: RefCell<Rc<ContentBlocker>>,
         events: RefCell<Vec<EngineEvent>>,
         active_cursor: Cell<PageCursor>,
         animating_views: RefCell<HashMap<WebViewId, bool>>,
@@ -79,8 +83,10 @@ mod live {
         fn new() -> Self {
             Self {
                 webview_to_tab: RefCell::new(HashMap::new()),
+                webview_urls: RefCell::new(HashMap::new()),
                 last_history_index: RefCell::new(HashMap::new()),
                 expecting_host_nav: RefCell::new(HashSet::new()),
+                blocker: RefCell::new(Rc::default()),
                 events: RefCell::new(Vec::new()),
                 active_cursor: Cell::new(PageCursor::Default),
                 animating_views: RefCell::new(HashMap::new()),
@@ -89,6 +95,10 @@ mod live {
 
         fn tab_for(&self, webview: &WebView) -> Option<TabId> {
             self.webview_to_tab.borrow().get(&webview.id()).copied()
+        }
+
+        fn page_url_for(&self, webview: &WebView) -> Option<String> {
+            self.webview_urls.borrow().get(&webview.id()).cloned()
         }
 
         fn push(&self, event: EngineEvent) {
@@ -132,6 +142,10 @@ mod live {
             if raw == "about:blank" {
                 return;
             }
+            self.shared
+                .webview_urls
+                .borrow_mut()
+                .insert(webview.id(), raw.to_string());
             let prev = self
                 .shared
                 .last_history_index
@@ -182,6 +196,29 @@ mod live {
                     .animating_views
                     .borrow_mut()
                     .remove(&webview.id());
+            }
+        }
+
+        fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
+            let req = load.request();
+            let url = req.url.as_str();
+            let page_url = self.shared.page_url_for(&webview).unwrap_or_else(|| {
+                req.referrer_url
+                    .as_ref()
+                    .map_or(url, |r| r.as_str())
+                    .to_string()
+            });
+            let kind = map_resource_kind(req.is_for_main_frame, url, &req.destination);
+            let verdict = self.shared.blocker.borrow().check(&ResourceRequest {
+                url,
+                page_url: &page_url,
+                kind,
+            });
+            if matches!(verdict, Verdict::Block(_)) {
+                let blocked_url = req.url.clone().into_url();
+                load.intercept(WebResourceResponse::new(blocked_url))
+                    .cancel();
+                self.shared.push(EngineEvent::ContentBlocked);
             }
         }
     }
@@ -332,6 +369,7 @@ mod live {
                 self.resize_surface(vp);
             }
             if !self.views.contains_key(&tab_id) {
+                let initial_url = url.as_str().to_string();
                 let mut builder = WebViewBuilder::new(
                     &self.servo,
                     Rc::clone(&self.rendering_context) as Rc<dyn RenderingContext>,
@@ -347,6 +385,10 @@ mod live {
                     .webview_to_tab
                     .borrow_mut()
                     .insert(webview.id(), tab_id);
+                self.shared
+                    .webview_urls
+                    .borrow_mut()
+                    .insert(webview.id(), initial_url);
                 if self.active_tab == Some(tab_id) {
                     webview.show();
                     webview.set_focused(true);
@@ -421,6 +463,10 @@ mod live {
             let parsed = Url::parse(url).map_err(|_| EngineError::InvalidUrl(url.to_string()))?;
             if let Some(webview) = self.views.get(&tab_id) {
                 self.shared
+                    .webview_urls
+                    .borrow_mut()
+                    .insert(webview.id(), parsed.as_str().to_string());
+                self.shared
                     .expecting_host_nav
                     .borrow_mut()
                     .insert(webview.id());
@@ -459,6 +505,7 @@ mod live {
                     .webview_to_tab
                     .borrow_mut()
                     .remove(&webview.id());
+                self.shared.webview_urls.borrow_mut().remove(&webview.id());
                 self.shared
                     .last_history_index
                     .borrow_mut()
@@ -508,6 +555,14 @@ mod live {
             std::mem::take(&mut *self.shared.events.borrow_mut())
         }
 
+        fn attach_blocker(&mut self, blocker: Rc<ContentBlocker>) {
+            *self.shared.blocker.borrow_mut() = blocker;
+        }
+
+        fn blocks_requests(&self) -> bool {
+            true
+        }
+
         fn spin_event_loop(&mut self) {
             self.servo.spin_event_loop();
         }
@@ -516,6 +571,7 @@ mod live {
             self.dns.clear();
             self.views.shrink_to_fit();
             self.shared.webview_to_tab.borrow_mut().shrink_to_fit();
+            self.shared.webview_urls.borrow_mut().shrink_to_fit();
             self.shared.last_history_index.borrow_mut().shrink_to_fit();
             self.shared.expecting_host_nav.borrow_mut().shrink_to_fit();
             self.shared.animating_views.borrow_mut().shrink_to_fit();
@@ -591,6 +647,32 @@ mod live {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/109.0"
         } else {
             "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/109.0"
+        }
+    }
+
+    fn map_resource_kind(
+        is_for_main_frame: bool,
+        url: &str,
+        destination: &impl fmt::Debug,
+    ) -> ResourceKind {
+        if is_for_main_frame {
+            return ResourceKind::Document;
+        }
+        if url.starts_with("ws://") || url.starts_with("wss://") {
+            return ResourceKind::WebSocket;
+        }
+        match format!("{destination:?}").as_str() {
+            "Document" | "Frame" | "IFrame" => ResourceKind::Subdocument,
+            "Script" | "Worker" | "SharedWorker" | "ServiceWorker" | "AudioWorklet"
+            | "PaintWorklet" => ResourceKind::Script,
+            "Style" => ResourceKind::Stylesheet,
+            "Image" => ResourceKind::Image,
+            "Font" => ResourceKind::Font,
+            "Audio" | "Video" | "Track" => ResourceKind::Media,
+            "Object" | "Embed" => ResourceKind::Object,
+            "None" => ResourceKind::Fetch,
+            "Report" => ResourceKind::Ping,
+            _ => ResourceKind::Other,
         }
     }
 

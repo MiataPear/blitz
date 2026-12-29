@@ -14,6 +14,7 @@ default = []
 servo-backend = ["dep:dpi", "dep:euclid", "dep:rustls", "dep:servo", "dep:url"]
 
 [dependencies]
+blitz-adblock.workspace = true
 blitz-config.workspace = true
 blitz-core.workspace = true
 dpi = { workspace = true, optional = true }
