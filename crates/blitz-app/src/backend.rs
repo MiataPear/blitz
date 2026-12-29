@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use blitz_runtime::blitz_config::BlitzConfig;
+use blitz_runtime::blitz_config::{BlitzConfig, SearchEngine};
 use blitz_runtime::blitz_engine::{EngineConfig, MockEngine};
 #[cfg(feature = "servo-backend")]
 use blitz_runtime::blitz_engine::{
@@ -71,6 +71,7 @@ impl Backend {
         let mut backend = Self {
             model: UiModel {
                 show_bookmarks_bar: config.ui.show_bookmarks_bar,
+                search_engine: config.general.search_engine(),
                 window_controls: if cfg!(target_os = "macos") {
                     WindowControlsStyle::MacOs
                 } else {
@@ -301,6 +302,14 @@ impl Backend {
         self.save_config();
     }
 
+    /// Switch the active search engine (Google or `DuckDuckGo`) and persist to `config.toml`.
+    pub fn set_search_engine(&mut self, engine: SearchEngine) {
+        self.config.general.set_search_engine(engine);
+        self.run(BrowserCommand::SetSearchEngine(engine));
+        self.save_config();
+        self.refresh();
+    }
+
     /// Reclaim idle SQLite, tab metadata, and engine DNS memory.
     pub fn reclaim_memory(&mut self) {
         match self.controller.as_mut() {
@@ -446,5 +455,27 @@ mod tests {
 
         backend.dispatch(BrowserCommand::GoBack(tab_id));
         assert!(backend.model.on_new_tab_page());
+
+        backend.set_search_engine(SearchEngine::DuckDuckGo);
+        assert_eq!(backend.model.search_engine, SearchEngine::DuckDuckGo);
+        backend.dispatch(BrowserCommand::Navigate {
+            tab_id,
+            input: "hello chat".to_string(),
+        });
+        assert_eq!(
+            backend.model.active().expect("active tab").url,
+            "https://duckduckgo.com/?q=hello+chat"
+        );
+
+        backend.set_search_engine(SearchEngine::Google);
+        assert_eq!(backend.model.search_engine, SearchEngine::Google);
+        backend.dispatch(BrowserCommand::Navigate {
+            tab_id,
+            input: "hello chat".to_string(),
+        });
+        assert_eq!(
+            backend.model.active().expect("active tab").url,
+            "https://www.google.com/search?q=hello+chat"
+        );
     }
 }

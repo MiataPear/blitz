@@ -34,7 +34,7 @@ pub use placeholder::ServoEmbedderPlaceholder;
 #[cfg(feature = "servo-backend")]
 mod live {
     use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fmt;
     use std::rc::Rc;
     use std::sync::Once;
@@ -68,6 +68,8 @@ mod live {
 
     struct SharedState {
         webview_to_tab: RefCell<HashMap<WebViewId, TabId>>,
+        last_history_index: RefCell<HashMap<WebViewId, usize>>,
+        expecting_host_nav: RefCell<HashSet<WebViewId>>,
         events: RefCell<Vec<EngineEvent>>,
         active_cursor: Cell<PageCursor>,
         animating_views: RefCell<HashMap<WebViewId, bool>>,
@@ -77,6 +79,8 @@ mod live {
         fn new() -> Self {
             Self {
                 webview_to_tab: RefCell::new(HashMap::new()),
+                last_history_index: RefCell::new(HashMap::new()),
+                expecting_host_nav: RefCell::new(HashSet::new()),
                 events: RefCell::new(Vec::new()),
                 active_cursor: Cell::new(PageCursor::Default),
                 animating_views: RefCell::new(HashMap::new()),
@@ -117,16 +121,35 @@ mod live {
             }
         }
 
-        fn notify_url_changed(&self, webview: WebView, url: Url) {
-            if let Some(tab_id) = self.shared.tab_for(&webview) {
-                let raw = url.as_str();
-                if raw != "about:blank" {
-                    self.shared.push(EngineEvent::UrlChanged {
-                        tab_id,
-                        url: raw.to_string(),
-                    });
-                }
+        fn notify_history_changed(&self, webview: WebView, entries: Vec<Url>, current: usize) {
+            let Some(tab_id) = self.shared.tab_for(&webview) else {
+                return;
+            };
+            let Some(url) = entries.get(current) else {
+                return;
+            };
+            let raw = url.as_str();
+            if raw == "about:blank" {
+                return;
             }
+            let prev = self
+                .shared
+                .last_history_index
+                .borrow_mut()
+                .insert(webview.id(), current);
+            let host_initiated = self
+                .shared
+                .expecting_host_nav
+                .borrow_mut()
+                .remove(&webview.id());
+            // Initial load, host-initiated loads, HTTP redirects, and `history.replaceState`
+            // update the active entry in-place so Back doesn't get stuck on redirect params.
+            let replace_current = host_initiated || prev.is_none_or(|last| last == current);
+            self.shared.push(EngineEvent::UrlChanged {
+                tab_id,
+                url: raw.to_string(),
+                replace_current,
+            });
         }
 
         fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
@@ -397,6 +420,10 @@ mod live {
             }
             let parsed = Url::parse(url).map_err(|_| EngineError::InvalidUrl(url.to_string()))?;
             if let Some(webview) = self.views.get(&tab_id) {
+                self.shared
+                    .expecting_host_nav
+                    .borrow_mut()
+                    .insert(webview.id());
                 webview.load(parsed);
             } else {
                 let _ = self.ensure_webview(tab_id, parsed, None);
@@ -430,6 +457,14 @@ mod live {
             if let Some(webview) = self.views.remove(&tab_id) {
                 self.shared
                     .webview_to_tab
+                    .borrow_mut()
+                    .remove(&webview.id());
+                self.shared
+                    .last_history_index
+                    .borrow_mut()
+                    .remove(&webview.id());
+                self.shared
+                    .expecting_host_nav
                     .borrow_mut()
                     .remove(&webview.id());
                 self.shared
@@ -481,6 +516,8 @@ mod live {
             self.dns.clear();
             self.views.shrink_to_fit();
             self.shared.webview_to_tab.borrow_mut().shrink_to_fit();
+            self.shared.last_history_index.borrow_mut().shrink_to_fit();
+            self.shared.expecting_host_nav.borrow_mut().shrink_to_fit();
             self.shared.animating_views.borrow_mut().shrink_to_fit();
         }
 
@@ -520,8 +557,11 @@ mod live {
 
     fn build_low_ram_preferences(config: EngineConfig) -> Preferences {
         // Aggressive, layout-safe SpiderMonkey GC limits (keep compacting GC off per servo#47577),
-        // lean HTTP memory cache, and bounded worker thread stacks.
-        Preferences {
+        // lean HTTP memory cache, bounded worker pools, and a Servo 0.9 feature-accurate desktop
+        // User-Agent (`Firefox/109.0`, the last release prior to CSS `@container` queries, which
+        // Servo 0.9 does not yet evaluate in layout — preventing broken `@container`-gated layouts
+        // such as Google Search's overlapping left AI-mode rail).
+        let mut prefs = Preferences {
             js_mem_gc_empty_chunk_count_min: 0,
             js_mem_gc_high_frequency_heap_growth_max: 200,
             js_mem_gc_high_frequency_high_limit_mb: 256,
@@ -532,8 +572,25 @@ mod live {
             thread_pool_async_runtime_workers_max: 4,
             thread_pool_canvas_workers: 2,
             embedder_name: "Blitz".to_string(),
+            user_agent: compatibility_user_agent().to_string(),
             shell_background_color_rgba: DARK_SURFACE_RGBA,
             ..Preferences::default()
+        };
+        if let Ok(ua) = std::env::var("BLITZ_USER_AGENT")
+            && !ua.trim().is_empty()
+        {
+            prefs.user_agent = ua;
+        }
+        prefs
+    }
+
+    const fn compatibility_user_agent() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:109.0) Gecko/20100101 Firefox/109.0"
+        } else if cfg!(target_os = "windows") {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/109.0"
+        } else {
+            "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/109.0"
         }
     }
 

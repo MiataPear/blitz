@@ -691,7 +691,7 @@ impl<R: Renderer> Painter<'_, R> {
         if focused {
             self.single_line_field(
                 Target::Address,
-                "Search or enter address",
+                self.model.search_engine.search_placeholder(),
                 rect.y + 11.0,
                 18.0,
             );
@@ -857,7 +857,7 @@ impl<R: Renderer> Painter<'_, R> {
         self.icon(Icon::Search, search.child(25.0, 26.0, 18.0, 18.0), None);
         self.single_line_field(
             Target::Search,
-            "Search or enter address",
+            self.model.search_engine.search_placeholder(),
             search.y + 23.0,
             SEARCH_TEXT.line_height(),
         );

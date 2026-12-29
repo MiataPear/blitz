@@ -74,6 +74,20 @@ cast_precision_loss = "allow"
 cast_possible_truncation = "allow"
 cast_sign_loss = "allow"
 
+# Keep external rendering/JS/CSS engine crates optimized even in `cargo run` dev builds.
+# This cuts Stylo's recursive stack frames by ~6-8x (preventing StyleThread stack overflows
+# on deeply nested sites) and makes interactive browsing near-release speed while Blitz's
+# own workspace crates remain fast to recompile at opt-level 0.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# `servo-script` is ~400k LOC of generated WebIDL DOM bindings; `opt-level = 1` keeps
+# stack frames lean and runtime responsive while cutting cold dev/CI compile time ~3x.
+[profile.dev.package.servo-script]
+opt-level = 1
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = "thin"

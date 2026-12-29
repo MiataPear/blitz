@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use blitz_runtime::BrowserCommand;
+use blitz_runtime::blitz_config::SearchEngine;
 use blitz_runtime::blitz_core::TabId;
 
 use crate::field::{Motion, TextField};
@@ -23,6 +24,7 @@ pub enum PopoverKind {
     Downloads,
     Menu,
     History,
+    SearchEngines,
     Folder(usize),
     EditStartPage,
     TabPicker,
@@ -44,6 +46,7 @@ pub enum UiCommand {
     Window(WindowCommand),
     Copy(String),
     ShowBookmarksBar(bool),
+    SetSearchEngine(SearchEngine),
 }
 
 /// Keys the interface understands. Text arrives separately through [`Ui::text_input`].
@@ -822,6 +825,10 @@ impl Ui {
             RowAction::NewTab => return self.activate(Target::NewTab, model, now),
             RowAction::StartPage => return self.go_start_page(model, now),
             RowAction::ShowHistory => self.open_popover(PopoverKind::History, now),
+            RowAction::ShowSearchEngines => self.open_popover(PopoverKind::SearchEngines, now),
+            RowAction::SetSearchEngine(engine) => {
+                return vec![UiCommand::SetSearchEngine(engine)];
+            }
             RowAction::ToggleBookmarksBar => {
                 return vec![UiCommand::ShowBookmarksBar(!model.show_bookmarks_bar)];
             }

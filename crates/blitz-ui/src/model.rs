@@ -1,5 +1,6 @@
 //! Read-only data the chrome draws, assembled by the app from the backend each time it changes.
 
+use blitz_runtime::blitz_config::SearchEngine;
 use blitz_runtime::blitz_core::TabId;
 use blitz_runtime::blitz_storage::{Bookmark, HistoryEntry};
 use blitz_runtime::{BrowserSnapshot, TabSnapshot};
@@ -40,6 +41,7 @@ pub struct UiModel {
     pub bookmarks: Vec<Bookmark>,
     pub history: Vec<HistoryEntry>,
     pub show_bookmarks_bar: bool,
+    pub search_engine: SearchEngine,
     pub protection: Protection,
     /// Local time as `HH:MM`.
     pub clock: String,
@@ -54,6 +56,7 @@ impl UiModel {
     pub fn apply_snapshot(&mut self, snapshot: BrowserSnapshot) {
         self.tabs = snapshot.tabs;
         self.active_tab = snapshot.active_tab;
+        self.search_engine = snapshot.search_engine;
     }
 
     #[must_use]

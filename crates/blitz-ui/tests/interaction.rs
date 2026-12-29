@@ -336,6 +336,7 @@ fn every_state_paints_without_a_gpu() {
         PopoverKind::Downloads,
         PopoverKind::Menu,
         PopoverKind::History,
+        PopoverKind::SearchEngines,
         PopoverKind::Folder(0),
         PopoverKind::EditStartPage,
         PopoverKind::TabPicker,
@@ -425,4 +426,46 @@ fn mac_layout_allows_adding_tabs_going_back_reloading_and_returning_to_start_pag
 
     app.click(Target::Menu);
     assert_eq!(app.click(Target::Row(1)), navigate(NEW_TAB_URL));
+}
+
+#[test]
+fn menu_switches_search_engine_between_google_and_duckduckgo() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    assert_eq!(app.model.search_engine, blitz_ui::SearchEngine::Google);
+
+    // Open menu -> click "Search engine" row -> opens SearchEngines picker.
+    app.click(Target::Menu);
+    app.layout();
+    let search_row = app
+        .ui
+        .scene()
+        .popover
+        .as_ref()
+        .expect("menu popover")
+        .rows
+        .iter()
+        .position(|r| r.label == "Search engine")
+        .expect("Search engine row");
+    assert!(app.click(Target::Row(search_row)).is_empty());
+    app.layout();
+    assert_eq!(
+        app.ui.state.open_popover(),
+        Some(PopoverKind::SearchEngines)
+    );
+
+    // Click DuckDuckGo (row 1) -> emits UiCommand::SetSearchEngine(DuckDuckGo).
+    assert_eq!(
+        app.click(Target::Row(1)),
+        vec![UiCommand::SetSearchEngine(
+            blitz_ui::SearchEngine::DuckDuckGo
+        )]
+    );
+    app.model.search_engine = blitz_ui::SearchEngine::DuckDuckGo;
+    app.layout();
+
+    // Click Google (row 0) -> switches back to Google.
+    assert_eq!(
+        app.click(Target::Row(0)),
+        vec![UiCommand::SetSearchEngine(blitz_ui::SearchEngine::Google)]
+    );
 }

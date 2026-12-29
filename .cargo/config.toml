@@ -1,0 +1,6 @@
+[env]
+# Stylo's parallel style workers default to a 512 KiB stack, which overflows on deeply
+# nested pages (such as Google Search results + live autocomplete). Reserving 2 MiB of
+# virtual stack per StyleThread eliminates stack overflows with zero idle RAM overhead
+# (uncommitted virtual pages do not consume resident memory).
+SERVO_STYLE_THREAD_STACK_SIZE_KB = "2048"

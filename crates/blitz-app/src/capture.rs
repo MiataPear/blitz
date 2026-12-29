@@ -149,6 +149,7 @@ impl Capture {
                 );
             }
             "menu" => ui.open_popover(PopoverKind::Menu, past),
+            "search-engines" => ui.open_popover(PopoverKind::SearchEngines, past),
             "edit" => {
                 ui.state.minimal_shortcuts = true;
                 ui.open_popover(PopoverKind::EditStartPage, past);

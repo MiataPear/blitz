@@ -35,12 +35,30 @@ pub enum PageCursor {
 /// Asynchronous notifications emitted by a live rendering engine (such as Servo).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
-    TitleChanged { tab_id: TabId, title: String },
-    UrlChanged { tab_id: TabId, url: String },
-    LoadStatusChanged { tab_id: TabId, loading: bool },
-    CursorChanged { tab_id: TabId, cursor: PageCursor },
-    NewFrameReady { tab_id: TabId },
-    OpenNewTab { url: String },
+    TitleChanged {
+        tab_id: TabId,
+        title: String,
+    },
+    UrlChanged {
+        tab_id: TabId,
+        url: String,
+        /// `true` for in-place redirects / `history.replaceState`; `false` for new history entries.
+        replace_current: bool,
+    },
+    LoadStatusChanged {
+        tab_id: TabId,
+        loading: bool,
+    },
+    CursorChanged {
+        tab_id: TabId,
+        cursor: PageCursor,
+    },
+    NewFrameReady {
+        tab_id: TabId,
+    },
+    OpenNewTab {
+        url: String,
+    },
 }
 
 /// Process-isolation strategy enforced by the engine backend.

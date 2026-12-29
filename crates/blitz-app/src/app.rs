@@ -335,6 +335,7 @@ impl App {
                     }
                 }
                 UiCommand::ShowBookmarksBar(show) => self.backend.show_bookmarks_bar(show),
+                UiCommand::SetSearchEngine(engine) => self.backend.set_search_engine(engine),
             }
         }
         self.refresh();
@@ -520,8 +521,8 @@ impl App {
         });
         let shift = self.modifiers.shift_key();
         let commands = self.ui.pointer_down(count, shift, &self.backend.model, now);
-        self.backend.set_page_focused(self.page_owns_keyboard());
         self.run(commands, event_loop);
+        self.backend.set_page_focused(self.page_owns_keyboard());
     }
 
     fn pointer_released(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
@@ -611,8 +612,8 @@ impl App {
                         ));
                 if is_browser_shortcut {
                     let commands = self.ui.key(ui_k, mods, &self.backend.model, now);
-                    self.backend.set_page_focused(self.page_owns_keyboard());
                     self.run(commands, event_loop);
+                    self.backend.set_page_focused(self.page_owns_keyboard());
                     return;
                 }
             }
@@ -643,8 +644,8 @@ impl App {
         {
             self.ui.text_input(text, &self.backend.model, now);
         }
-        self.backend.set_page_focused(self.page_owns_keyboard());
         self.run(commands, event_loop);
+        self.backend.set_page_focused(self.page_owns_keyboard());
     }
 
     fn access_action(&mut self, request: &ActionRequest, event_loop: &ActiveEventLoop) {

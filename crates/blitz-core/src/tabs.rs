@@ -312,6 +312,32 @@ impl TabManager {
         true
     }
 
+    /// Replace the active history entry URL in-place (for redirects and `history.replaceState`)
+    /// without pushing a duplicate Back entry.
+    pub fn replace_current_url(
+        &mut self,
+        id: TabId,
+        url: impl Into<String>,
+        title: impl Into<String>,
+    ) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        let url_str = url.into();
+        if let Some(entry) = tab.history.get_mut(tab.history_index) {
+            *entry = url_str.clone().into_boxed_str();
+        } else {
+            tab.history.push(url_str.clone().into_boxed_str());
+            tab.history_index = tab.history.len() - 1;
+        }
+        tab.url = url_str;
+        let next_title = title.into();
+        if tab.title.trim().is_empty() {
+            tab.title = next_title;
+        }
+        true
+    }
+
     /// Move backward one entry in a tab's navigation stack, returning the target URL if available.
     pub fn go_back(&mut self, id: TabId) -> Option<&str> {
         let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
