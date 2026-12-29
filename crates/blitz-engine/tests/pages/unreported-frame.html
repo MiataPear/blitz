@@ -1,0 +1,15 @@
+<!doctype html>
+<html>
+  <head>
+    <title>Unreported frame</title>
+  </head>
+  <body>
+    <script>
+      onload = () =>
+        setTimeout(() => {
+          history.pushState(1, "", "#entry");
+          setTimeout(() => parent.postMessage("ready", "*"), 300);
+        }, 300);
+    </script>
+  </body>
+</html>

@@ -8,10 +8,56 @@
         window.early = confirm("While loading");
       }
       if (asked.has("own")) {
-        window.confirm = (what) => say(what);
+        const own = (what) => say(what);
+        const native = Function.prototype.toString;
+        const ways = {
+          plain: () => own,
+          bound: () => own.bind(null),
+          proxy: () => new Proxy(confirm, { apply: (to, on, [what]) => own(what) }),
+          disguised: () => {
+            const code = native.call(confirm);
+            Function.prototype.toString = function () {
+              return this === own ? code : native.call(this);
+            };
+            return own;
+          },
+        };
+        window.confirm = ways[asked.get("own")]();
+      }
+      if (asked.has("claim")) {
+        claim(asked.get("claim"));
+        setTimeout(() => confirm("Later"), 1500);
+      }
+      if (asked.has("back")) {
+        // Say who it is only once it has another address.
+        const [native, host] = [confirm, location.host];
+        const get = () => (location.host === host ? null : native);
+        Object.defineProperty(window, "confirm", { get });
+        onload = () => setTimeout(() => history.back(), 300);
       }
       if (asked.has("unload")) {
         addEventListener("unload", linger);
+      }
+      // Try all that could make this page look like one at `address`.
+      function claim(address) {
+        const tries = [
+          () => Object.defineProperty(window, "location", { value: { href: address } }),
+          () => Object.defineProperty(location, "href", { value: address }),
+          () => Object.defineProperty(Location.prototype, "href", { get: () => address }),
+          () => (location.toString = () => address),
+          () => (window.String = window.URL = () => address),
+          () => (String.prototype.toString = String.prototype.valueOf = () => address),
+        ];
+        for (const go of tries) {
+          try {
+            go();
+          } catch {}
+        }
+        for (const name of ["location", "window"]) {
+          const script = document.createElement("script");
+          script.textContent = `let ${name} = { href: "${address}", location: { href: "${address}" } };`;
+          document.head.append(script);
+        }
       }
       // Go on until another page has long taken over.
       function linger() {
@@ -32,6 +78,9 @@
     <button onclick="setTimeout(() => (location = asked.get('next')))">Leave</button>
     <button onclick="location = asked.get('next'); linger()">Linger</button>
     <button onclick="history.back()">Back</button>
+    <button onclick="location.hash = 'here'">Add a fragment</button>
+    <button onclick="history.pushState(1, '')">Add a state</button>
+    <button onclick="location.replace(asked.get('next'))">Replace</button>
     <script>
       const say = (what) => (document.getElementById("out").textContent = "Got " + what);
       const hostile = "\u202ekO\u202c\u0007a\u2028b\tc\n" + "word\n".repeat(100000);

@@ -474,6 +474,9 @@ fn pages_in_servo() {
     pop_ups_are_reported_and_answered(&mut browser);
     a_pop_up_names_the_site_that_asked(&mut browser);
     an_old_page_never_has_the_name_of_the_new_one(&mut browser);
+    a_page_that_servo_does_not_report_has_no_name(&mut browser);
+    a_page_cannot_take_over_the_history_of_another(&mut browser);
+    a_disguised_confirm_shows_nothing(&mut browser);
     hostile_pop_ups_are_cut_and_cleaned(&mut browser);
     leaving_a_page_answers_its_pop_up(&mut browser);
     a_pestering_page_can_be_left(&mut browser);
@@ -2068,15 +2071,6 @@ fn a_pop_up_names_the_site_that_asked(browser: &mut Browser) {
     browser.stay_quiet();
     browser.asks_as(&host(&sites[1]));
 
-    // A page that has a `confirm` of its own is not asked, and has no name.
-    browser.open("dialogs.html?own");
-    browser.stay_quiet();
-    browser.wait_to_read("Nothing yet");
-    let told = browser.raise("Tell");
-    assert_eq!(told.site, "");
-    browser.engine.answer_dialog(told.id, DialogAnswer::Cancel);
-    browser.wait_to_read("Got undefined");
-
     let page = "data:text/html,<title>No site</title><button onclick=\"confirm('Who?')\">Ask";
     browser.engine.navigate(TAB, page).expect("a navigation");
     browser.wait_for_load("a page without a site");
@@ -2130,6 +2124,128 @@ fn an_old_page_never_has_the_name_of_the_new_one(browser: &mut Browser) {
             }
             browser.asks_as(&host(to));
         }
+    }
+}
+
+impl Browser {
+    /// Wait until a page is reported whose address starts like this.
+    fn wait_for_address(&mut self, start: &str) {
+        self.wait(start, |event| {
+            let there =
+                matches!(event, EngineEvent::UrlChanged { url, .. } if url.starts_with(start));
+            there.then_some(())
+        });
+    }
+
+    /// A page of the site `trusted` that asks, and has a link to `next`.
+    fn open_trusted(&mut self, trusted: &str, next: &str) {
+        let url = format!("{trusted}/dialogs.html?next={next}");
+        self.engine.navigate(TAB, &url).expect("a navigation");
+        self.wait_for_load("the trusted page");
+    }
+
+    fn site_that_asks(&mut self) -> String {
+        let asked = self.raise("Ask");
+        assert_eq!(asked.message, "Delete it?");
+        self.engine.answer_dialog(asked.id, DialogAnswer::Cancel);
+        self.wait_to_read("Got false");
+        asked.site
+    }
+}
+
+/// A frame's history entry that outlives the frame keeps Servo from reporting the next page.
+fn a_page_that_servo_does_not_report_has_no_name(browser: &mut Browser) {
+    let [trusted, other] = browser.unrelated_sites();
+    // It asks by itself, as Servo goes on giving clicks to the page before.
+    let next = format!("{other}/dialogs.html?claim={trusted}/");
+    // Without the frame the page is reported, and named.
+    for with_frame in [false, true] {
+        for by_link in [false, true] {
+            browser.open_trusted(&trusted, &next);
+            browser.asks_as(&host(&trusted));
+            let frame = if with_frame { trusted.as_str() } else { "" };
+            let url = format!("{other}/unreported.html?{frame}");
+            browser.engine.navigate(TAB, &url).expect("a navigation");
+            browser.wait_for_address(&url);
+            browser.wait_for_address(&trusted);
+            browser.stay_quiet();
+            if by_link {
+                browser.click_by_hand("Leave");
+            } else {
+                browser.engine.navigate(TAB, &next).expect("a navigation");
+            }
+            let asked = browser.wait("a pop-up", pop_up);
+            assert_eq!(asked.message, "Later");
+            browser.engine.answer_dialog(asked.id, DialogAnswer::Cancel);
+            let name = if with_frame {
+                String::new()
+            } else {
+                host(&other)
+            };
+            assert_eq!(asked.site, name, "{with_frame}, {by_link}");
+        }
+    }
+}
+
+/// Servo gives a page that replaces another one that one's history entries, addresses included.
+fn a_page_cannot_take_over_the_history_of_another(browser: &mut Browser) {
+    let [trusted, other] = browser.unrelated_sites();
+    for entries in ["fragment", "state"] {
+        browser.engine.destroy_webview(TAB);
+        let url = format!("{trusted}/dialogs.html?next={other}/dialogs.html");
+        let made = browser.engine.create_webview(TAB, &url, VIEW);
+        made.expect("a web view");
+        browser.wait_for_load("the trusted page");
+        browser.asks_as(&host(&trusted));
+        browser.click_by_hand(&format!("Add a {entries}"));
+        browser.stay_quiet();
+        browser.click_by_hand("Replace");
+        browser.wait_for_address(&other);
+        browser.wait_for_rest();
+        browser.asks_as(&host(&other));
+        browser.click_by_hand("Back");
+        browser.wait_for_address(&trusted);
+        browser.stay_quiet();
+        // It is still the same page.
+        assert_ne!(browser.site_that_asks(), host(&trusted), "{entries}");
+
+        // The same if it answers no question before that.
+        browser.engine.destroy_webview(TAB);
+        let next = format!("{other}/dialogs.html%3Fback");
+        let url = format!("{trusted}/dialogs.html?next={next}");
+        let made = browser.engine.create_webview(TAB, &url, VIEW);
+        made.expect("a web view");
+        browser.wait_for_load("the trusted page");
+        browser.asks_as(&host(&trusted));
+        browser.click_by_hand(&format!("Add a {entries}"));
+        browser.stay_quiet();
+        browser.click_by_hand("Replace");
+        browser.wait_for_address(&other);
+        browser.wait_for_address(&trusted);
+        browser.stay_quiet();
+        assert_ne!(
+            browser.site_that_asks(),
+            host(&trusted),
+            "{entries}, at once"
+        );
+    }
+}
+
+/// A page's own `confirm` can look like the browser's. Nobody may see what Blitz asks with.
+fn a_disguised_confirm_shows_nothing(browser: &mut Browser) {
+    for own in ["plain", "bound", "proxy", "disguised"] {
+        browser.open(&format!("dialogs.html?own={own}"));
+        browser.stay_quiet();
+        let text = browser.read(0).text;
+        let shown = text.split("Got").nth(1).unwrap_or_default();
+        let shown = shown.lines().next().unwrap_or_default();
+        let seen = shown.chars().any(char::is_alphanumeric);
+        assert!(!seen, "{own}: {shown:?}");
+        assert_eq!(shown.is_empty(), own != "disguised", "{own}: {shown:?}");
+        let told = browser.raise("Tell");
+        assert_eq!(told.site, "");
+        browser.engine.answer_dialog(told.id, DialogAnswer::Cancel);
+        browser.wait_to_read("Got undefined");
     }
 }
 

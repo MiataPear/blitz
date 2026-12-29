@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+  <head>
+    <title>Unreported</title>
+  </head>
+  <body>
+    <p>Goes back at once, and leaves a history entry of a frame behind</p>
+    <script>
+      // The site of the frame, which must have a script thread of its own.
+      const site = location.search.slice(1);
+      if (site) {
+        const frame = document.createElement("iframe");
+        frame.src = `${site}/unreported-frame.html`;
+        document.body.append(frame);
+        onmessage = () => {
+          frame.remove();
+          setTimeout(() => history.go(-2), 300);
+        };
+      } else {
+        onload = () => setTimeout(() => history.back(), 300);
+      }
+    </script>
+  </body>
+</html>

@@ -15,7 +15,7 @@ use blitz_core::page::{
 use servo::{EmbedderControlId, SimpleDialog, WebViewId};
 use url::Url;
 
-use crate::naming::Naming;
+use crate::naming::{History, Naming};
 
 /// How many pop-ups wait for a WebView. A page raises one at a time, but its frames can add theirs.
 const MAX_WAITING: usize = 8;
@@ -182,24 +182,38 @@ impl PopUps {
         self.naming.borrow_mut().is_unasked(view)
     }
 
-    /// The question for that: a text, and a script that raises a pop-up with it. A page that has a
-    /// `confirm` of its own is left alone, as it could show the text.
+    /// The question for that: a text, and a script that raises a pop-up with it and gives the page's
+    /// address.
+    ///
+    /// A page that has a `confirm` of its own is left alone. What a page makes of the browser's own,
+    /// with `bind` or a `Proxy`, has no name in its code. A page can still disguise its `confirm`,
+    /// and then gets the text. So the text is of characters that nobody sees.
+    ///
+    /// The address is the last thing the script does, after all that can run code of the page. No page
+    /// can redefine or shadow `location` or its `href`.
     pub fn question(&self, view: WebViewId) -> (String, String) {
         let text = self.naming.borrow_mut().ask(view);
         let script = format!(
-            "(() => {{
-                const ask = window.confirm;
-                if (typeof ask !== 'function') return;
-                const code = Function.prototype.toString.call(ask);
-                if (code.includes('[native code]')) ask.call(window, '{text}');
-            }})()"
+            "try {{
+                (() => {{
+                    const ask = window.confirm;
+                    if (typeof ask !== 'function') return;
+                    const code = Function.prototype.toString.call(ask);
+                    if (code === 'function confirm() {{\\n    [native code]\\n}}')
+                        ask.call(window, '{text}');
+                }})();
+            }} catch {{}}
+            location.href"
         );
         (text, script)
     }
 
-    /// The question's script has run.
-    pub fn question_answered(&self, text: &str) {
-        let Some(document) = self.naming.borrow_mut().answered(text) else {
+    /// The question's script has run. `address` is what it gave, if it did.
+    pub fn question_answered(&self, text: &str, address: Option<&str>) {
+        let site = address
+            .and_then(|address| Url::parse(address).ok())
+            .and_then(|url| site(&url));
+        let Some(document) = self.naming.borrow_mut().answered(text, site) else {
             return;
         };
         self.know(document);
@@ -258,22 +272,27 @@ impl PopUps {
         self.silence(view, Quiet::ForGood)
     }
 
-    /// A WebView's history changed. `starting` if its page is still loading its first part, `back` if
-    /// it went to an earlier entry, `ours` if Blitz asked for the page.
+    /// A WebView's history changed, and it shows the entry `current`. `starting` if its page is still
+    /// loading its first part, `back` if it went to an earlier entry, `ours` if Blitz asked for the
+    /// page.
     pub fn arrived(
         &self,
         view: WebViewId,
-        url: &Url,
+        entries: &[Url],
+        current: usize,
         starting: bool,
         back: bool,
         ours: bool,
     ) -> Vec<PageNews> {
+        let Some(url) = entries.get(current) else {
+            return Vec::new();
+        };
         let mut naming = self.naming.borrow_mut();
         if url.as_str() == "about:blank" && !naming.shows(view) {
             // What a new tab shows before its first page.
             return Vec::new();
         }
-        let moved = naming.arrived(view, site(url), back);
+        let moved = naming.arrived(view, site(url), History::new(entries, current));
         drop(naming);
         if back && !starting {
             // An earlier page can be woken up again, and may ask as before.

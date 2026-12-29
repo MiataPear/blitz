@@ -473,18 +473,17 @@ mod live {
         }
 
         fn notify_history_changed(&self, webview: WebView, entries: Vec<Url>, current: usize) {
-            if let Some(url) = entries.get(current) {
-                let view = webview.id();
-                let before = self.shared.last_history_index.borrow().get(&view).copied();
-                let gone = self.shared.popups.arrived(
-                    view,
-                    url,
-                    webview.load_status() == LoadStatus::Started,
-                    before.is_some_and(|last| current < last),
-                    self.shared.holding.is_opening(view),
-                );
-                self.shared.push_news(gone);
-            }
+            let view = webview.id();
+            let before = self.shared.last_history_index.borrow().get(&view).copied();
+            let gone = self.shared.popups.arrived(
+                view,
+                &entries,
+                current,
+                webview.load_status() == LoadStatus::Started,
+                before.is_some_and(|last| current < last),
+                self.shared.holding.is_opening(view),
+            );
+            self.shared.push_news(gone);
             let Some(tab_id) = self.shared.tab_for(&webview) else {
                 return;
             };
@@ -1293,8 +1292,13 @@ mod live {
                 if self.shared.popups.is_unasked(view) {
                     let (text, script) = self.shared.popups.question(view);
                     let shared = Rc::clone(&self.shared);
-                    webview.evaluate_javascript(script, move |_| {
-                        shared.popups.question_answered(&text);
+                    webview.evaluate_javascript(script, move |result| {
+                        // Only a string is what the page did not make up.
+                        let address = match &result {
+                            Ok(JSValue::String(address)) => Some(address.as_str()),
+                            _ => None,
+                        };
+                        shared.popups.question_answered(&text, address);
                     });
                 }
             }
