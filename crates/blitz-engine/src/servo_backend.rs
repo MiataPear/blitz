@@ -66,6 +66,9 @@ mod live {
     /// The web's default canvas. Pages that set no background count on white behind their black text.
     const PAGE_CANVAS_RGBA: [f64; 4] = [1.0, 1.0, 1.0, 1.0];
 
+    /// How long an item has to keep the keyboard before a key or text goes there. A page often moves
+    /// it a moment after getting it.
+    const KEYBOARD_REST: Duration = Duration::from_millis(50);
     /// How long a page can take over a request before it counts as not ready.
     const PAGE_PATIENCE: Duration = Duration::from_secs(15);
 
@@ -102,6 +105,8 @@ mod live {
         text: String,
         /// Whether the mouse button is down.
         holding: bool,
+        /// When the script gave the item the keyboard.
+        has_keyboard_since: Option<Instant>,
     }
 
     /// What an [`Act`] waits for: an answer from the page script, or a page to have handled input.
@@ -125,6 +130,9 @@ mod live {
         Typed,
         /// The script gives the item keyboard focus.
         Focus,
+        /// The script checks that the item still has the keyboard, again and again for
+        /// [`KEYBOARD_REST`], before a key or text goes there.
+        Ready,
         Key,
         /// The script tells whether the key was for the item.
         Keyed,
@@ -152,6 +160,10 @@ mod live {
         arrivals: RefCell<VecDeque<Arrival>>,
         /// The input that the current [`Act`] waits for.
         awaited_input: Cell<Option<InputEventId>>,
+        /// Mouse buttons let go for actions that failed. Their guards have to last until then.
+        letting_go: RefCell<Vec<(InputEventId, TabId, RequestId)>>,
+        /// Actions whose guard can end now.
+        unguarded: RefCell<Vec<(TabId, RequestId)>>,
     }
 
     impl SharedState {
@@ -167,6 +179,8 @@ mod live {
                 waiting: RefCell::new(Vec::new()),
                 arrivals: RefCell::new(VecDeque::new()),
                 awaited_input: Cell::new(None),
+                letting_go: RefCell::new(Vec::new()),
+                unguarded: RefCell::new(Vec::new()),
             }
         }
 
@@ -209,6 +223,22 @@ mod live {
                 };
                 self.answer(request, answer);
             }
+        }
+
+        /// A page is done with input, or never got it.
+        fn input_handled(&self, event: InputEventId, arrived: bool) {
+            if self.awaited_input.get() == Some(event) {
+                self.awaited_input.set(None);
+                self.arrivals
+                    .borrow_mut()
+                    .push_back(Arrival::Input(arrived));
+            }
+            self.letting_go.borrow_mut().retain(|(up, tab, request)| {
+                if *up == event {
+                    self.unguarded.borrow_mut().push((*tab, *request));
+                }
+                *up != event
+            });
         }
 
         fn is_waiting(&self, request: RequestId) -> bool {
@@ -299,14 +329,8 @@ mod live {
             event: InputEventId,
             result: InputEventResult,
         ) {
-            if self.shared.awaited_input.get() == Some(event) {
-                self.shared.awaited_input.set(None);
-                let arrived = !result.contains(InputEventResult::DispatchFailed);
-                self.shared
-                    .arrivals
-                    .borrow_mut()
-                    .push_back(Arrival::Input(arrived));
-            }
+            let arrived = !result.contains(InputEventResult::DispatchFailed);
+            self.shared.input_handled(event, arrived);
         }
 
         /// `target="_blank"` links and `window.open`.
@@ -669,6 +693,10 @@ mod live {
                     .animating_views
                     .borrow_mut()
                     .remove(&webview.id());
+                self.shared
+                    .letting_go
+                    .borrow_mut()
+                    .retain(|(_, tab, _)| *tab != tab_id);
                 drop(webview);
             }
             self.shared
@@ -783,6 +811,7 @@ mod live {
                 one.since.elapsed() >= PAGE_PATIENCE
             });
             self.go_on();
+            self.end_guards();
         }
 
         fn reclaim_memory(&mut self) {
@@ -829,6 +858,7 @@ mod live {
                 point: (0.0, 0.0),
                 text: String::new(),
                 holding: false,
+                has_keyboard_since: None,
             }));
             self.take_step(first);
         }
@@ -930,10 +960,27 @@ mod live {
                 };
                 let point =
                     DevicePoint::new(far(act.point.0, size.width), far(act.point.1, size.height));
-                webview.notify_input_event(mouse_button(MouseButtonAction::Up, point.into()));
+                let up = mouse_button(MouseButtonAction::Up, point.into());
+                let sent = webview.notify_input_event(up);
+                self.shared
+                    .letting_go
+                    .borrow_mut()
+                    .push((sent, act.tab, act.request));
             } else if act.input().is_none() {
                 // A guard has to outlast input that is still on its way.
-                webview.evaluate_javascript(page::script("release", &json!({})), |_| {});
+                self.shared
+                    .unguarded
+                    .borrow_mut()
+                    .push((act.tab, act.request));
+            }
+        }
+
+        fn end_guards(&self) {
+            for (tab, request) in self.shared.unguarded.take() {
+                if let Some(webview) = self.views.get(&tab) {
+                    let release = page::script("release", &json!({ "act": request.0 }));
+                    webview.evaluate_javascript(release, |_| {});
+                }
             }
         }
     }
@@ -985,16 +1032,20 @@ mod live {
                 _ => "click",
             };
             let point = json!({ "x": self.point.0, "y": self.point.1 });
+            let act = self.request.0;
             match self.step {
                 Step::Target => ("target", json!({ "seen": seen, "action": action })),
                 Step::Aim => (
                     "aim",
+                    json!({ "act": act, "seen": seen, "action": action, "point": point }),
+                ),
+                Step::Pressed => (
+                    "pressed",
                     json!({ "seen": seen, "action": action, "point": point }),
                 ),
-                Step::Pressed => ("pressed", json!({ "seen": seen, "point": point })),
                 Step::Select => (
                     "select",
-                    json!({ "seen": seen, "text": text, "replace": replace }),
+                    json!({ "act": act, "seen": seen, "text": text, "replace": replace }),
                 ),
                 Step::Typed => (
                     "typed",
@@ -1003,7 +1054,8 @@ mod live {
                         "text": text, "replace": replace,
                     }),
                 ),
-                Step::Focus => ("focus", json!({ "seen": seen })),
+                Step::Focus => ("focus", json!({ "act": act, "seen": seen })),
+                Step::Ready => ("ready", json!({ "seen": seen, "action": action })),
                 _ => ("landed", json!({ "document": seen["document"] })),
             }
         }
@@ -1027,16 +1079,29 @@ mod live {
                 Step::Clicked if self.action != PageAction::Click => Some(Step::Select),
                 Step::Select => {
                     self.text = page::typed(&value)?;
-                    Some(Step::Commit)
+                    self.has_keyboard_since = Some(Instant::now());
+                    Some(Step::Ready)
                 }
-                Step::Focus => Some(Step::Key),
+                Step::Focus => {
+                    self.has_keyboard_since = Some(Instant::now());
+                    Some(Step::Ready)
+                }
+                Step::Ready
+                    if self
+                        .has_keyboard_since
+                        .is_none_or(|since| since.elapsed() < KEYBOARD_REST) =>
+                {
+                    Some(Step::Ready)
+                }
+                Step::Ready if matches!(self.action, PageAction::Press(_)) => Some(Step::Key),
+                Step::Ready => Some(Step::Commit),
                 Step::Keyed => Some(Step::KeyUp),
                 _ => None,
             })
         }
 
-        /// What it means that a script has failed. Once the last input got there, only the page saying
-        /// that it went wrong counts: often it can't say more because of that input.
+        /// What it means that a script has failed. After the last input, only the page saying that it
+        /// went wrong counts: often it can't say more because of that input.
         fn after_failure(&self, why: PageFailure) -> Result<Option<Step>, PageFailure> {
             let is_wrong = match self.step {
                 Step::Clicked if self.action != PageAction::Click => true,
@@ -1244,6 +1309,26 @@ mod live {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use servo::InputEventAndId;
+
+        #[test]
+        fn a_guard_ends_once_the_mouse_is_let_go() {
+            let shared = SharedState::new();
+            let let_go = |number| {
+                let up = mouse_button(MouseButtonAction::Up, DevicePoint::new(0.0, 0.0).into());
+                let event = InputEventAndId::from(up).id;
+                let act = (TabId(1), RequestId(number));
+                shared.letting_go.borrow_mut().push((event, act.0, act.1));
+                (event, act)
+            };
+            let (first, second) = (let_go(1), let_go(2));
+            // Servo may not have been able to deliver it. The page can still be there.
+            shared.input_handled(second.0, false);
+            assert_eq!(shared.unguarded.take(), [second.1]);
+            shared.input_handled(first.0, true);
+            assert_eq!(shared.unguarded.take(), [first.1]);
+            assert!(shared.letting_go.borrow().is_empty());
+        }
 
         #[test]
         fn input_that_is_on_its_way_counts_as_done_when_the_page_goes() {

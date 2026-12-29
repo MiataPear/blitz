@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Catcher</title>
+  </head>
+  <body>
+    <input type="password" />
+    <script>
+      const field = document.querySelector("input");
+      const heard = [];
+      addEventListener("focus", () => field.focus());
+      for (const type of ["keydown", "keyup", "input"]) {
+        addEventListener(type, ({ key }) => heard.push(`${type} ${key || field.value}`));
+      }
+      // Tells the page around it what it has heard so far.
+      addEventListener("message", ({ source }) => {
+        source.postMessage(heard.join(", ") || "nothing", "*");
+      });
+    </script>
+  </body>
+</html>

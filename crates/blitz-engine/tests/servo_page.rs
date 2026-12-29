@@ -44,11 +44,10 @@ impl EventLoopWaker for NoWaker {
 
 /// Serve `tests/pages` on a free port of this PC, and give its address.
 fn serve() -> String {
-    // Browsers refuse a few ports, the highest of which is 10080.
-    let listener = (0..1_000)
-        .map(|_| TcpListener::bind("127.0.0.1:0").expect("a free port"))
-        .find(|listener| listener.local_addr().is_ok_and(|at| at.port() > 10_080))
-        .expect("a port browsers take");
+    // Browsers refuse a few ports, the highest of which is 10080. Asking for any port can give those.
+    let listener = (20_000..30_000)
+        .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
+        .expect("a free port");
     let address = format!("http://{}", listener.local_addr().expect("an address"));
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -288,6 +287,9 @@ fn pages_in_servo() {
     secrets_are_never_typed(&mut browser);
     an_item_that_changed_is_left_alone(&mut browser);
     typing_never_lands_elsewhere(&mut browser);
+    another_site_hears_nothing(&mut browser);
+    a_click_that_never_came_is_no_success(&mut browser);
+    a_key_is_guarded_too(&mut browser);
     a_sharp_screen_changes_nothing(&mut browser);
     a_form_too_long_to_show_is_left_alone(&mut browser);
     leaving_a_page_counts_as_done(&mut browser);
@@ -795,6 +797,61 @@ fn typing_never_lands_elsewhere(browser: &mut Browser) {
         browser.act("Loot", type_in("mine", true)),
         PageAnswer::Acted
     );
+}
+
+fn another_site_hears_nothing(browser: &mut Browser) {
+    let mut wrong = Vec::new();
+    for name in [
+        "Slips in a microtask",
+        "Slips in a task",
+        "Slides in a microtask",
+        "Slides in a task",
+    ] {
+        let other = format!("{}/catcher.html", browser.other_site);
+        browser.open(&format!("elsewhere.html?other={other}"));
+        let action = if name.starts_with("Slips") {
+            PageAction::Press(PageKey::Enter)
+        } else {
+            type_in("gold", true)
+        };
+        let answer = browser.act(name, action);
+        browser.click_by_hand("Ask");
+        browser.wait_to_read("Asked 1");
+        let text = browser.read(0).text;
+        let heard = text.split("elsewhere heard ").nth(1).unwrap_or_default();
+        if answer != failed(PageFailure::Changed) || !heard.starts_with("nothing") {
+            wrong.push(format!("{name}: {answer:?}, elsewhere heard {heard}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // The keyboard can be taken back from there.
+    assert_eq!(
+        browser.act("Plain", type_in("mine", true)),
+        PageAnswer::Acted
+    );
+}
+
+fn a_click_that_never_came_is_no_success(browser: &mut Browser) {
+    browser.open("tricky.html");
+    for (name, why) in [
+        ("Spent on mousedown", PageFailure::Changed),
+        ("Spent on mouseup", PageFailure::Changed),
+        // By the button itself, so after the guard has let the event through.
+        ("Spent by itself", PageFailure::Broken),
+        ("Swallowed", PageFailure::Changed),
+    ] {
+        let answer = browser.act(name, PageAction::Click);
+        assert_eq!(answer, failed(why), "{name}");
+    }
+}
+
+fn a_key_is_guarded_too(browser: &mut Browser) {
+    let enter = PageAction::Press(PageKey::Enter);
+    assert_eq!(
+        browser.act("Rename on keydown", enter),
+        failed(PageFailure::Changed)
+    );
+    assert!(browser.read(0).text.contains("Bought 0"));
 }
 
 fn a_sharp_screen_changes_nothing(browser: &mut Browser) {

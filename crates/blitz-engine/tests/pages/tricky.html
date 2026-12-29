@@ -79,6 +79,12 @@
     <p><button class="rename" data-on="mousedown">Rename on mousedown</button></p>
     <p><button class="rename" data-on="mouseup">Rename on mouseup</button></p>
 
+    <p><button class="rename" data-on="keydown">Rename on keydown</button></p>
+    <p><button class="spent" data-on="mousedown">Spent on mousedown</button></p>
+    <p><button class="spent" data-on="mouseup">Spent on mouseup</button></p>
+    <p><button onmousedown="this.disabled = true">Spent by itself</button></p>
+    <p><button id="swallowed">Swallowed</button></p>
+
     <div id="pane">
       <p style="height: 400px">Tall</p>
       <button>In the pane</button>
@@ -122,12 +128,19 @@
         }
         button.replaceWith(other);
       };
-      for (const type of ["mousemove", "pointerdown", "mousedown", "pointerup", "mouseup"]) {
+      // No one else hears of this click.
+      window.addEventListener("click", (event) => {
+        if (event.target.id === "swallowed") event.stopImmediatePropagation();
+      }, true);
+      for (const type of [
+        "mousemove", "pointerdown", "mousedown", "pointerup", "mouseup", "keydown",
+      ]) {
         window.addEventListener(
           type,
           ({ target }) => {
             if (target.dataset?.on !== type) return;
             if (target.className === "swap") swap(target);
+            else if (target.className === "spent") target.disabled = true;
             else target.textContent = "Buy";
           },
           true,

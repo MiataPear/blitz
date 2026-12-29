@@ -814,8 +814,9 @@
 
   // Listens for the next event of each of `types` on every page Blitz can reach here. One that isn't
   // for the item, or comes when the item has changed, is stopped, and so are those after it. The
-  // last of `types`, or a type for the second time, ends it: that is someone else's input.
-  const guard = (state, el, types) => {
+  // last of `types`, or a type for the second time, ends it: that is someone else's input. `act`
+  // names the action it is for.
+  const guard = (state, el, act, types) => {
     unguard(state);
     // A checkbox or radio is switched before anyone hears of the click.
     const switches = (control) =>
@@ -829,14 +830,16 @@
     const before = looksOf(state, el);
     const switched = isSwitch ? looksOf(state, el, switches) : null;
     const isFine = (event) => {
-      if (!isHere(el) || !reaches(event.composedPath()[0], el)) return false;
+      if (!isHere(el) || el.matches(":disabled")) return false;
+      if (!reaches(event.composedPath()[0], el)) return false;
       if (isSwitch && event.type === "click") return looksOf(state, el, switches) === switched;
       return looksOf(state, el) === before;
     };
     const views = rootsIn(documentElement(document))
       .filter((root) => nodeType(root) === 1)
       .map((root) => defaultView(ownerDocument(root)));
-    const watch = { heard: new Set(), bad: false, value: null, end: null };
+    const last = types.at(-1);
+    const watch = { act, last, heard: new Set(), bad: false, value: null, end: null };
     const hear = (event) => {
       if (!event.isTrusted) return;
       if (watch.heard.has(event.type)) return watch.end();
@@ -850,7 +853,7 @@
         event.preventDefault();
         event.stopImmediatePropagation();
       }
-      if (event.type === types.at(-1)) watch.end();
+      if (event.type === last) watch.end();
     };
     watch.end = () => {
       for (const view of views) {
@@ -873,35 +876,40 @@
   // Where to click an item.
   const target = ({ seen, action }) => prepare(seen, action).point;
   // The mouse is there now, and the page may have answered to that.
-  const aim = ({ seen, action, point }) => {
+  const aim = ({ act, seen, action, point }) => {
     const { state, el } = seenItem(seen);
     checkUsable(el, action);
     checkUncovered(el, point);
-    guard(state, el, CLICK);
+    guard(state, el, act, CLICK);
     return {};
   };
   // Whether the mouse went down on the item, and may come up there.
-  const pressed = ({ seen, point }) => {
+  const pressed = ({ seen, action, point }) => {
     const watch = stateOf(seen.document).guard;
     const fine = !watch.bad && watch.heard.has("mousedown");
     // Until the checks are through. It also stops the mouse coming up elsewhere.
     watch.bad = true;
     for (const type of PRESS) watch.heard.add(type);
     if (!fine) stop("Changed");
-    checkUncovered(seenItem(seen).el, point);
+    const { el } = seenItem(seen);
+    checkUsable(el, action);
+    checkUncovered(el, point);
     watch.bad = false;
     return {};
   };
-  // Whether the last input was for the item, as far as anyone can tell.
+  // Whether the last input came, and was for the item. It can go to another site's page, where
+  // nothing can be heard of it.
   const landed = ({ document: page }) => {
     const state = stateOf(page);
     unguard(state);
-    if (state.guard.bad) stop("Changed");
+    const { bad, heard, last } = state.guard;
+    if (bad || !heard.has(last)) stop("Changed");
     return {};
   };
-  // Ends a guard whose input will never come.
-  const release = () => {
-    unguard(window[KEY]);
+  // Ends the guard of an action whose input will never come. A later action may have its own by now.
+  const release = ({ act }) => {
+    const state = window[KEY];
+    if (state && state.guard && state.guard.act === act) unguard(state);
     return {};
   };
 
@@ -915,7 +923,7 @@
     return at === el;
   };
   // Gets a clicked field ready, and gives what to type into it.
-  const select = ({ seen, text, replace }) => {
+  const select = ({ act, seen, text, replace }) => {
     const { state, el } = seenItem(seen);
     checkUsable(el, "type");
     if (!hasFocus(el)) stop("Changed");
@@ -932,9 +940,7 @@
         typed = value + text;
       }
     }
-    // Selecting can run scripts of the page.
-    if (!hasFocus(el)) stop("Changed");
-    guard(state, el, ["beforeinput"]).value = value;
+    guard(state, el, act, ["beforeinput"]).value = value;
     return { text: typed };
   };
   // Whether the text is in the field now.
@@ -951,12 +957,20 @@
     return {};
   };
 
-  const focus = ({ seen }) => {
+  const focus = ({ act, seen }) => {
     const { el } = prepare(seen);
     el.focus();
     if (!hasFocus(el)) stop("Broken");
     // The page may have answered to that.
-    guard(seenItem(seen).state, el, ["keydown"]);
+    guard(seenItem(seen).state, el, act, ["keydown"]);
+    return {};
+  };
+  // The last look before a key or text goes to whatever has the keyboard. The page may have moved it
+  // since, also to another site's page.
+  const ready = ({ seen, action }) => {
+    const { state, el } = seenItem(seen);
+    checkUsable(el, action);
+    if (!hasFocus(el) || state.guard.bad || state.guard.heard.size) stop("Changed");
     return {};
   };
 
@@ -1012,8 +1026,8 @@
   };
 
   const calls = {
-    read, find, locate, target, aim, pressed, landed, release, select, typed, focus, choose, scroll,
-    scrollPage,
+    read, find, locate, target, aim, pressed, landed, release, select, typed, focus, ready, choose,
+    scroll, scrollPage,
   };
   try {
     // A new page has nothing at all for a moment.

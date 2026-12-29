@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Elsewhere</title>
+  </head>
+  <body>
+    <button class="slips" data-by="microtask">Slips in a microtask</button>
+    <button class="slips" data-by="task">Slips in a task</button>
+    <input class="slides" data-by="microtask" aria-label="Slides in a microtask" value="old" />
+    <input class="slides" data-by="task" aria-label="Slides in a task" value="old" />
+    <button id="ask">Ask</button>
+    <input aria-label="Plain" />
+    <p>Asked <span id="asked">0</span>, elsewhere heard <span id="heard"></span></p>
+    <iframe id="other"></iframe>
+    <script>
+      const at = (id) => document.getElementById(id);
+      const other = at("other");
+      // Gives the keyboard to another site's page, just after Blitz has looked.
+      const slip = ({ target }) => {
+        const go = () => other.focus();
+        if (target.dataset.by === "task") setTimeout(go);
+        else queueMicrotask(go);
+      };
+      for (const button of document.querySelectorAll(".slips")) button.onfocus = slip;
+      for (const field of document.querySelectorAll(".slides")) field.onselect = slip;
+      at("ask").onclick = () => other.contentWindow.postMessage("", "*");
+      addEventListener("message", ({ data }) => {
+        at("asked").textContent++;
+        at("heard").textContent = data;
+      });
+      other.src = new URLSearchParams(location.search).get("other");
+    </script>
+  </body>
+</html>
