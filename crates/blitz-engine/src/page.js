@@ -1016,6 +1016,16 @@
     return {};
   };
 
+  // Servo closes a dropdown's list when the press that opens it also gives it the keyboard, so it
+  // gets the keyboard just before the press.
+  const focusDropdown = (point) => {
+    const hit = hitAt(point);
+    if (hit && localName(hit) === "select" && !hit.disabled) {
+      HTMLElement.prototype.focus.call(hit, { preventScroll: true });
+    }
+    return {};
+  };
+
   // Older libraries give arrays and objects a `toJSON` that spoils them, and half a character is
   // not valid JSON.
   const pack = (value) => {
@@ -1028,7 +1038,7 @@
 
   const calls = {
     read, find, locate, target, aim, pressed, landed, release, select, typed, focus, ready, choose,
-    scroll, scrollPage,
+    scroll, scrollPage, focusDropdown,
   };
   // Whether a new page has taken this one's place. `window` is then the new one, and if that is
   // another site's, looking at anything in it throws.

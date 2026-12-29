@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Choices</title>
+    <style>
+      body { margin: 0; height: 3000px; }
+      select { position: absolute; left: 120px; width: 180px; height: 30px; }
+      iframe { position: absolute; left: 400px; top: 700px; width: 300px; height: 200px; }
+    </style>
+  </head>
+  <body>
+    <!-- Far enough down that the page has to scroll to it. -->
+    <select id="toppings" name="toppings" multiple size="1" aria-label="Toppings" style="top: 1000px">
+      <option selected>Basil</option>
+      <optgroup label="Cheese">
+        <option>Brie</option>
+        <option disabled>Feta</option>
+      </optgroup>
+      <option>Olives</option>
+    </select>
+    <select id="many" aria-label="Many" style="top: 1100px"></select>
+    <iframe srcdoc="<style>body{margin:0}</style><select aria-label='Framed' style='margin:40px 0 0 30px;width:150px;height:30px'><option>In</option><option>Out</option></select>"></iframe>
+    <script>
+      const many = document.getElementById("many");
+      for (let i = 0; i < 2100; i++) {
+        many.add(new Option(i === 0 ? "  A   very " + "long ".repeat(500) : "Number " + i));
+      }
+      many.selectedIndex = 2099;
+    </script>
+  </body>
+</html>

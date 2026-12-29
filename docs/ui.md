@@ -24,6 +24,7 @@ monochrome dark palette and driven by `blitz-runtime`.
 - `scene/chats.rs`, `paint/chats.rs` — the saved chats, shown in place of the conversation.
 - `chat.rs`, `state/chat.rs` — the connect form, what the panel asks of the model (`ChatCommand`), and what comes back (`ChatEvent`).
 - `scene/context.rs`, `state/context.rs` — right-click menus: what each one offers, where it opens, and focus while it is open. Shift+F10 and the Menu key open them too.
+- `scene/page_controls.rs`, `state/page_controls.rs` — the list of a web page’s dropdown. Only the choices in view are laid out, as a page decides how many there are.
 - `scene/connect.rs` — layout of the connect form.
 - `voice.rs` — voice input state, its commands, and attachments.
 - `butterfly.rs` — how the ASCII butterfly and the voice waveform move in each state.

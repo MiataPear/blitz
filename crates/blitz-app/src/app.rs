@@ -1,6 +1,7 @@
 //! Window event loop: translates winit events for the interface and the web page, runs what the
 //! interface asks for, and lays it over the page the engine paints.
 
+mod agents;
 mod chat;
 
 use std::error::Error;
@@ -214,10 +215,15 @@ impl App {
 
     /// Pump Servo and refresh chrome / request redraw when page state or frames update.
     fn sync_engine(&mut self) {
-        let sync = self.backend.spin_and_sync();
+        let mut sync = self.backend.spin_and_sync();
         if sync.ui_changed {
+            // First, so that what the page asks for is placed on what is on screen now.
             self.refresh();
-        } else {
+        }
+        if !sync.page.is_empty() {
+            self.page_news(std::mem::take(&mut sync.page));
+            self.refresh();
+        } else if !sync.ui_changed {
             if sync.cursor.is_some() {
                 self.update_cursor();
             }
@@ -265,6 +271,13 @@ impl App {
         let model = &self.backend.model;
         let (width, height) = (size.width as f32 / scale, size.height as f32 / scale);
         self.ui.layout(width, height, model);
+        if self.settle_dropdown() {
+            self.backend.set_page_focused(self.page_owns_keyboard());
+        }
+        let Some(shell) = self.shell.as_mut() else {
+            return;
+        };
+        let model = &self.backend.model;
 
         let ui = &self.ui;
         shell
@@ -414,6 +427,7 @@ impl App {
                 UiCommand::Chat(command) => self.chat_command(command),
                 UiCommand::PickFiles => self.pick_files(),
                 UiCommand::Voice(command) => self.voice_command(command),
+                UiCommand::Page(command) => self.page_command(command),
             }
         }
         self.refresh();
@@ -635,7 +649,10 @@ impl App {
 
     /// Physical pixel coordinates relative to `Scene::page` when the pointer targets a live web page.
     fn page_point(&self) -> Option<(f32, f32)> {
-        if !self.page_is_live() || self.ui.state.open_popover().is_some() {
+        // A dropdown's list opens while the button that asked for it is still down, and the page
+        // must see it come up.
+        let popover = self.ui.state.open_popover().is_some() && !self.page_drag;
+        if !self.page_is_live() || popover {
             return None;
         }
         let (x, y) = self.pointer;
@@ -1227,6 +1244,9 @@ impl ApplicationHandler<UserEvent> for App {
         self.play_demo();
         if self.stale {
             self.refresh();
+        }
+        if self.backend.has_page_news() {
+            self.sync_engine();
         }
         let mut wake = self.next_minute;
         #[cfg(feature = "capture")]

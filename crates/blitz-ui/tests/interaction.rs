@@ -3,15 +3,17 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use blitz_runtime::blitz_core::page::{Choice, ControlId};
 use blitz_runtime::blitz_core::{TabId, TabState};
 use blitz_runtime::blitz_storage::{Bookmark, Chat};
 use blitz_runtime::{BrowserCommand, TabSnapshot};
+use blitz_ui::geometry::Rect;
 use blitz_ui::{
     Agent, AgentCommand, AgentEvent, AiNotice, AiQuote, AiStatus, Approval, Artwork, ChatCommand,
     ChatEvent, ConnectRequest, ConnectStatus, ContextMenu, CursorStyle, EXPENSES_URL, ExpensesPage,
-    Key, MIN_WINDOW, Message, ModelInfo, Modifiers, NEW_TAB_URL, PopoverKind, StepState, Target,
-    TaskFile, TaskStatus, Ui, UiCommand, UiModel, VoiceCommand, WindowCommand, access_tree,
-    target_for_node,
+    Key, MIN_WINDOW, Message, ModelInfo, Modifiers, NEW_TAB_URL, PageCommand, PageDropdown,
+    PopoverKind, StepState, Target, TaskFile, TaskStatus, Ui, UiCommand, UiModel, VoiceCommand,
+    WindowCommand, access_tree, target_for_node,
 };
 use femtovg::Canvas;
 use femtovg::renderer::Void;
@@ -2154,4 +2156,247 @@ fn only_real_pages_leave_the_page_area_to_the_engine() {
     app.model.expenses = Some(ExpensesPage::default());
     app.layout();
     assert!(!app.ui.scene().shows_web_page());
+}
+
+fn choice(id: usize, label: &str) -> Choice {
+    Choice {
+        id,
+        label: label.to_string(),
+        group: None,
+        enabled: true,
+    }
+}
+
+fn countries() -> Vec<Choice> {
+    ["France", "Japan", "Peru"]
+        .into_iter()
+        .enumerate()
+        .map(|(id, label)| choice(id, label))
+        .collect()
+}
+
+const FIELD: Rect = Rect::new(400.0, 300.0, 240.0, 28.0);
+
+impl Harness {
+    /// A page raises a dropdown, as the app would report it.
+    fn open_dropdown(&mut self, choices: Vec<Choice>, chosen: &[usize], several: bool) {
+        self.model.dropdown = Some(PageDropdown {
+            id: ControlId(7),
+            at: FIELD,
+            choices,
+            chosen: chosen.to_vec(),
+            several,
+        });
+        self.ui.open_dropdown(&self.model, self.now);
+        self.layout();
+    }
+
+    fn dropdown_is_open(&self) -> bool {
+        self.ui.state.open_popover() == Some(PopoverKind::PageDropdown)
+    }
+
+    fn focused_label(&self) -> String {
+        let target = self.ui.focused().expect("something is focused");
+        let region = self.ui.scene().region(target).expect("on screen");
+        region.label.clone()
+    }
+
+    fn row(&self, label: &str) -> Target {
+        let regions = &self.ui.scene().regions;
+        let region = regions.iter().find(|region| region.label == label);
+        region.and_then(|r| r.target).expect("a row")
+    }
+}
+
+fn chose(chosen: Option<&[usize]>) -> Vec<UiCommand> {
+    vec![UiCommand::Page(PageCommand::Choose {
+        id: ControlId(7),
+        chosen: chosen.map(<[usize]>::to_vec),
+    })]
+}
+
+#[test]
+fn a_page_dropdown_opens_at_its_field_with_the_current_choice_focused() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    app.open_dropdown(countries(), &[1], false);
+    assert!(app.dropdown_is_open());
+    let popover = app.ui.scene().popover.as_ref().expect("the list");
+    assert_eq!((popover.rect.x, popover.rect.y), (FIELD.x, FIELD.bottom()));
+    assert!(popover.rect.w >= FIELD.w);
+    assert_eq!(app.focused_label(), "Japan");
+
+    let tree = access_tree(&app.ui, &app.model, 1.0);
+    let list = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == accesskit::Role::ListBox)
+        .expect("a list for screen readers");
+    assert_eq!(list.1.children().len(), 3);
+}
+
+#[test]
+fn arrows_and_enter_choose_and_escape_keeps_the_value() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    app.open_dropdown(countries(), &[0], false);
+    assert!(app.key(Key::Down, PLAIN).is_empty());
+    assert_eq!(app.key(Key::Enter, PLAIN), chose(Some(&[1])));
+    assert!(!app.dropdown_is_open());
+    assert_eq!(app.ui.focused(), None, "the page gets the keyboard back");
+
+    app.open_dropdown(countries(), &[0], false);
+    app.key(Key::Down, PLAIN);
+    assert_eq!(app.key(Key::Escape, PLAIN), chose(None));
+    assert!(!app.dropdown_is_open());
+    assert_eq!(app.ui.focused(), None);
+
+    app.open_dropdown(countries(), &[0], false);
+    let peru = app.row("Peru");
+    assert_eq!(app.click(peru), chose(Some(&[2])));
+
+    app.open_dropdown(countries(), &[0], false);
+    assert_eq!(app.click_at(100.0, 600.0), chose(None), "a click outside");
+}
+
+#[test]
+fn disabled_choices_and_group_names_can_not_be_chosen() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    let mut choices = countries();
+    choices[0].enabled = false;
+    choices[2].enabled = false;
+    choices.push(choice(3, "Kenya"));
+    choices.push(choice(4, "Chad"));
+    choices[3].group = Some("Africa".to_string());
+    choices[4].group = Some("Africa".to_string());
+    choices[4].enabled = false;
+    app.open_dropdown(choices, &[1], false);
+
+    let labels: Vec<String> = app
+        .ui
+        .scene()
+        .regions
+        .iter()
+        .filter(|r| matches!(r.target, Some(Target::Row(_))))
+        .map(|r| r.label.clone())
+        .collect();
+    assert_eq!(labels, ["France", "Japan", "Peru", "Kenya", "Chad"]);
+    let france = app.row("France");
+    assert!(app.click(france).is_empty());
+    assert!(app.dropdown_is_open());
+
+    app.key(Key::Down, PLAIN);
+    assert_eq!(app.focused_label(), "Kenya", "Peru is skipped");
+    app.key(Key::Down, PLAIN);
+    assert_eq!(app.focused_label(), "Kenya");
+    app.key(Key::Up, PLAIN);
+    app.key(Key::Up, PLAIN);
+    assert_eq!(app.focused_label(), "Japan");
+    app.key(Key::End, PLAIN);
+    assert_eq!(app.focused_label(), "Kenya");
+    app.key(Key::Home, PLAIN);
+    assert_eq!(app.focused_label(), "Japan");
+}
+
+#[test]
+fn a_long_dropdown_scrolls_and_stays_in_the_window() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    let choices: Vec<Choice> = (0..300)
+        .map(|i| choice(i, &format!("Choice {i}")))
+        .collect();
+    let fits = |app: &Harness| {
+        let popover = app.ui.scene().popover.as_ref().expect("the list");
+        let rect = popover.rect;
+        assert!(rect.y >= 0.0 && rect.bottom() <= SIZE.1, "{rect:?}");
+        assert!(popover.rows.len() <= 10, "only what shows is laid out");
+        for row in &popover.rows {
+            assert!(row.rect.y >= rect.y && row.rect.bottom() <= rect.bottom());
+        }
+    };
+    app.open_dropdown(choices.clone(), &[0], false);
+    fits(&app);
+    app.key(Key::End, PLAIN);
+    fits(&app);
+    assert_eq!(app.focused_label(), "Choice 299");
+    app.key(Key::PageUp, PLAIN);
+    fits(&app);
+    assert_ne!(app.focused_label(), "Choice 299");
+    app.key(Key::Home, PLAIN);
+    assert_eq!(app.focused_label(), "Choice 0");
+    for _ in 0..15 {
+        app.key(Key::Down, PLAIN);
+    }
+    assert_eq!(app.focused_label(), "Choice 15");
+    assert_eq!(app.key(Key::Enter, PLAIN), chose(Some(&[15])));
+
+    // The current choice is in view from the start, and the wheel reaches the rest.
+    app.open_dropdown(choices, &[200], false);
+    assert_eq!(app.focused_label(), "Choice 200");
+    let center = app.ui.scene().popover.as_ref().expect("the list").rect;
+    let (x, y) = center.center();
+    app.ui.pointer_moved(x, y, app.now);
+    assert!(app.ui.scroll(100_000.0));
+    app.layout();
+    fits(&app);
+    let last = app.row("Choice 299");
+    assert_eq!(app.click(last), chose(Some(&[299])));
+}
+
+#[test]
+fn choosing_several_stays_open_until_closed() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    app.open_dropdown(countries(), &[0], true);
+    let japan = app.row("Japan");
+    assert!(app.click(japan).is_empty());
+    assert!(app.dropdown_is_open());
+    let france = app.row("France");
+    assert!(app.click(france).is_empty());
+    app.key(Key::Down, PLAIN);
+    app.key(Key::Down, PLAIN);
+    assert!(app.key(Key::Space, PLAIN).is_empty());
+    let checked: Vec<Option<bool>> = app
+        .ui
+        .scene()
+        .popover
+        .iter()
+        .flat_map(|p| p.rows.iter().map(|row| row.checkbox))
+        .collect();
+    assert_eq!(checked, [Some(false), Some(true), Some(true)]);
+    assert_eq!(app.click_at(100.0, 600.0), chose(Some(&[1, 2])));
+    assert!(!app.dropdown_is_open());
+
+    app.open_dropdown(countries(), &[0], true);
+    app.key(Key::Down, PLAIN);
+    app.key(Key::Space, PLAIN);
+    assert_eq!(app.key(Key::Enter, PLAIN), chose(Some(&[0, 1])));
+
+    app.open_dropdown(countries(), &[0], true);
+    app.key(Key::Space, PLAIN);
+    assert_eq!(app.key(Key::Escape, PLAIN), chose(None));
+}
+
+#[test]
+fn a_dropdown_closes_when_what_it_was_for_goes() {
+    let mut app = Harness::new(&["https://servo.org/", "https://rust-lang.org/"]);
+    // The page takes its field away.
+    app.open_dropdown(countries(), &[0], false);
+    app.model.dropdown = None;
+    app.layout();
+    assert!(!app.dropdown_is_open());
+    assert_eq!(app.ui.focused(), None);
+
+    // Another tab is shown.
+    app.open_dropdown(countries(), &[0], false);
+    app.model.active_tab = Some(TabId(2));
+    app.layout();
+    assert!(!app.dropdown_is_open());
+
+    // The page moves under it.
+    app.open_dropdown(countries(), &[0], false);
+    app.model.show_bookmarks_bar = false;
+    app.layout();
+    assert!(!app.dropdown_is_open());
+
+    // Another popover takes its place.
+    app.open_dropdown(countries(), &[0], true);
+    app.click(Target::Menu);
+    assert_eq!(app.ui.state.open_popover(), Some(PopoverKind::Menu));
 }

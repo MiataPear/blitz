@@ -1,12 +1,14 @@
 //! Read-only data the chrome draws, assembled by the app from the backend each time it changes.
 
 use blitz_runtime::blitz_config::SearchEngine;
+use blitz_runtime::blitz_core::page::{Choice, ControlId};
 use blitz_runtime::blitz_core::{TabId, TabState};
 use blitz_runtime::blitz_storage::{Bookmark, Chat, HistoryEntry};
 use blitz_runtime::{BrowserSnapshot, TabSnapshot};
 
 use crate::chat::ModelInfo;
 use crate::expenses::ExpensesPage;
+use crate::geometry::Rect;
 use crate::icons::Icon;
 
 /// URL of the native start page. The backend treats `about:` URLs as opaque, so it round-trips.
@@ -46,6 +48,19 @@ pub struct DownloadItem {
 pub struct PageError {
     pub host: String,
     pub detail: String,
+}
+
+/// A page's dropdown that is waiting for a choice. See [`crate::Ui::open_dropdown`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageDropdown {
+    pub id: ControlId,
+    /// Where its field is, in window coordinates.
+    pub at: Rect,
+    pub choices: Vec<Choice>,
+    /// The [`Choice::id`]s that are chosen now.
+    pub chosen: Vec<usize>,
+    /// Whether several can be chosen at once.
+    pub several: bool,
 }
 
 /// Platform layout for custom borderless window buttons.
@@ -92,6 +107,8 @@ pub struct UiModel {
     pub maximized: bool,
     /// Contents of the sample page, when there is one.
     pub expenses: Option<ExpensesPage>,
+    /// The page's dropdown that Blitz is showing, if any.
+    pub dropdown: Option<PageDropdown>,
     pub window_controls: WindowControlsStyle,
     /// `true` once the engine draws the page area itself.
     pub engine_paints_page: bool,

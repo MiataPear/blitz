@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use blitz_core::TabId;
 use blitz_core::page::{
-    HeldId, HeldWhat, Item, ItemKind, ItemRef, PageAction, PageAnswer, PageFailure, PageKey,
-    PageNews, PageReading, PageRect, PageRequest, RequestId, Seen, Submits,
+    Choice, ControlId, HeldId, HeldWhat, Item, ItemKind, ItemRef, PageAction, PageAnswer,
+    PageFailure, PageKey, PageNews, PageReading, PageRect, PageRequest, RequestId, Seen, Submits,
 };
 use blitz_engine::servo::{
     DevicePoint, EventLoopWaker, InputEvent, MouseButton, MouseButtonAction, MouseButtonEvent,
@@ -451,6 +451,9 @@ fn pages_in_servo() {
     a_new_tab_is_guarded_from_its_first_page(&mut browser);
     closing_a_tab_refuses_what_is_held(&mut browser);
     a_tab_that_is_not_guarded_holds_nothing(&mut browser);
+    dropdowns_are_reported_and_answered(&mut browser);
+    a_dropdown_is_reported_where_it_is(&mut browser);
+    a_dropdown_goes_with_its_page(&mut browser);
     closing_the_browser_refuses_what_is_held(browser);
 }
 
@@ -1461,6 +1464,178 @@ fn a_tab_that_is_not_guarded_holds_nothing(browser: &mut Browser) {
     browser.stay_quiet();
     assert_eq!(browser.asked("/sent").len(), 1);
     assert!(browser.held.is_empty(), "{:?}", browser.held);
+}
+
+struct Dropdown {
+    id: ControlId,
+    at: PageRect,
+    choices: Vec<Choice>,
+    chosen: Vec<usize>,
+    several: bool,
+}
+
+impl Browser {
+    /// Click an item by hand, on a screen with `scale` device pixels to each logical one.
+    fn press(&mut self, name: &str, scale: f32) -> (PageRect, Dropdown) {
+        let at = named(&self.read(0).items, name).at;
+        let rect = self.locate(at).1;
+        let point = DevicePoint::new(
+            (rect.x + rect.w / 2.0) * scale,
+            (rect.y + rect.h / 2.0) * scale,
+        );
+        for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+            let event = MouseButtonEvent::new(action, MouseButton::Primary, point.into());
+            self.engine.send_input_event(InputEvent::MouseButton(event));
+        }
+        (rect, self.next_dropdown())
+    }
+
+    fn next_dropdown(&mut self) -> Dropdown {
+        self.wait("a dropdown", |event| match event {
+            EngineEvent::Page(PageNews::Dropdown {
+                tab: TAB,
+                id,
+                at,
+                choices,
+                chosen,
+                several,
+            }) => Some(Dropdown {
+                id: *id,
+                at: at.clone(),
+                choices: choices.clone(),
+                chosen: chosen.clone(),
+                several: *several,
+            }),
+            _ => None,
+        })
+    }
+
+    fn wait_until_gone(&mut self, id: ControlId) {
+        self.wait("the dropdown to go", |event| {
+            let gone = EngineEvent::Page(PageNews::ControlGone { tab: TAB, id });
+            (*event == gone).then_some(())
+        });
+    }
+
+    fn expect_value(&mut self, name: &str, wanted: &str) {
+        let started = Instant::now();
+        while self.value(name) != wanted {
+            assert!(started.elapsed() < PATIENCE, "{name} is not {wanted}");
+            self.spin();
+        }
+    }
+}
+
+fn assert_close(one: &PageRect, other: &PageRect) {
+    let off = [
+        one.x - other.x,
+        one.y - other.y,
+        one.w - other.w,
+        one.h - other.h,
+    ];
+    assert!(off.iter().all(|by| by.abs() <= 1.5), "{one:?} {other:?}");
+}
+
+fn dropdowns_are_reported_and_answered(browser: &mut Browser) {
+    browser.engine.set_active_tab(Some(TAB));
+    browser.open("form.html");
+    let (rect, first) = browser.press("Country", 1.0);
+    assert_close(&first.at, &rect);
+    let labels: Vec<&str> = first.choices.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, ["France", "Japan", "Peru"]);
+    assert_eq!((first.chosen.as_slice(), first.several), (&[0][..], false));
+    // It stays open while Blitz takes the keyboard, as for its own list, and the page gets the
+    // keyboard back right after the answer.
+    browser.engine.set_active_focused(false);
+    let events = browser.spin_for(QUIET);
+    let gone =
+        |event: &EngineEvent| matches!(event, EngineEvent::Page(PageNews::ControlGone { .. }));
+    assert!(!events.iter().any(gone), "{events:?}");
+
+    browser.engine.answer_dropdown(first.id, Some(vec![2]));
+    browser.engine.set_active_focused(true);
+    browser.expect_value("Country", "Peru");
+    // Once only.
+    browser.engine.answer_dropdown(first.id, Some(vec![1]));
+    browser.stay_quiet();
+    assert_eq!(browser.value("Country"), "Peru");
+
+    // Nothing, a choice that isn't there, and no choice at all keep the value.
+    for answer in [None, Some(vec![9]), Some(Vec::new())] {
+        let (_, next) = browser.press("Country", 1.0);
+        assert_ne!(next.id, first.id);
+        assert_eq!(next.chosen, [2]);
+        browser.engine.answer_dropdown(next.id, answer);
+        browser.stay_quiet();
+        assert_eq!(browser.value("Country"), "Peru");
+    }
+}
+
+fn a_dropdown_is_reported_where_it_is(browser: &mut Browser) {
+    for scale in [1.0, 2.0] {
+        browser.engine.set_scale_factor(scale);
+        browser.open("choices.html");
+        // Finding the item scrolls the page to it.
+        let (rect, list) = browser.press("Toppings", scale);
+        assert_close(&list.at, &rect);
+        let choice = |id, label: &str, group: Option<&str>, enabled| Choice {
+            id,
+            label: label.to_string(),
+            group: group.map(str::to_string),
+            enabled,
+        };
+        assert_eq!(
+            list.choices,
+            [
+                choice(0, "Basil", None, true),
+                choice(1, "Brie", Some("Cheese"), true),
+                choice(2, "Feta", Some("Cheese"), false),
+                choice(3, "Olives", None, true),
+            ]
+        );
+        assert_eq!((list.chosen.as_slice(), list.several), (&[0][..], true));
+        browser.engine.answer_dropdown(list.id, Some(vec![1, 3]));
+        browser.stay_quiet();
+        let (_, again) = browser.press("Toppings", scale);
+        assert_eq!(again.chosen, [1, 3]);
+        browser.engine.answer_dropdown(again.id, None);
+
+        let (rect, framed) = browser.press("Framed", scale);
+        assert_close(&framed.at, &rect);
+        browser.engine.answer_dropdown(framed.id, None);
+    }
+    browser.engine.set_scale_factor(1.0);
+
+    // A page decides how much there is to show, so it is cut short.
+    let (_, many) = browser.press("Many", 1.0);
+    assert_eq!(many.choices.len(), 2000);
+    assert_eq!(many.choices[0].label.chars().count(), 200);
+    assert!(many.choices[0].label.starts_with("A very long "));
+    assert_eq!(many.chosen, [0usize; 0], "the current one is not shown");
+    browser.engine.answer_dropdown(many.id, None);
+    browser.stay_quiet();
+    let (_, after) = browser.press("Many", 1.0);
+    assert_eq!(after.chosen, [0usize; 0]);
+    browser.engine.answer_dropdown(after.id, Some(vec![5]));
+    browser.expect_value("Many", "Number 5");
+}
+
+fn a_dropdown_goes_with_its_page(browser: &mut Browser) {
+    browser.open("form.html");
+    let (_, list) = browser.press("Country", 1.0);
+    let url = format!("{}/choices.html", browser.site);
+    browser.engine.navigate(TAB, &url).expect("a navigation");
+    browser.wait_until_gone(list.id);
+    browser.engine.answer_dropdown(list.id, Some(vec![1]));
+
+    browser.open("form.html");
+    let (_, list) = browser.press("Country", 1.0);
+    browser.engine.destroy_webview(TAB);
+    browser.wait_until_gone(list.id);
+    browser.engine.answer_dropdown(list.id, Some(vec![1]));
+    browser.stay_quiet();
+    browser.open("form.html");
+    assert_eq!(browser.value("Country"), "France");
 }
 
 fn closing_the_browser_refuses_what_is_held(mut browser: Browser) {

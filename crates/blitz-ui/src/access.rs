@@ -40,11 +40,11 @@ pub fn target_for_node(ui: &Ui, id: NodeId) -> Option<Target> {
 pub fn access_tree(ui: &Ui, model: &UiModel, scale: f64) -> TreeUpdate {
     let mut nodes = Vec::new();
     let mut children = Vec::new();
-    // A right-click menu is on top, so everything after it is one of its rows.
+    // A right-click menu or a dropdown's list is on top, so everything after it is one of its rows.
     let mut menu: Option<(&Region, Vec<NodeId>)> = None;
     for region in &ui.scene().regions {
         let Some(target) = region.target else {
-            if region.role == Role::Menu {
+            if matches!(region.role, Role::Menu | Role::ListBox) {
                 menu = Some((region, Vec::new()));
             }
             continue;
@@ -66,7 +66,7 @@ pub fn access_tree(ui: &Ui, model: &UiModel, scale: f64) -> TreeUpdate {
         nodes.push((id, describe(ui, region, target, scale)));
     }
     if let Some((region, rows)) = menu {
-        let mut node = Node::new(Role::Menu);
+        let mut node = Node::new(region.role);
         node.set_label(region.label.clone());
         node.set_bounds(bounds(region.rect, scale));
         node.set_children(rows);

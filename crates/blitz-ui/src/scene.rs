@@ -8,6 +8,7 @@ mod chats;
 mod connect;
 mod context;
 mod expenses;
+pub(crate) mod page_controls;
 
 use accesskit::Role;
 use blitz_runtime::BrowserCommand;
@@ -192,6 +193,10 @@ pub enum RowAction {
     Edit(Target, FieldAction),
     EditStartPage,
     ToggleMotion,
+    /// A choice of a page's dropdown, by its place in [`PageDropdown::choices`].
+    ///
+    /// [`PageDropdown::choices`]: crate::model::PageDropdown::choices
+    Choice(usize),
 }
 
 /// One row of a list popover or section header/separator.
@@ -1204,6 +1209,11 @@ impl Scene {
                 .map_or((width / 2.0, below_toolbar), |r| r.rect.center())
         };
 
+        if kind == PopoverKind::PageDropdown {
+            self.place_dropdown(model, state, text);
+            return;
+        }
+
         // Ad blocker panel (special card layout with header & toggle switch).
         if kind == PopoverKind::Shield {
             let w = 364.0;
@@ -1344,6 +1354,7 @@ impl Scene {
             PopoverKind::Assistant => self.region(Target::AiMenu).map(|r| r.rect),
             PopoverKind::Shield => self.region(Target::Shield).map(|r| r.rect),
             PopoverKind::Context(_) => Some(state.menu_anchor),
+            PopoverKind::PageDropdown => None,
         }
         .unwrap_or_else(|| Rect::new(width - 45.0, below_toolbar, 44.0, 44.0));
 
@@ -1458,10 +1469,10 @@ impl Scene {
         self.regions.push(Region {
             target: None,
             rect: view.rect,
-            role: if matches!(view.kind, PopoverKind::Context(_)) {
-                Role::Menu
-            } else {
-                Role::Dialog
+            role: match view.kind {
+                PopoverKind::Context(_) => Role::Menu,
+                PopoverKind::PageDropdown => Role::ListBox,
+                _ => Role::Dialog,
             },
             label: view.title.clone(),
             enabled: true,
@@ -1512,7 +1523,8 @@ fn popover_spec(
         )
     };
     match kind {
-        PopoverKind::Shield | PopoverKind::Downloads => PopoverSpec {
+        // These three are laid out on their own.
+        PopoverKind::Shield | PopoverKind::Downloads | PopoverKind::PageDropdown => PopoverSpec {
             has_header: true,
             title: String::new(),
             subtitle: "",

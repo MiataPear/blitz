@@ -2,6 +2,7 @@
 
 mod chat;
 mod context;
+mod page_controls;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_config::SearchEngine;
 use blitz_runtime::blitz_core::TabId;
+use blitz_runtime::blitz_core::page::ControlId;
 
 use crate::agent::{AgentCommand, AgentEvent, StepState, Task, TaskStatus};
 use crate::butterfly::{self, Mood};
@@ -43,6 +45,8 @@ pub enum PopoverKind {
     Assistant,
     /// A right-click menu.
     Context(ContextMenu),
+    /// The list of a page's dropdown.
+    PageDropdown,
 }
 
 /// Window operations the app performs on the UI's behalf.
@@ -76,6 +80,18 @@ pub enum UiCommand {
     /// Open the system file picker and pass the result to [`Ui::attach`].
     PickFiles,
     SetSearchEngine(SearchEngine),
+    /// Something a page is waiting for.
+    Page(PageCommand),
+}
+
+/// Answers to what a page asks of the person.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageCommand {
+    /// The choice for [`UiModel::dropdown`]; `None` keeps its value.
+    Choose {
+        id: ControlId,
+        chosen: Option<Vec<usize>>,
+    },
 }
 
 /// Keys the interface understands. Text arrives separately through [`Ui::text_input`].
@@ -221,6 +237,7 @@ pub struct UiState {
     pub(crate) address_active: bool,
     pub(crate) search_active: bool,
     pub(crate) popover: Option<PopoverKind>,
+    pub(crate) dropdown: Option<page_controls::DropdownList>,
     /// What the right-click menu opens next to: the pointer, or the focused control.
     pub(crate) menu_anchor: Rect,
     /// The clipboard has text. The app checks when a text field's menu opens.
@@ -259,6 +276,7 @@ impl Default for UiState {
             address_active: false,
             search_active: false,
             popover: None,
+            dropdown: None,
             menu_anchor: Rect::default(),
             can_paste: true,
         }
@@ -571,6 +589,11 @@ impl Ui {
         );
 
         self.scene = Scene::build(width, height, model, &self.state, &mut self.text);
+        // Known only now, as it is the new frame that says where the page is.
+        if self.dropdown_is_stale(model) {
+            self.close_popover(now);
+            self.scene = Scene::build(width, height, model, &self.state, &mut self.text);
+        }
         if let Some(ContextMenu::Field(field)) = self.context_menu()
             && self
                 .scene
@@ -932,8 +955,13 @@ impl Ui {
             .popover
             .as_ref()
             .is_some_and(|p| p.rect.contains(x, y));
+        let mut commands = Vec::new();
         if self.state.popover.is_some() && !inside && target.is_none_or(|t| !opens_popover(t)) {
-            self.close_popover(now);
+            match self.press_outside_dropdown(now) {
+                // Pressing another control is no way of saying yes to what was ticked.
+                Some(answer) if region.is_none() => commands = answer,
+                _ => self.close_popover(now),
+            }
         }
 
         if let Some(field) = target.filter(|t| t.is_field()) {
@@ -955,19 +983,19 @@ impl Ui {
                 _ => field_mut.select_all(),
             }
             self.selecting = clicks == 1;
-            return Vec::new();
+            return commands;
         }
 
         if region.is_none() {
             self.blur();
             if self.scene.title_bar.contains(x, y) {
-                return vec![UiCommand::Window(if clicks == 2 {
+                commands.push(UiCommand::Window(if clicks == 2 {
                     WindowCommand::ToggleMaximize
                 } else {
                     WindowCommand::Drag
-                })];
+                }));
             }
-            return Vec::new();
+            return commands;
         }
 
         if let Some(target) = target {
@@ -976,10 +1004,10 @@ impl Ui {
             self.press.go(motion::PRESS_SCALE, press, Easing::Out, now);
             // Tabs switch on press, which feels faster than waiting for the release.
             if let Target::Tab(_) = target {
-                return self.activate(target, model, now);
+                commands.extend(self.activate(target, model, now));
             }
         }
-        Vec::new()
+        commands
     }
 
     /// Release the primary button, activating the control if it is still under the pointer.
@@ -1182,6 +1210,9 @@ impl Ui {
         }
         if let Some(commands) = self.shortcut(key, mods, model, now) {
             self.close_context_menu(now);
+            return commands;
+        }
+        if let Some(commands) = self.dropdown_key(key, model, now) {
             return commands;
         }
         if self.context_menu().is_none()
@@ -1889,6 +1920,7 @@ impl Ui {
             }
             RowAction::EditStartPage => return self.activate(Target::EditStartPage, model, now),
             RowAction::ToggleMotion => return self.activate(Target::ToggleMotion, model, now),
+            RowAction::Choice(index) => return self.choose(index, model, now),
         }
         Vec::new()
     }
@@ -1937,6 +1969,7 @@ impl Ui {
     /// Open a popover, replacing any other one.
     pub fn open_popover(&mut self, kind: PopoverKind, now: Instant) {
         self.leave_context_menu();
+        self.leave_dropdown();
         self.closing = None;
         self.tooltip_target = None;
         self.scene.tooltip = None;
@@ -1948,6 +1981,7 @@ impl Ui {
 
     fn close_popover(&mut self, now: Instant) {
         self.leave_context_menu();
+        self.leave_dropdown();
         if self.state.popover.take().is_some() {
             let duration = self.fade_duration(motion::EXIT);
             self.closing = self.scene.popover.take().filter(|_| !duration.is_zero());
@@ -2188,6 +2222,9 @@ impl Ui {
     }
 
     fn scroll_under_pointer(&mut self, delta: f32) -> bool {
+        if self.scroll_dropdown(delta) {
+            return true;
+        }
         let (x, y) = self.pointer;
         let Some(ai) = &self.scene.ai else {
             return false;

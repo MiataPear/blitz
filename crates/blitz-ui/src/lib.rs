@@ -39,12 +39,13 @@ pub use chat::{ChatCommand, ChatEvent, ConnectForm, ConnectRequest, ConnectStatu
 pub use cursor::{PageCursor, TRAVEL};
 pub use expenses::{EXPENSES_URL, ExpensesPage};
 pub use model::{
-    DownloadItem, DownloadState, NEW_TAB_URL, PageError, Protection, UiModel, WindowControlsStyle,
+    DownloadItem, DownloadState, NEW_TAB_URL, PageDropdown, PageError, Protection, UiModel,
+    WindowControlsStyle,
 };
 pub use paint::Artwork;
 pub use scene::{ContextMenu, FieldAction, MIN_WINDOW, Target};
 pub use state::{
-    AiNotice, AiQuote, AiStatus, Key, Message, Modifiers, PopoverKind, Ui, UiCommand, UiState,
-    WindowCommand,
+    AiNotice, AiQuote, AiStatus, Key, Message, Modifiers, PageCommand, PopoverKind, Ui, UiCommand,
+    UiState, WindowCommand,
 };
 pub use voice::{Attachment, VoiceCommand, VoiceInput, VoicePhase};

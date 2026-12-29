@@ -7,7 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use blitz_assistant::{Details, Turn};
 use blitz_runtime::blitz_config::{AssistantConfig, BlitzConfig, SearchEngine};
-use blitz_runtime::blitz_engine::{EngineConfig, MockEngine};
+use blitz_runtime::blitz_core::TabId;
+use blitz_runtime::blitz_core::page::{
+    ControlId, DialogAnswer, HeldId, PageNews, PageRequest, RequestId,
+};
+use blitz_runtime::blitz_engine::{EngineConfig, MockEngine, WebEngine};
 #[cfg(feature = "servo-backend")]
 use blitz_runtime::blitz_engine::{
     PageCursor, ServoEngine,
@@ -35,6 +39,8 @@ pub struct Backend {
     controller: Option<EngineController>,
     config: BlitzConfig,
     config_path: Option<PathBuf>,
+    /// News from pages that arrived while a command ran, for the next [`Self::spin_and_sync`].
+    unread: Vec<PageNews>,
     pub model: UiModel,
 }
 
@@ -87,6 +93,7 @@ impl Backend {
             ))),
             config,
             config_path,
+            unread: Vec::new(),
         };
         backend.refresh();
         backend.list_chats();
@@ -170,7 +177,7 @@ impl Backend {
                 | BrowserCommand::SetPinned { .. }
         );
         self.run(command);
-        let _ = self.spin_and_sync();
+        self.unread = self.spin_and_sync().page;
         if saves_session {
             // Saved as tabs change, so a crash does not lose them.
             self.run(BrowserCommand::SaveSession);
@@ -188,7 +195,10 @@ impl Backend {
             None => return EngineSync::default(),
         };
         match result {
-            Ok(sync) => {
+            Ok(mut sync) => {
+                let mut page = std::mem::take(&mut self.unread);
+                page.append(&mut sync.page);
+                sync.page = page;
                 if sync.ui_changed {
                     self.refresh();
                 }
@@ -198,6 +208,58 @@ impl Backend {
                 eprintln!("blitz: engine sync error: {error}");
                 EngineSync::default()
             }
+        }
+    }
+
+    /// Whether pages have said something that nobody has heard yet.
+    pub fn has_page_news(&self) -> bool {
+        !self.unread.is_empty()
+    }
+
+    fn engine_mut(&mut self) -> Option<&mut dyn WebEngine> {
+        match self.controller.as_mut()? {
+            EngineController::Mock(ctrl) => Some(ctrl.engine_mut()),
+            #[cfg(feature = "servo-backend")]
+            EngineController::Servo(ctrl) => Some(ctrl.engine_mut()),
+        }
+    }
+
+    /// See [`WebEngine::page_request`].
+    #[allow(dead_code)] // Agents will ask.
+    pub fn page_request(&mut self, tab: TabId, request: RequestId, what: PageRequest) {
+        if let Some(engine) = self.engine_mut() {
+            engine.page_request(tab, request, what);
+        }
+    }
+
+    /// See [`WebEngine::set_guarded`].
+    #[allow(dead_code)] // Agents will ask.
+    pub fn set_guarded(&mut self, tab: TabId, guarded: bool) {
+        if let Some(engine) = self.engine_mut() {
+            engine.set_guarded(tab, guarded);
+        }
+    }
+
+    /// See [`WebEngine::answer_held`].
+    #[allow(dead_code)] // Agents will answer.
+    pub fn answer_held(&mut self, id: HeldId, allow: bool) {
+        if let Some(engine) = self.engine_mut() {
+            engine.answer_held(id, allow);
+        }
+    }
+
+    /// See [`WebEngine::answer_dialog`].
+    #[allow(dead_code)] // Pop-ups will be answered.
+    pub fn answer_dialog(&mut self, id: ControlId, answer: DialogAnswer) {
+        if let Some(engine) = self.engine_mut() {
+            engine.answer_dialog(id, answer);
+        }
+    }
+
+    /// See [`WebEngine::answer_dropdown`].
+    pub fn answer_dropdown(&mut self, id: ControlId, chosen: Option<Vec<usize>>) {
+        if let Some(engine) = self.engine_mut() {
+            engine.answer_dropdown(id, chosen);
         }
     }
 
@@ -247,10 +309,7 @@ impl Backend {
     #[must_use]
     pub fn is_engine_animating(&self) -> bool {
         match self.controller.as_ref() {
-            Some(EngineController::Servo(ctrl)) => {
-                use blitz_runtime::blitz_engine::WebEngine;
-                ctrl.engine().is_animating()
-            }
+            Some(EngineController::Servo(ctrl)) => ctrl.engine().is_animating(),
             _ => false,
         }
     }

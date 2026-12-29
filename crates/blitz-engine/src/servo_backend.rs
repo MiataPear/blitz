@@ -42,19 +42,20 @@ mod live {
 
     use blitz_core::TabId;
     use blitz_core::page::{
-        HeldId, HeldWhat, ItemKind, PageAction, PageAnswer, PageFailure, PageKey, PageNews,
-        PageRequest, RequestId, Seen,
+        Choice, ControlId, HeldId, HeldWhat, ItemKind, PageAction, PageAnswer, PageFailure,
+        PageKey, PageNews, PageRect, PageRequest, RequestId, Seen,
     };
     use euclid::Scale;
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
     use serde_json::{Value, json};
     use servo::{
-        ClipboardDelegate, Code, CreateNewWebViewRequest, Cursor, DevicePoint, EventLoopWaker,
-        ImeEvent, InputEvent, InputEventId, InputEventResult, JSValue, JavaScriptEvaluationError,
-        Key, KeyState, KeyboardEvent, LoadStatus, Location, Modifiers, MouseButton,
-        MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey, OffscreenRenderingContext,
-        Opts, Preferences, RenderingContext, Servo, ServoBuilder, WebResourceLoad, WebView,
-        WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint,
+        ClipboardDelegate, Code, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
+        EmbedderControlId, EventLoopWaker, ImeEvent, InputEvent, InputEventId, InputEventResult,
+        JSValue, JavaScriptEvaluationError, Key, KeyState, KeyboardEvent, LoadStatus, Location,
+        Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey,
+        OffscreenRenderingContext, Opts, Preferences, RenderingContext, SelectElement,
+        SelectElementOption, SelectElementOptionOrOptgroup, Servo, ServoBuilder, WebResourceLoad,
+        WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint,
     };
     use url::Url;
 
@@ -72,6 +73,9 @@ mod live {
     const KEYBOARD_REST: Duration = Duration::from_millis(50);
     /// How long a page can take over a request before it counts as not ready.
     const PAGE_PATIENCE: Duration = Duration::from_secs(15);
+    /// A page decides how many choices a dropdown has, and how long they are. More is left out.
+    const MAX_CHOICES: usize = 2000;
+    const MAX_LABEL_CHARS: usize = 200;
 
     static RUSTLS_INIT: Once = Once::new();
 
@@ -147,6 +151,15 @@ mod live {
         Input(bool),
     }
 
+    /// A dropdown that waits to be answered. Dropping the element keeps its value.
+    struct Dropdown {
+        id: ControlId,
+        tab: TabId,
+        element: SelectElement,
+        /// How many of its choices were reported.
+        shown: usize,
+    }
+
     struct SharedState {
         webview_to_tab: RefCell<HashMap<WebViewId, TabId>>,
         last_history_index: RefCell<HashMap<WebViewId, usize>>,
@@ -167,6 +180,8 @@ mod live {
         holding: Rc<Holding>,
         /// WebViews to ask again for the page that Blitz wants there.
         ask_again: RefCell<Vec<WebViewId>>,
+        dropdowns: RefCell<Vec<Dropdown>>,
+        last_control: Cell<u64>,
     }
 
     impl SharedState {
@@ -185,6 +200,8 @@ mod live {
                 unguarded: RefCell::new(Vec::new()),
                 holding: Rc::default(),
                 ask_again: RefCell::new(Vec::new()),
+                dropdowns: RefCell::new(Vec::new()),
+                last_control: Cell::new(0),
             }
         }
 
@@ -198,6 +215,59 @@ mod live {
 
         fn report_held(&self, tab: TabId, id: HeldId, what: HeldWhat) {
             self.push(EngineEvent::Page(PageNews::Held { tab, id, what }));
+        }
+
+        /// Report a page's dropdown, in place of any that its tab had before.
+        fn show_dropdown(&self, tab: TabId, element: SelectElement, scale: f32) {
+            self.drop_dropdowns(|one| one.tab == tab);
+            let id = ControlId(self.last_control.get() + 1);
+            self.last_control.set(id.0);
+            let choices = choices(element.options());
+            let shown = choices.len();
+            let mut chosen = element.selected_options();
+            chosen.retain(|one| *one < shown);
+            // Servo gives device pixels from the top left of the web view.
+            let rect = element.position();
+            let logical = |pixels: i32| pixels as f32 / scale;
+            let at = PageRect {
+                x: logical(rect.min.x),
+                y: logical(rect.min.y),
+                w: logical(rect.width()),
+                h: logical(rect.height()),
+            };
+            let several = element.allow_select_multiple();
+            self.dropdowns.borrow_mut().push(Dropdown {
+                id,
+                tab,
+                element,
+                shown,
+            });
+            self.push(EngineEvent::Page(PageNews::Dropdown {
+                tab,
+                id,
+                at,
+                choices,
+                chosen,
+                several,
+            }));
+        }
+
+        /// Let go of the dropdowns that `lost` picks, which keep their values.
+        fn drop_dropdowns(&self, lost: impl Fn(&Dropdown) -> bool) {
+            self.dropdowns.borrow_mut().retain(|one| {
+                let gone = lost(one);
+                if gone {
+                    self.push(EngineEvent::Page(PageNews::ControlGone {
+                        tab: one.tab,
+                        id: one.id,
+                    }));
+                }
+                !gone
+            });
+        }
+
+        fn hide_dropdown(&self, control: EmbedderControlId) {
+            self.drop_dropdowns(|one| one.element.id() == control);
         }
 
         /// Servo says nothing of a load that ends by being refused.
@@ -345,6 +415,7 @@ mod live {
             }
             if let Some(tab_id) = self.shared.tab_for(&webview) {
                 if status == LoadStatus::Started {
+                    self.shared.drop_dropdowns(|one| one.tab == tab_id);
                     // A new page is in place, and the old one may never answer.
                     self.shared
                         .give_up(&PageFailure::NotReady, |one| one.tab == tab_id);
@@ -363,6 +434,20 @@ mod live {
         ) {
             let arrived = !result.contains(InputEventResult::DispatchFailed);
             self.shared.input_handled(event, arrived);
+        }
+
+        fn show_embedder_control(&self, webview: WebView, control: EmbedderControl) {
+            // Dropping any other control answers it.
+            if let EmbedderControl::SelectElement(element) = control
+                && let Some(tab) = self.shared.tab_for(&webview)
+            {
+                let scale = webview.hidpi_scale_factor().get();
+                self.shared.show_dropdown(tab, element, scale);
+            }
+        }
+
+        fn hide_embedder_control(&self, _: WebView, control: EmbedderControlId) {
+            self.shared.hide_dropdown(control);
         }
 
         /// Every request comes by here before it leaves the PC. Dropping `load` lets it go.
@@ -578,12 +663,42 @@ mod live {
         /// Forward a DOM input event (mouse, wheel, keyboard, IME, clipboard) to the active page.
         pub fn send_input_event(&self, event: InputEvent) {
             if let Some(webview) = self.active_webview() {
+                if let InputEvent::MouseButton(press) = &event
+                    && press.action == MouseButtonAction::Down
+                    && press.button == MouseButton::Primary
+                {
+                    self.focus_dropdown(webview, press.point);
+                }
                 webview.notify_input_event(event);
             }
         }
 
+        /// See `focusDropdown` in the page script. Servo runs it before the press that follows.
+        fn focus_dropdown(&self, webview: &WebView, at: WebViewPoint) {
+            let (x, y) = match at {
+                WebViewPoint::Device(point) => {
+                    (point.x / self.scale_factor, point.y / self.scale_factor)
+                }
+                WebViewPoint::Page(point) => (point.x, point.y),
+            };
+            let script = page::script("focusDropdown", &json!({ "x": x, "y": y }));
+            webview.evaluate_javascript(script, |_| {});
+        }
+
         /// Tell the active Servo `WebView` whether page content currently owns keyboard focus.
         pub fn set_active_focused(&self, focused: bool) {
+            // Losing the keyboard would close a dropdown's list, and Blitz draws that list while it
+            // has the keyboard itself. So the page is left as it is.
+            let listing = |tab| {
+                self.shared
+                    .dropdowns
+                    .borrow()
+                    .iter()
+                    .any(|one| one.tab == tab)
+            };
+            if !focused && self.active_tab.is_some_and(listing) {
+                return;
+            }
             if let Some(webview) = self.active_webview() {
                 webview.set_focused(focused);
             }
@@ -652,6 +767,8 @@ mod live {
     impl Drop for ServoEngine {
         fn drop(&mut self) {
             self.shared.holding.close_all();
+            // While Servo is still there to hear of it.
+            self.shared.dropdowns.borrow_mut().clear();
             // They hold on to the delegate, which holds on to them.
             drop(self.shared.unadopted.take());
         }
@@ -773,6 +890,7 @@ mod live {
                     .retain(|(_, tab, _)| *tab != tab_id);
                 drop(webview);
             }
+            self.shared.drop_dropdowns(|one| one.tab == tab_id);
             self.shared
                 .give_up(&PageFailure::Asleep, |one| one.tab == tab_id);
         }
@@ -808,6 +926,26 @@ mod live {
         fn answer_held(&mut self, id: HeldId, allow: bool) {
             if let Some(view) = self.shared.holding.answer(id, allow) {
                 self.shared.report_refused(view);
+            }
+        }
+
+        fn answer_dropdown(&mut self, id: ControlId, chosen: Option<Vec<usize>>) {
+            let dropdown = {
+                let mut dropdowns = self.shared.dropdowns.borrow_mut();
+                let Some(at) = dropdowns.iter().position(|one| one.id == id) else {
+                    return;
+                };
+                dropdowns.remove(at)
+            };
+            let Dropdown {
+                mut element, shown, ..
+            } = dropdown;
+            let Some(chosen) = chosen else {
+                return;
+            };
+            if let Some(chosen) = accepted(&element, shown, chosen) {
+                element.select(chosen);
+                element.submit();
             }
         }
 
@@ -1230,6 +1368,66 @@ mod live {
                 Step::KeyUp => return Ok(None),
                 _ => return Err(PageFailure::Broken),
             }))
+        }
+    }
+
+    fn options(
+        entries: &[SelectElementOptionOrOptgroup],
+    ) -> impl Iterator<Item = (Option<&str>, &SelectElementOption)> {
+        entries.iter().flat_map(|entry| {
+            let (group, options) = match entry {
+                SelectElementOptionOrOptgroup::Option(option) => {
+                    (None, std::slice::from_ref(option))
+                }
+                SelectElementOptionOrOptgroup::Optgroup { label, options } => {
+                    (Some(label.as_str()), options.as_slice())
+                }
+            };
+            options.iter().map(move |option| (group, option))
+        })
+    }
+
+    /// The page's choices, cut to what Blitz shows.
+    fn choices(entries: &[SelectElementOptionOrOptgroup]) -> Vec<Choice> {
+        options(entries)
+            .take(MAX_CHOICES)
+            .map(|(group, option)| Choice {
+                id: option.id,
+                label: shortened(&option.label),
+                group: group.map(shortened),
+                enabled: !option.is_disabled,
+            })
+            .collect()
+    }
+
+    /// One line, not too long.
+    fn shortened(text: &str) -> String {
+        // Cut first, as the page may have made it huge.
+        let start: String = text.chars().take(4 * MAX_LABEL_CHARS).collect();
+        let words: Vec<&str> = start.split_whitespace().collect();
+        words.join(" ").chars().take(MAX_LABEL_CHARS).collect()
+    }
+
+    /// What to select when `chosen` is asked for, or `None` to leave things as they are.
+    fn accepted(element: &SelectElement, shown: usize, chosen: Vec<usize>) -> Option<Vec<usize>> {
+        let before = element.selected_options();
+        let allowed: Vec<usize> = options(element.options())
+            .take(shown)
+            .filter(|(_, option)| !option.is_disabled || before.contains(&option.id))
+            .map(|(_, option)| option.id)
+            .collect();
+        let mut chosen: Vec<usize> = chosen
+            .into_iter()
+            .filter(|one| allowed.contains(one))
+            .collect();
+        if element.allow_select_multiple() {
+            // What was too far down to be shown stays as it was.
+            chosen.extend(before.into_iter().filter(|one| *one >= shown));
+            Some(chosen)
+        } else {
+            chosen.truncate(1);
+            // An empty answer would leave a single dropdown with nothing selected.
+            (!chosen.is_empty()).then_some(chosen)
         }
     }
 
