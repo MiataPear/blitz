@@ -34,7 +34,7 @@ pub use placeholder::ServoEmbedderPlaceholder;
 #[cfg(feature = "servo-backend")]
 mod live {
     use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::{HashMap, VecDeque};
     use std::fmt;
     use std::rc::Rc;
     use std::sync::Once;
@@ -58,7 +58,7 @@ mod live {
     };
     use url::Url;
 
-    use crate::holding::{Holding, Leftovers, held_as};
+    use crate::holding::{Holding, Leftovers, needs_answer};
     use crate::{
         DnsResolver, EngineConfig, EngineError, EngineEvent, IsolationMode, PageCursor,
         ViewportRect, WebEngine, page,
@@ -150,7 +150,6 @@ mod live {
     struct SharedState {
         webview_to_tab: RefCell<HashMap<WebViewId, TabId>>,
         last_history_index: RefCell<HashMap<WebViewId, usize>>,
-        expecting_host_nav: RefCell<HashSet<WebViewId>>,
         events: RefCell<Vec<EngineEvent>>,
         active_cursor: Cell<PageCursor>,
         animating_views: RefCell<HashMap<WebViewId, bool>>,
@@ -165,7 +164,7 @@ mod live {
         letting_go: RefCell<Vec<(InputEventId, TabId, RequestId)>>,
         /// Actions whose guard can end now.
         unguarded: RefCell<Vec<(TabId, RequestId)>>,
-        holding: Holding,
+        holding: Rc<Holding>,
         /// WebViews to ask again for the page that Blitz wants there.
         ask_again: RefCell<Vec<WebViewId>>,
     }
@@ -175,7 +174,6 @@ mod live {
             Self {
                 webview_to_tab: RefCell::new(HashMap::new()),
                 last_history_index: RefCell::new(HashMap::new()),
-                expecting_host_nav: RefCell::new(HashSet::new()),
                 events: RefCell::new(Vec::new()),
                 active_cursor: Cell::new(PageCursor::Default),
                 animating_views: RefCell::new(HashMap::new()),
@@ -185,7 +183,7 @@ mod live {
                 awaited_input: Cell::new(None),
                 letting_go: RefCell::new(Vec::new()),
                 unguarded: RefCell::new(Vec::new()),
-                holding: Holding::default(),
+                holding: Rc::default(),
                 ask_again: RefCell::new(Vec::new()),
             }
         }
@@ -330,11 +328,7 @@ mod live {
                 .last_history_index
                 .borrow_mut()
                 .insert(webview.id(), current);
-            let host_initiated = self
-                .shared
-                .expecting_host_nav
-                .borrow_mut()
-                .remove(&webview.id());
+            let host_initiated = self.shared.holding.arrived(webview.id(), url);
             // Initial load, host-initiated loads, HTTP redirects, and `history.replaceState`
             // update the active entry in-place so Back doesn't get stuck on redirect params.
             let replace_current = host_initiated || prev.is_none_or(|last| last == current);
@@ -346,6 +340,9 @@ mod live {
         }
 
         fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+            if status == LoadStatus::Started {
+                self.shared.holding.settle(webview.id());
+            }
             if let Some(tab_id) = self.shared.tab_for(&webview) {
                 if status == LoadStatus::Started {
                     // A new page is in place, and the old one may never answer.
@@ -370,19 +367,20 @@ mod live {
 
         /// Every request comes by here before it leaves the PC. Dropping `load` lets it go.
         fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
+            let (view, holding) = (webview.id(), &self.shared.holding);
             if load.request().is_for_main_frame {
-                self.shared.holding.page_requested(webview.id());
+                holding.page_requested(view, load.request().url.as_url());
             }
-            let Some(what) = held_as(load.request()) else {
-                return;
-            };
             let tab = self.shared.tab_for(&webview);
-            if !self.shared.holding.is_guarded(webview.id(), tab) {
+            if !needs_answer(load.request()) || !holding.is_guarded(view, tab) {
                 return;
             }
-            let id = self.shared.holding.hold(webview.id(), what.clone(), load);
-            if let Some(tab) = tab {
-                self.shared.report_held(tab, id, what);
+            let ours = holding.is_ours(view, load.request().url.as_url());
+            match (holding.hold(view, load, ours), tab) {
+                (Some((id, what)), Some(tab)) => self.shared.report_held(tab, id, what),
+                // Blitz waits for this one.
+                (None, _) if ours => self.shared.report_refused(view),
+                _ => {}
             }
         }
 
@@ -511,9 +509,9 @@ mod live {
                 .preferences(preferences)
                 .event_loop_waker(waker)
                 .build();
-            servo.set_delegate(Rc::new(Leftovers));
 
             let shared = Rc::new(SharedState::new());
+            servo.set_delegate(Rc::new(Leftovers(Rc::clone(&shared.holding))));
             let delegate = Rc::new(BlitzWebViewDelegate {
                 shared: Rc::clone(&shared),
                 on_frame_ready,
@@ -712,10 +710,7 @@ mod live {
                 }
             }
             if let Some(webview) = self.views.get(&tab_id) {
-                self.shared
-                    .expecting_host_nav
-                    .borrow_mut()
-                    .insert(webview.id());
+                self.shared.holding.open(webview.id(), parsed.clone());
                 if self.shared.holding.is_settling(webview.id()) {
                     self.shared.holding.want(webview.id(), parsed);
                     self.ask_for_wanted(webview);
@@ -759,17 +754,13 @@ mod live {
 
         fn destroy_webview(&mut self, tab_id: TabId) {
             if let Some(webview) = self.views.remove(&tab_id) {
-                self.shared.holding.close(webview.id());
+                self.shared.holding.close(webview.id(), Some(tab_id));
                 self.shared
                     .webview_to_tab
                     .borrow_mut()
                     .remove(&webview.id());
                 self.shared
                     .last_history_index
-                    .borrow_mut()
-                    .remove(&webview.id());
-                self.shared
-                    .expecting_host_nav
                     .borrow_mut()
                     .remove(&webview.id());
                 self.shared
@@ -905,7 +896,9 @@ mod live {
         }
 
         fn spin_event_loop(&mut self) {
+            let now = Instant::now();
             self.servo.spin_event_loop();
+            self.shared.holding.caught_up(now);
             self.shared.give_up(&PageFailure::NotReady, |one| {
                 one.since.elapsed() >= PAGE_PATIENCE
             });
@@ -923,7 +916,6 @@ mod live {
             self.views.shrink_to_fit();
             self.shared.webview_to_tab.borrow_mut().shrink_to_fit();
             self.shared.last_history_index.borrow_mut().shrink_to_fit();
-            self.shared.expecting_host_nav.borrow_mut().shrink_to_fit();
             self.shared.animating_views.borrow_mut().shrink_to_fit();
         }
 

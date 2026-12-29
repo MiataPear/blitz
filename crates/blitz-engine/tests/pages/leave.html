@@ -14,10 +14,13 @@
     </form>
     <a id="other">Elsewhere</a>
     <a id="moved">Moved</a>
+    <a id="long">Long address</a>
     <button id="quiet">Send quietly</button>
     <button id="advert">Show an advert</button>
     <button id="count">Count</button>
+    <button id="pester">Pester</button>
     <p>Counted <span id="counted">0</span>, sent quietly <span id="sent">0</span></p>
+    <p id="pestered"></p>
     <iframe
       srcdoc="<form method='post' action='/sent-framed'><button>Send framed</button></form><a href='/form.html?framed'>Framed link</a>"
     ></iframe>
@@ -26,9 +29,22 @@
       const other = new URLSearchParams(location.search).get("other");
       at("other").href = other;
       at("moved").href = `/moved?${other}`;
+      at("long").href = `/form.html?${"x".repeat(9000)}`;
       at("count").onclick = () => at("counted").textContent++;
       at("advert").onclick = () => {
         document.body.append(Object.assign(document.createElement("iframe"), { src: other }));
+      };
+      at("pester").onclick = () => {
+        const frame = document.createElement("iframe");
+        frame.srcdoc = "<form method='post' action='/pestered'></form>";
+        frame.onload = () => {
+          let times = 0;
+          setInterval(() => {
+            frame.contentDocument?.forms[0]?.submit();
+            if (++times === 100) at("pestered").textContent = "Pestered enough";
+          }, 1);
+        };
+        document.body.append(frame);
       };
       at("quiet").onclick = async () => {
         navigator.sendBeacon("/beacon", "beacon");

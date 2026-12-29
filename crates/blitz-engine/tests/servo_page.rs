@@ -179,11 +179,17 @@ impl Browser {
 
     /// Spin for a moment, in which nothing should come of what was done before.
     fn stay_quiet(&mut self) {
+        self.spin_for(QUIET);
+    }
+
+    fn spin_for(&mut self, time: Duration) -> Vec<EngineEvent> {
         let started = Instant::now();
-        while started.elapsed() < QUIET {
-            self.spin();
+        let mut events = Vec::new();
+        while started.elapsed() < time {
+            events.extend(self.spin());
             thread::sleep(Duration::from_millis(1));
         }
+        events
     }
 
     /// The next load that Blitz holds in `tab`.
@@ -335,6 +341,16 @@ impl Browser {
         }
     }
 
+    /// Submit the form, and close the tab before Blitz has even heard of that.
+    fn submit_and_close(&mut self) {
+        self.click_by_hand("Send");
+        // One spin lets the page submit. The request comes after it, and stays unheard of.
+        thread::sleep(QUIET);
+        self.spin();
+        thread::sleep(QUIET);
+        self.engine.destroy_webview(TAB);
+    }
+
     /// Read until `text` is on the page, which can still be on its way.
     fn wait_to_read(&mut self, text: &str) {
         let started = Instant::now();
@@ -421,10 +437,16 @@ fn pages_in_servo() {
     leaving_a_page_counts_as_done(&mut browser);
     a_reload_gives_up_requests(&mut browser);
     no_request_is_lost(&mut browser);
+    closing_an_unguarded_tab_still_sends(&mut browser);
     a_submission_waits_for_an_answer(&mut browser);
     pages_wait_for_an_answer(&mut browser);
     only_leaving_a_page_is_held(&mut browser);
     going_elsewhere_refuses_what_is_held(&mut browser);
+    a_page_after_a_refusal_opens_once(&mut browser);
+    a_refused_page_leaves_the_history_alone(&mut browser);
+    a_pestering_frame_is_cut_short(&mut browser);
+    an_address_too_long_to_show_is_refused(&mut browser);
+    other_tabs_load_while_one_waits(&mut browser);
     a_new_window_is_guarded_too(&mut browser);
     a_new_tab_is_guarded_from_its_first_page(&mut browser);
     closing_a_tab_refuses_what_is_held(&mut browser);
@@ -1293,6 +1315,123 @@ fn a_new_tab_is_guarded_from_its_first_page(browser: &mut Browser) {
     browser.engine.set_active_tab(Some(TAB));
 }
 
+/// Only the tab's own guard counts, not that of others.
+fn closing_an_unguarded_tab_still_sends(browser: &mut Browser) {
+    const OTHER: TabId = TabId(4);
+    browser.open_guarded();
+    browser.engine.set_guarded(TAB, false);
+    browser.engine.set_guarded(OTHER, true);
+    browser.submit_and_close();
+    browser.wait_until_asked("/sent");
+    browser.stay_quiet();
+    assert_eq!(browser.asked("/sent").len(), 1);
+    browser.engine.set_guarded(OTHER, false);
+}
+
+fn a_pestering_frame_is_cut_short(browser: &mut Browser) {
+    const MOST: usize = 8;
+    browser.open_guarded();
+    click(browser, "Pester");
+    browser.wait_to_read("Pestered enough");
+    browser.stay_quiet();
+    assert_eq!(browser.held.len(), MOST);
+    for (tab, _, what) in &browser.held {
+        assert_eq!(*tab, TAB);
+        assert_eq!(*what, submission(format!("{}/pestered", browser.site)));
+    }
+
+    // It can't keep Blitz from leaving, not even straight after a refusal.
+    let form = format!("{}/form.html", browser.site);
+    for allow in [false, true] {
+        browser.engine.navigate(TAB, &form).expect("a navigation");
+        browser.held.clear();
+        let id = loop {
+            let (id, what) = browser.next_held(TAB);
+            if what == page(form.clone()) {
+                break id;
+            }
+        };
+        browser.engine.answer_held(id, allow);
+    }
+    browser.wait_to_read("Parcels arrive");
+    browser.stay_quiet();
+    assert_eq!(browser.asked("/pestered"), [""; 0]);
+    browser.held.clear();
+}
+
+fn an_address_too_long_to_show_is_refused(browser: &mut Browser) {
+    browser.open_guarded();
+    click(browser, "Long address");
+    browser.stay_quiet();
+    assert!(browser.held.is_empty(), "{:?}", browser.held);
+    assert_eq!(browser.read(0).title, "Leave");
+    let log = browser.log.lock().expect("the log");
+    assert!(!log.iter().any(|entry| entry.contains("xxx")));
+}
+
+/// Right after a refusal Blitz asks for a page again and again, until Servo opens it.
+fn a_page_after_a_refusal_opens_once(browser: &mut Browser) {
+    browser.open_guarded();
+    let here = browser.read(0).url;
+    click(browser, "Send");
+    let (id, _) = browser.next_held(TAB);
+    browser.refuse(TAB, id);
+    browser.engine.set_guarded(TAB, false);
+    // Servo loads the page anew, even for a part of it.
+    let part = format!("{here}#count");
+    browser.engine.navigate(TAB, &part).expect("a navigation");
+    let opened =
+        |event: &EngineEvent| matches!(event, EngineEvent::UrlChanged { url, .. } if *url == part);
+    browser.wait("the part", |event| opened(event).then_some(()));
+    // Servo tells twice of one page.
+    let again = browser.spin_for(QUIET);
+    assert!(again.iter().filter(|event| opened(event)).count() <= 1);
+    let path = here.strip_prefix(&browser.site).expect("a path");
+    assert_eq!(browser.asked(path).len(), 1);
+}
+
+fn a_refused_page_leaves_the_history_alone(browser: &mut Browser) {
+    browser.open_guarded();
+    let form = format!("{}/form.html", browser.site);
+    browser.engine.navigate(TAB, &form).expect("a navigation");
+    let (id, _) = browser.next_held(TAB);
+    browser.refuse(TAB, id);
+    // The page goes elsewhere by itself, so Back has to lead to it again.
+    click(browser, "Elsewhere");
+    let (id, _) = browser.next_held(TAB);
+    browser.engine.answer_held(id, true);
+    let replaced = browser.wait("the page", |event| match event {
+        EngineEvent::UrlChanged {
+            replace_current, ..
+        } => Some(*replace_current),
+        _ => None,
+    });
+    browser.wait_to_read("Parcels arrive");
+    assert!(!replaced);
+}
+
+fn other_tabs_load_while_one_waits(browser: &mut Browser) {
+    const NEW: TabId = TabId(5);
+    browser.open_guarded();
+    click(browser, "Send");
+    let (id, _) = browser.next_held(TAB);
+    let url = format!("{}/form.html", browser.site);
+    let made = browser.engine.create_webview(NEW, &url, VIEW);
+    made.expect("a web view");
+    browser.wait("the other tab", |event| {
+        let loaded = EngineEvent::LoadStatusChanged {
+            tab_id: NEW,
+            loading: false,
+        };
+        (*event == loaded).then_some(())
+    });
+    assert_eq!(browser.asked("/form.html").len(), 1);
+    assert_eq!(browser.asked("/sent"), [""; 0]);
+    browser.engine.destroy_webview(NEW);
+    browser.engine.set_active_tab(Some(TAB));
+    browser.refuse(TAB, id);
+}
+
 fn closing_a_tab_refuses_what_is_held(browser: &mut Browser) {
     browser.open_guarded();
     click(browser, "Send");
@@ -1301,19 +1440,14 @@ fn closing_a_tab_refuses_what_is_held(browser: &mut Browser) {
     browser.engine.answer_held(id, true);
     browser.stay_quiet();
 
-    // Before Blitz has even heard of the submission.
+    // Before Blitz has even heard of the submission, too.
     let url = format!("{}/leave.html", browser.site);
     browser.engine.set_guarded(TAB, false);
     let made = browser.engine.create_webview(TAB, &url, VIEW);
     made.expect("a web view");
     browser.wait_for_load("the page");
     browser.engine.set_guarded(TAB, true);
-    browser.click_by_hand("Send");
-    // One spin lets the page submit. The request comes after it, and stays unheard of.
-    thread::sleep(QUIET);
-    browser.spin();
-    thread::sleep(QUIET);
-    browser.engine.destroy_webview(TAB);
+    browser.submit_and_close();
     browser.stay_quiet();
     assert_eq!(browser.asked("/sent"), [""; 0]);
     assert!(browser.held.is_empty(), "{:?}", browser.held);

@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use blitz_core::TabId;
@@ -14,11 +15,25 @@ use url::Url;
 
 const NO_CONTENT: u16 = 204;
 
+/// How many loads are held for a WebView. A page asks for one at a time and each of its frames can
+/// ask for one more, but a script can go on asking without end.
+const MAX_HELD: usize = 8;
+
+/// The longest address that is held, in bytes. Many servers take no longer ones either.
+const MAX_URL: usize = 8_000;
+
+/// How long after a guarded WebView closed its loads can still come by. It is a matter of
+/// milliseconds, but a page that is busy with a script can take seconds. Longer would only stop more
+/// of what a person sends from other tabs just before closing them.
+const STRAGGLERS: Duration = Duration::from_secs(5);
+
 /// A load that waits for an answer.
 struct Held {
     id: HeldId,
     view: WebViewId,
     what: HeldWhat,
+    /// Whether Blitz opened this page.
+    ours: bool,
     /// `None` once it is answered.
     load: Option<WebResourceLoad>,
 }
@@ -45,17 +60,26 @@ pub struct Holding {
     guarded_windows: RefCell<HashSet<WebViewId>>,
     held: RefCell<Vec<Held>>,
     last_id: Cell<u64>,
-    /// WebViews that have asked for no page since one was refused. Servo ignores new pages until it
+    /// WebViews that have opened no page since a load was refused. Servo ignores new pages until it
     /// is done with a refused one, and doesn't say when that is.
     settling: RefCell<HashSet<WebViewId>>,
     /// Pages that Blitz opens in those WebViews, asked for again and again until Servo listens.
     wanted: RefCell<HashMap<WebViewId, (Url, Instant)>>,
+    /// Pages that Blitz opens, until they are in the WebView's history or refused.
+    opening: RefCell<HashMap<WebViewId, Url>>,
+    /// When a guarded WebView last closed, if its loads can still come by.
+    guarded_closed: Cell<Option<Instant>>,
+    /// Whether any tab was ever guarded.
+    used: Cell<bool>,
+    /// Whether the browser is closing.
+    closing: Cell<bool>,
 }
 
 impl Holding {
     pub fn set_guarded(&self, tab: TabId, guarded: bool) {
         let mut tabs = self.guarded_tabs.borrow_mut();
         if guarded {
+            self.used.set(true);
             tabs.insert(tab);
         } else {
             tabs.remove(&tab);
@@ -83,22 +107,82 @@ impl Holding {
             .collect()
     }
 
-    /// Note that Servo has turned to a new page.
-    pub fn page_requested(&self, view: WebViewId) {
-        self.settling.borrow_mut().remove(&view);
-        self.wanted.borrow_mut().remove(&view);
+    /// Note that Blitz opens a page in a WebView.
+    pub fn open(&self, view: WebViewId, url: Url) {
+        self.opening.borrow_mut().insert(view, url);
     }
 
-    pub fn hold(&self, view: WebViewId, what: HeldWhat, load: WebResourceLoad) -> HeldId {
+    /// Note that a WebView's history changed. Returns whether that is because Blitz opened a page.
+    pub fn arrived(&self, view: WebViewId, url: &Url) -> bool {
+        self.stop_wanting(view, url);
+        self.opening.borrow_mut().remove(&view).is_some()
+    }
+
+    /// Note that a WebView shows a new page, so Servo is done with any refused one.
+    pub fn settle(&self, view: WebViewId) {
+        self.settling.borrow_mut().remove(&view);
+    }
+
+    /// Note that a WebView asks for a page. It can be for one of its frames, which Servo doesn't
+    /// tell, so only the address shows that this is what Blitz waits for.
+    pub fn page_requested(&self, view: WebViewId, url: &Url) {
+        if self.stop_wanting(view, url) {
+            self.settle(view);
+        }
+    }
+
+    fn stop_wanting(&self, view: WebViewId, url: &Url) -> bool {
+        let mut wanted = self.wanted.borrow_mut();
+        let found = wanted
+            .get(&view)
+            .is_some_and(|(page, _)| leads_to(page, url));
+        if found {
+            wanted.remove(&view);
+        }
+        found
+    }
+
+    /// Whether a request is for the page that Blitz opens in a WebView.
+    pub fn is_ours(&self, view: WebViewId, url: &Url) -> bool {
+        let opening = self.opening.borrow();
+        opening.get(&view).is_some_and(|page| leads_to(page, url))
+    }
+
+    /// Hold a load, or refuse it at once if there are too many or its address is too long. An address
+    /// is never cut short, as it could then pass for another.
+    pub fn hold(
+        &self,
+        view: WebViewId,
+        load: WebResourceLoad,
+        ours: bool,
+    ) -> Option<(HeldId, HeldWhat)> {
+        let mut held = self.held.borrow_mut();
+        let already = held.iter().filter(|one| one.view == view).count();
+        // Frames that go on asking must not keep Blitz from leaving.
+        let most = MAX_HELD + usize::from(ours);
+        if already >= most || load.request().url.as_str().len() > MAX_URL {
+            refuse(load);
+            self.refused(view, ours);
+            return None;
+        }
         let id = HeldId(self.last_id.get() + 1);
         self.last_id.set(id.0);
-        self.held.borrow_mut().push(Held {
+        let what = held_as(load.request());
+        held.push(Held {
             id,
             view,
-            what,
+            what: what.clone(),
+            ours,
             load: Some(load),
         });
-        id
+        Some((id, what))
+    }
+
+    fn refused(&self, view: WebViewId, ours: bool) {
+        self.settling.borrow_mut().insert(view);
+        if ours {
+            self.opening.borrow_mut().remove(&view);
+        }
     }
 
     /// Answer a held load. Returns its WebView if it was refused.
@@ -110,19 +194,20 @@ impl Holding {
             one.allow();
             return None;
         }
-        self.settling.borrow_mut().insert(one.view);
+        self.refused(one.view, one.ours);
         Some(one.view)
     }
 
     /// Refuse all that is held for a WebView. Returns whether there was anything.
     pub fn refuse_all(&self, view: WebViewId) -> bool {
-        let mut held = self.held.borrow_mut();
-        let before = held.len();
-        held.retain(|one| one.view != view);
-        let any = held.len() < before;
-        if any {
-            self.settling.borrow_mut().insert(view);
-        }
+        let mut any = false;
+        self.held.borrow_mut().retain(|one| {
+            if one.view == view {
+                any = true;
+                self.refused(view, one.ours);
+            }
+            one.view != view
+        });
         any
     }
 
@@ -147,34 +232,71 @@ impl Holding {
     }
 
     /// A WebView is about to close.
-    pub fn close(&self, view: WebViewId) {
+    pub fn close(&self, view: WebViewId, tab: Option<TabId>) {
+        if self.is_guarded(view, tab) {
+            self.guarded_closed.set(Some(Instant::now()));
+        }
         self.refuse_all(view);
-        self.page_requested(view);
+        self.settle(view);
+        self.wanted.borrow_mut().remove(&view);
+        self.opening.borrow_mut().remove(&view);
         self.guarded_windows.borrow_mut().remove(&view);
     }
 
     /// The browser is about to close.
     pub fn close_all(&self) {
+        self.closing.set(true);
         self.held.borrow_mut().clear();
+    }
+
+    /// Note that all that came by until `now` has been handled. Only that ends the wait for loads of
+    /// closed WebViews, as they may have been waiting themselves while Blitz was busy.
+    pub fn caught_up(&self, now: Instant) {
+        let closed = self.guarded_closed.get();
+        if closed.is_some_and(|at| now.saturating_duration_since(at) >= STRAGGLERS) {
+            self.guarded_closed.set(None);
+        }
+    }
+
+    /// Whether a load of a closed WebView may come from a guarded one. Servo doesn't say which it was.
+    fn may_be_guarded(&self) -> bool {
+        self.guarded_closed.get().is_some() || (self.closing.get() && self.used.get())
     }
 }
 
-/// What a request is held as in a guarded tab, or `None` if it goes through at once.
-pub fn held_as(request: &WebResourceRequest) -> Option<HeldWhat> {
+/// Whether a request for `asked` is for `page`. Servo may have made it a secure one.
+fn leads_to(page: &Url, asked: &Url) -> bool {
+    page == asked
+        || page
+            .as_str()
+            .strip_prefix("http:")
+            .is_some_and(|rest| asked.as_str().strip_prefix("https:") == Some(rest))
+}
+
+fn is_submission(request: &WebResourceRequest) -> bool {
     let leaves_page = matches!(
         request.destination.as_str(),
         "document" | "iframe" | "frame"
     );
+    leaves_page && request.method != "GET"
+}
+
+/// Whether a request waits for an answer in a guarded tab. Others go through at once.
+pub fn needs_answer(request: &WebResourceRequest) -> bool {
+    request.is_for_main_frame || is_submission(request)
+}
+
+fn held_as(request: &WebResourceRequest) -> HeldWhat {
     // After a redirect Servo still gives the first address. That must not pass for where the load goes.
     let url = if request.is_redirect {
         String::new()
     } else {
         request.url.to_string()
     };
-    if leaves_page && request.method != "GET" {
-        Some(HeldWhat::Submission { url })
+    if is_submission(request) {
+        HeldWhat::Submission { url }
     } else {
-        request.is_for_main_frame.then_some(HeldWhat::Page { url })
+        HeldWhat::Page { url }
     }
 }
 
@@ -189,14 +311,52 @@ fn refuse(load: WebResourceLoad) {
     load.intercept(nothing).finish();
 }
 
-/// Hears of loads whose WebView has closed. It may have been guarded, and no page is left that
-/// could show what comes back.
-pub struct Leftovers;
+/// Hears of loads whose WebView has closed. No page is left that could show what comes back, but a
+/// person may still have sent something.
+pub struct Leftovers(pub Rc<Holding>);
 
 impl ServoDelegate for Leftovers {
     fn load_web_resource(&self, load: WebResourceLoad) {
-        if held_as(load.request()).is_some() {
+        if self.0.may_be_guarded() && needs_answer(load.request()) {
             refuse(load);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_tabs_are_minded_for_a_while() {
+        let holding = Holding::default();
+        assert!(!holding.may_be_guarded());
+        let closed = Instant::now();
+        holding.guarded_closed.set(Some(closed));
+        holding.caught_up(closed + STRAGGLERS / 2);
+        assert!(holding.may_be_guarded());
+        holding.caught_up(closed + STRAGGLERS);
+        assert!(!holding.may_be_guarded());
+    }
+
+    #[test]
+    fn a_closing_browser_minds_only_guards() {
+        let holding = Holding::default();
+        holding.close_all();
+        assert!(!holding.may_be_guarded());
+        holding.set_guarded(TabId(1), true);
+        holding.set_guarded(TabId(1), false);
+        assert!(holding.may_be_guarded());
+    }
+
+    #[test]
+    fn a_page_is_known_by_its_address() {
+        let leads = |page: &str, asked: &str| {
+            leads_to(&Url::parse(page).unwrap(), &Url::parse(asked).unwrap())
+        };
+        assert!(leads("http://a.example/b#c", "http://a.example/b#c"));
+        assert!(leads("http://a.example/b", "https://a.example/b"));
+        assert!(!leads("https://a.example/b", "http://a.example/b"));
+        assert!(!leads("http://a.example/b", "http://a.example/c"));
     }
 }
