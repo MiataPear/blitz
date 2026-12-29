@@ -1,6 +1,8 @@
 //! Browser rendering engine abstraction isolating Blitz from Servo + SpiderMonkey internals.
 
 pub mod dns;
+#[cfg(feature = "servo-backend")]
+mod holding;
 pub mod page;
 pub mod servo_backend;
 

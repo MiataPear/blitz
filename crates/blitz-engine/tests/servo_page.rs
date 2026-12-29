@@ -2,17 +2,19 @@
 //!
 //! Servo starts once per process, so there is one test with a function per scenario.
 
-use std::io::{BufRead, BufReader, Write};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use blitz_core::TabId;
 use blitz_core::page::{
-    Item, ItemKind, ItemRef, PageAction, PageAnswer, PageFailure, PageKey, PageNews, PageReading,
-    PageRect, PageRequest, RequestId, Seen, Submits,
+    HeldId, HeldWhat, Item, ItemKind, ItemRef, PageAction, PageAnswer, PageFailure, PageKey,
+    PageNews, PageReading, PageRect, PageRequest, RequestId, Seen, Submits,
 };
 use blitz_engine::servo::{
     DevicePoint, EventLoopWaker, InputEvent, MouseButton, MouseButtonAction, MouseButtonEvent,
@@ -24,6 +26,8 @@ use blitz_engine::{
 
 const TAB: TabId = TabId(1);
 const PATIENCE: Duration = Duration::from_secs(15);
+/// How long to look for something that must not happen.
+const QUIET: Duration = Duration::from_millis(250);
 const VIEW: ViewportRect = ViewportRect {
     x: 0,
     y: 0,
@@ -42,26 +46,60 @@ impl EventLoopWaker for NoWaker {
     fn wake(&self) {}
 }
 
+/// What the servers were asked for, as `POST http://127.0.0.1:20000/sent name=Ada`.
+type Log = Arc<Mutex<Vec<String>>>;
+
 /// Serve `tests/pages` on a free port of this PC, and give its address.
-fn serve() -> String {
+fn serve(log: &Log) -> String {
     // Browsers refuse a few ports, the highest of which is 10080. Asking for any port can give those.
     let listener = (20_000..30_000)
         .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
         .expect("a free port");
     let address = format!("http://{}", listener.local_addr().expect("an address"));
+    let (log, site) = (Arc::clone(log), address.clone());
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            thread::spawn(move || reply(stream));
+            let (log, site) = (Arc::clone(&log), site.clone());
+            thread::spawn(move || reply(stream, &site, &log));
         }
     });
     address
 }
 
-fn reply(mut stream: TcpStream) {
-    let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+fn reply(mut stream: TcpStream, site: &str, log: &Log) {
+    let mut reader = BufReader::new(&stream);
+    let mut lines = reader.by_ref().lines().map_while(Result::ok);
     let request = lines.next().unwrap_or_default();
-    lines.take_while(|line| !line.is_empty()).for_each(drop);
-    let path = request.split([' ', '?']).nth(1).unwrap_or_default();
+    let length = lines
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| {
+            line.to_lowercase()
+                .strip_prefix("content-length:")?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .last();
+    let mut body = vec![0; length.unwrap_or(0)];
+    let _ = reader.read_exact(&mut body);
+    let mut words = request.split(' ');
+    let method = words.next().unwrap_or_default();
+    let address = words.next().unwrap_or_default();
+    let body = String::from_utf8_lossy(&body);
+    let entry = format!("{method} {site}{address} {body}");
+    log.lock()
+        .expect("the log")
+        .push(entry.trim_end().to_string());
+
+    let (path, query) = address.split_once('?').unwrap_or((address, ""));
+    if path == "/moved" {
+        let head = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {query}\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(head.as_bytes());
+        return;
+    }
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/pages")
         .join(path.trim_start_matches('/'));
@@ -80,7 +118,12 @@ struct Browser {
     engine: ServoEngine,
     site: String,
     other_site: String,
+    log: Log,
     last_request: u64,
+    /// Loads that Blitz reported to be holding, and who opened new windows. They can come together
+    /// with something else that was waited for.
+    held: VecDeque<(TabId, HeldId, HeldWhat)>,
+    opened: VecDeque<Option<TabId>>,
 }
 
 impl Browser {
@@ -93,20 +136,38 @@ impl Browser {
             https_first: false,
         };
         let context: Rc<dyn RenderingContext> = Rc::new(context);
+        let log = Log::default();
         Self {
             engine: ServoEngine::headless(config, context, Box::new(NoWaker)),
-            site: serve(),
-            other_site: serve(),
+            site: serve(&log),
+            other_site: serve(&log),
+            log,
             last_request: 0,
+            held: VecDeque::new(),
+            opened: VecDeque::new(),
         }
+    }
+
+    fn spin(&mut self) -> Vec<EngineEvent> {
+        self.engine.spin_event_loop();
+        let events = self.engine.drain_events();
+        for event in &events {
+            match event {
+                EngineEvent::Page(PageNews::Held { tab, id, what }) => {
+                    self.held.push_back((*tab, *id, what.clone()));
+                }
+                EngineEvent::WebViewOpened { opener, .. } => self.opened.push_back(*opener),
+                _ => {}
+            }
+        }
+        events
     }
 
     /// Spin Servo until `check` finds what it wants in an event.
     fn wait<T>(&mut self, what: &str, mut check: impl FnMut(&EngineEvent) -> Option<T>) -> T {
         let started = Instant::now();
         while started.elapsed() < PATIENCE {
-            self.engine.spin_event_loop();
-            for event in self.engine.drain_events() {
+            for event in self.spin() {
                 if let Some(found) = check(&event) {
                     return found;
                 }
@@ -114,6 +175,70 @@ impl Browser {
             thread::sleep(Duration::from_millis(1));
         }
         panic!("waited too long for {what}");
+    }
+
+    /// Spin for a moment, in which nothing should come of what was done before.
+    fn stay_quiet(&mut self) {
+        let started = Instant::now();
+        while started.elapsed() < QUIET {
+            self.spin();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The next load that Blitz holds in `tab`.
+    fn next_held(&mut self, tab: TabId) -> (HeldId, HeldWhat) {
+        let started = Instant::now();
+        while self.held.is_empty() {
+            assert!(started.elapsed() < PATIENCE, "nothing was held");
+            self.spin();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (held_in, id, what) = self.held.pop_front().expect("a held load");
+        assert_eq!(held_in, tab);
+        (id, what)
+    }
+
+    fn refuse(&mut self, tab: TabId, id: HeldId) {
+        self.spin();
+        self.engine.answer_held(id, false);
+        let stopped = EngineEvent::LoadStatusChanged {
+            tab_id: tab,
+            loading: false,
+        };
+        assert!(self.engine.drain_events().contains(&stopped));
+    }
+
+    /// What the servers were asked for at a path, on either site.
+    fn asked(&self, path: &str) -> Vec<String> {
+        let log = self.log.lock().expect("the log");
+        let is_wanted = |entry: &&String| {
+            let address = entry.split(' ').nth(1).unwrap_or_default();
+            [&self.site, &self.other_site]
+                .iter()
+                .any(|site| address.strip_prefix(site.as_str()) == Some(path))
+        };
+        log.iter().filter(is_wanted).cloned().collect()
+    }
+
+    fn wait_until_asked(&mut self, path: &str) -> String {
+        let started = Instant::now();
+        loop {
+            if let Some(entry) = self.asked(path).pop() {
+                return entry;
+            }
+            assert!(started.elapsed() < PATIENCE, "{path} was never asked for");
+            self.spin();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Open the page to leave from, with nobody asked yet, and guard its tab.
+    fn open_guarded(&mut self) {
+        self.engine.set_guarded(TAB, false);
+        self.open(&format!("leave.html?other={}/form.html", self.other_site));
+        self.log.lock().expect("the log").clear();
+        self.engine.set_guarded(TAB, true);
     }
 
     fn open(&mut self, page: &str) {
@@ -296,6 +421,15 @@ fn pages_in_servo() {
     leaving_a_page_counts_as_done(&mut browser);
     a_reload_gives_up_requests(&mut browser);
     no_request_is_lost(&mut browser);
+    a_submission_waits_for_an_answer(&mut browser);
+    pages_wait_for_an_answer(&mut browser);
+    only_leaving_a_page_is_held(&mut browser);
+    going_elsewhere_refuses_what_is_held(&mut browser);
+    a_new_window_is_guarded_too(&mut browser);
+    a_new_tab_is_guarded_from_its_first_page(&mut browser);
+    closing_a_tab_refuses_what_is_held(&mut browser);
+    a_tab_that_is_not_guarded_holds_nothing(&mut browser);
+    closing_the_browser_refuses_what_is_held(browser);
 }
 
 fn a_tab_without_a_page_is_asleep(browser: &mut Browser) {
@@ -971,4 +1105,241 @@ fn no_request_is_lost(browser: &mut Browser) {
         browser.answer_to(request),
         PageAnswer::Failed(PageFailure::Asleep)
     );
+}
+
+fn click(browser: &mut Browser, name: &str) {
+    let answer = browser.act(name, PageAction::Click);
+    assert_eq!(answer, PageAnswer::Acted, "{name}");
+}
+
+fn submission(url: String) -> HeldWhat {
+    HeldWhat::Submission { url }
+}
+
+const fn page(url: String) -> HeldWhat {
+    HeldWhat::Page { url }
+}
+
+fn a_submission_waits_for_an_answer(browser: &mut Browser) {
+    browser.open_guarded();
+    let sent = format!("{}/sent", browser.site);
+    browser.act("Name", type_in("Ada", true));
+    click(browser, "Send");
+    let (first, what) = browser.next_held(TAB);
+    assert_eq!(what, submission(sent.clone()));
+
+    // The page goes on meanwhile. Not guarding the tab any more lets nothing go.
+    click(browser, "Count");
+    browser.engine.set_guarded(TAB, false);
+    browser.stay_quiet();
+    browser.engine.set_guarded(TAB, true);
+    assert_eq!(browser.asked("/sent"), [""; 0]);
+
+    browser.refuse(TAB, first);
+    browser.stay_quiet();
+    assert_eq!(browser.value("Name"), "Ada");
+    browser.wait_to_read("Counted 1");
+    // It was answered once and for all.
+    browser.engine.answer_held(first, true);
+    browser.stay_quiet();
+    assert_eq!(browser.asked("/sent"), [""; 0]);
+    assert!(browser.held.is_empty());
+
+    click(browser, "Send");
+    let (second, what) = browser.next_held(TAB);
+    assert_eq!(what, submission(sent.clone()));
+    assert_ne!(second, first);
+    browser.engine.answer_held(second, true);
+    browser.wait_until_asked("/sent");
+    browser.stay_quiet();
+    assert_eq!(browser.asked("/sent"), [format!("POST {sent} name=Ada")]);
+    assert_ne!(browser.read(0).title, "Leave");
+}
+
+fn pages_wait_for_an_answer(browser: &mut Browser) {
+    browser.open_guarded();
+    let other = format!("{}/form.html", browser.other_site);
+    click(browser, "Elsewhere");
+    let (id, what) = browser.next_held(TAB);
+    assert_eq!(what, page(other.clone()));
+    browser.refuse(TAB, id);
+
+    click(browser, "Moved");
+    let moved = format!("{}/moved?{other}", browser.site);
+    let (id, what) = browser.next_held(TAB);
+    assert_eq!(what, page(moved));
+    browser.engine.answer_held(id, true);
+    // Where that leads is a new question. Servo doesn't say where it is, so neither does Blitz.
+    let (id, what) = browser.next_held(TAB);
+    assert_eq!(what, page(String::new()));
+    browser.stay_quiet();
+    assert_eq!(browser.asked("/form.html"), [""; 0]);
+    assert_eq!(browser.read(0).title, "Leave");
+    browser.refuse(TAB, id);
+
+    click(browser, "Moved");
+    for _ in 0..2 {
+        let (id, _) = browser.next_held(TAB);
+        browser.engine.answer_held(id, true);
+    }
+    browser.wait_to_read("Parcels arrive");
+    assert_eq!(browser.read(0).url, other);
+}
+
+fn only_leaving_a_page_is_held(browser: &mut Browser) {
+    browser.open_guarded();
+    click(browser, "Send framed");
+    let (id, what) = browser.next_held(TAB);
+    assert_eq!(what, submission(format!("{}/sent-framed", browser.site)));
+    browser.refuse(TAB, id);
+    // Servo takes a link inside a frame for one of the whole tab, so it is held to be safe.
+    click(browser, "Framed link");
+    let (id, what) = browser.next_held(TAB);
+    let framed = format!("{}/form.html?framed", browser.site);
+    assert_eq!(what, page(framed));
+    browser.refuse(TAB, id);
+
+    click(browser, "Show an advert");
+    browser.wait_until_asked("/form.html");
+    click(browser, "Send quietly");
+    browser.wait_to_read("sent quietly 1");
+    browser.wait_until_asked("/beacon");
+    assert_eq!(browser.asked("/sent-framed"), [""; 0]);
+    named(&browser.read(0).items, "Send framed");
+    assert!(browser.held.is_empty(), "{:?}", browser.held);
+}
+
+fn going_elsewhere_refuses_what_is_held(browser: &mut Browser) {
+    let form = format!("{}/form.html", browser.site);
+    browser.open_guarded();
+    let here = browser.read(0).url;
+    click(browser, "Send");
+    let (sent, _) = browser.next_held(TAB);
+    browser.engine.navigate(TAB, &form).expect("a navigation");
+    let (id, what) = browser.next_held(TAB);
+    assert_eq!(what, page(form.clone()));
+    browser.engine.answer_held(sent, true);
+    // Straight after a refusal, too.
+    browser.refuse(TAB, id);
+    browser.engine.navigate(TAB, &form).expect("a navigation");
+    let (id, what) = browser.next_held(TAB);
+    assert_eq!(what, page(form));
+    browser.engine.answer_held(id, true);
+    browser.wait_to_read("Parcels arrive");
+    assert_eq!(browser.asked("/sent"), [""; 0]);
+
+    browser.open_guarded();
+    click(browser, "Send");
+    browser.next_held(TAB);
+    browser.engine.reload(TAB, &here).expect("a reload");
+    let (id, what) = browser.next_held(TAB);
+    assert_eq!(what, page(here));
+    browser.engine.answer_held(id, true);
+    browser.wait_for_load("the page again");
+    assert_eq!(browser.value("Name"), "");
+
+    click(browser, "Send");
+    let (id, _) = browser.next_held(TAB);
+    browser.engine.stop(TAB);
+    browser.engine.answer_held(id, true);
+    browser.stay_quiet();
+    assert_eq!(browser.asked("/sent"), [""; 0]);
+    assert!(browser.held.is_empty(), "{:?}", browser.held);
+}
+
+fn a_new_window_is_guarded_too(browser: &mut Browser) {
+    const WINDOW: TabId = TabId(2);
+    browser.open_guarded();
+    let sent = format!("{}/sent-window", browser.site);
+    for allow in [false, true] {
+        browser.opened.clear();
+        click(browser, "Send in a window");
+        // It can't be said where the load is held before the window has a tab.
+        browser.stay_quiet();
+        assert_eq!(browser.opened, [Some(TAB)]);
+        assert!(browser.held.is_empty(), "{:?}", browser.held);
+        browser.engine.adopt_webview(WINDOW, VIEW);
+        let (id, what) = browser.next_held(WINDOW);
+        assert_eq!(what, submission(sent.clone()));
+        assert_eq!(browser.asked("/sent-window"), [""; 0]);
+        if allow {
+            browser.engine.answer_held(id, true);
+            browser.wait_until_asked("/sent-window");
+        }
+        browser.engine.destroy_webview(WINDOW);
+        browser.stay_quiet();
+    }
+    assert_eq!(browser.asked("/sent-window"), [format!("POST {sent}")]);
+}
+
+fn a_new_tab_is_guarded_from_its_first_page(browser: &mut Browser) {
+    const NEW: TabId = TabId(3);
+    browser.open_guarded();
+    let url = format!("{}/form.html", browser.site);
+    browser.engine.set_guarded(NEW, true);
+    let made = browser.engine.create_webview(NEW, &url, VIEW);
+    made.expect("a web view");
+    let (id, what) = browser.next_held(NEW);
+    assert_eq!(what, page(url.clone()));
+    browser.stay_quiet();
+    assert_eq!(browser.asked("/form.html"), [""; 0]);
+    browser.refuse(NEW, id);
+    browser.engine.navigate(NEW, &url).expect("a navigation");
+    let (id, what) = browser.next_held(NEW);
+    assert_eq!(what, page(url.clone()));
+    browser.engine.answer_held(id, true);
+    browser.wait_until_asked("/form.html");
+    browser.engine.destroy_webview(NEW);
+    browser.engine.set_active_tab(Some(TAB));
+}
+
+fn closing_a_tab_refuses_what_is_held(browser: &mut Browser) {
+    browser.open_guarded();
+    click(browser, "Send");
+    let (id, _) = browser.next_held(TAB);
+    browser.engine.destroy_webview(TAB);
+    browser.engine.answer_held(id, true);
+    browser.stay_quiet();
+
+    // Before Blitz has even heard of the submission.
+    let url = format!("{}/leave.html", browser.site);
+    browser.engine.set_guarded(TAB, false);
+    let made = browser.engine.create_webview(TAB, &url, VIEW);
+    made.expect("a web view");
+    browser.wait_for_load("the page");
+    browser.engine.set_guarded(TAB, true);
+    browser.click_by_hand("Send");
+    // One spin lets the page submit. The request comes after it, and stays unheard of.
+    thread::sleep(QUIET);
+    browser.spin();
+    thread::sleep(QUIET);
+    browser.engine.destroy_webview(TAB);
+    browser.stay_quiet();
+    assert_eq!(browser.asked("/sent"), [""; 0]);
+    assert!(browser.held.is_empty(), "{:?}", browser.held);
+}
+
+fn a_tab_that_is_not_guarded_holds_nothing(browser: &mut Browser) {
+    browser.open_guarded();
+    browser.engine.set_guarded(TAB, false);
+    click(browser, "Send");
+    browser.wait_until_asked("/sent");
+    browser.stay_quiet();
+    assert_eq!(browser.asked("/sent").len(), 1);
+    assert!(browser.held.is_empty(), "{:?}", browser.held);
+}
+
+fn closing_the_browser_refuses_what_is_held(mut browser: Browser) {
+    browser.open_guarded();
+    click(&mut browser, "Send");
+    browser.next_held(TAB);
+    // This one has no tab yet.
+    click(&mut browser, "Send in a window");
+    browser.stay_quiet();
+    assert_eq!(browser.opened.pop_back(), Some(Some(TAB)));
+    let Browser { engine, log, .. } = browser;
+    drop(engine);
+    thread::sleep(QUIET);
+    let log = log.lock().expect("the log");
+    assert!(!log.iter().any(|entry| entry.contains("/sent")), "{log:?}");
 }

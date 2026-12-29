@@ -42,8 +42,8 @@ mod live {
 
     use blitz_core::TabId;
     use blitz_core::page::{
-        ItemKind, PageAction, PageAnswer, PageFailure, PageKey, PageNews, PageRequest, RequestId,
-        Seen,
+        HeldId, HeldWhat, ItemKind, PageAction, PageAnswer, PageFailure, PageKey, PageNews,
+        PageRequest, RequestId, Seen,
     };
     use euclid::Scale;
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
@@ -53,11 +53,12 @@ mod live {
         ImeEvent, InputEvent, InputEventId, InputEventResult, JSValue, JavaScriptEvaluationError,
         Key, KeyState, KeyboardEvent, LoadStatus, Location, Modifiers, MouseButton,
         MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey, OffscreenRenderingContext,
-        Opts, Preferences, RenderingContext, Servo, ServoBuilder, WebView, WebViewBuilder,
-        WebViewDelegate, WebViewId, WebViewPoint,
+        Opts, Preferences, RenderingContext, Servo, ServoBuilder, WebResourceLoad, WebView,
+        WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint,
     };
     use url::Url;
 
+    use crate::holding::{Holding, Leftovers, held_as};
     use crate::{
         DnsResolver, EngineConfig, EngineError, EngineEvent, IsolationMode, PageCursor,
         ViewportRect, WebEngine, page,
@@ -164,6 +165,9 @@ mod live {
         letting_go: RefCell<Vec<(InputEventId, TabId, RequestId)>>,
         /// Actions whose guard can end now.
         unguarded: RefCell<Vec<(TabId, RequestId)>>,
+        holding: Holding,
+        /// WebViews to ask again for the page that Blitz wants there.
+        ask_again: RefCell<Vec<WebViewId>>,
     }
 
     impl SharedState {
@@ -181,6 +185,8 @@ mod live {
                 awaited_input: Cell::new(None),
                 letting_go: RefCell::new(Vec::new()),
                 unguarded: RefCell::new(Vec::new()),
+                holding: Holding::default(),
+                ask_again: RefCell::new(Vec::new()),
             }
         }
 
@@ -190,6 +196,27 @@ mod live {
 
         fn push(&self, event: EngineEvent) {
             self.events.borrow_mut().push(event);
+        }
+
+        fn report_held(&self, tab: TabId, id: HeldId, what: HeldWhat) {
+            self.push(EngineEvent::Page(PageNews::Held { tab, id, what }));
+        }
+
+        /// Servo says nothing of a load that ends by being refused.
+        fn report_refused(&self, view: WebViewId) {
+            let tab = self.webview_to_tab.borrow().get(&view).copied();
+            if let Some(tab_id) = tab {
+                self.push(EngineEvent::LoadStatusChanged {
+                    tab_id,
+                    loading: false,
+                });
+            }
+        }
+
+        fn refuse_held(&self, view: WebViewId) {
+            if self.holding.refuse_all(view) {
+                self.report_refused(view);
+            }
         }
 
         /// Answer a page request, unless it has been answered already.
@@ -341,6 +368,24 @@ mod live {
             self.shared.input_handled(event, arrived);
         }
 
+        /// Every request comes by here before it leaves the PC. Dropping `load` lets it go.
+        fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
+            if load.request().is_for_main_frame {
+                self.shared.holding.page_requested(webview.id());
+            }
+            let Some(what) = held_as(load.request()) else {
+                return;
+            };
+            let tab = self.shared.tab_for(&webview);
+            if !self.shared.holding.is_guarded(webview.id(), tab) {
+                return;
+            }
+            let id = self.shared.holding.hold(webview.id(), what.clone(), load);
+            if let Some(tab) = tab {
+                self.shared.report_held(tab, id, what);
+            }
+        }
+
         /// `target="_blank"` links and `window.open`.
         fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
             let webview = request
@@ -350,10 +395,14 @@ mod live {
                 .hidpi_scale_factor(parent.hidpi_scale_factor())
                 .build();
             let url = webview.url();
+            let opener = self.shared.tab_for(&parent);
+            if self.shared.holding.is_guarded(parent.id(), opener) {
+                self.shared.holding.guard_window(webview.id());
+            }
             self.shared.unadopted.borrow_mut().push_back(webview);
             self.shared.push(EngineEvent::WebViewOpened {
                 url: url.map_or_else(|| "about:blank".to_string(), String::from),
-                opener: self.shared.tab_for(&parent),
+                opener,
             });
         }
 
@@ -430,10 +479,9 @@ mod live {
             on_frame_ready: Rc<dyn Fn()>,
         ) -> Self {
             let context = Rc::clone(&rendering_context) as Rc<dyn RenderingContext>;
-            Self {
-                offscreen: Some(rendering_context),
-                ..Self::start(config, context, waker, scale_factor, on_frame_ready)
-            }
+            let mut engine = Self::start(config, context, waker, scale_factor, on_frame_ready);
+            engine.offscreen = Some(rendering_context);
+            engine
         }
 
         /// A [`ServoEngine`] without a window, for tests that need real pages.
@@ -463,6 +511,7 @@ mod live {
                 .preferences(preferences)
                 .event_loop_waker(waker)
                 .build();
+            servo.set_delegate(Rc::new(Leftovers));
 
             let shared = Rc::new(SharedState::new());
             let delegate = Rc::new(BlitzWebViewDelegate {
@@ -602,6 +651,14 @@ mod live {
         }
     }
 
+    impl Drop for ServoEngine {
+        fn drop(&mut self) {
+            self.shared.holding.close_all();
+            // They hold on to the delegate, which holds on to them.
+            drop(self.shared.unadopted.take());
+        }
+    }
+
     impl WebEngine for ServoEngine {
         fn backend_name(&self) -> &'static str {
             "Servo 0.9 + SpiderMonkey (WebRender GPU)"
@@ -648,11 +705,23 @@ mod live {
             }
             let parsed = Url::parse(url).map_err(|_| EngineError::InvalidUrl(url.to_string()))?;
             if let Some(webview) = self.views.get(&tab_id) {
+                self.shared.refuse_held(webview.id());
+                if self.shared.holding.is_settling(webview.id()) && webview.url().is_none() {
+                    // Servo opens nothing in a WebView whose first page was refused.
+                    self.destroy_webview(tab_id);
+                }
+            }
+            if let Some(webview) = self.views.get(&tab_id) {
                 self.shared
                     .expecting_host_nav
                     .borrow_mut()
                     .insert(webview.id());
-                webview.load(parsed);
+                if self.shared.holding.is_settling(webview.id()) {
+                    self.shared.holding.want(webview.id(), parsed);
+                    self.ask_for_wanted(webview);
+                } else {
+                    webview.load(parsed);
+                }
             } else {
                 let _ = self.ensure_webview(tab_id, parsed, None);
             }
@@ -665,7 +734,12 @@ mod live {
                 return Ok(());
             }
             if let Some(webview) = self.views.get(&tab_id) {
-                webview.reload();
+                self.shared.refuse_held(webview.id());
+                if self.shared.holding.is_settling(webview.id()) {
+                    self.navigate(tab_id, url)?;
+                } else {
+                    webview.reload();
+                }
                 self.shared
                     .give_up(&PageFailure::NotReady, |one| one.tab == tab_id);
                 Ok(())
@@ -685,6 +759,7 @@ mod live {
 
         fn destroy_webview(&mut self, tab_id: TabId) {
             if let Some(webview) = self.views.remove(&tab_id) {
+                self.shared.holding.close(webview.id());
                 self.shared
                     .webview_to_tab
                     .borrow_mut()
@@ -713,6 +788,7 @@ mod live {
 
         fn stop(&mut self, tab_id: TabId) {
             if let Some(webview) = self.views.get(&tab_id) {
+                self.shared.refuse_held(webview.id());
                 webview.evaluate_javascript("window.stop()", |_| {});
             }
         }
@@ -721,12 +797,27 @@ mod live {
             let Some(webview) = self.shared.unadopted.borrow_mut().pop_front() else {
                 return;
             };
+            // Nothing of a page that was in the tab before may be left waiting.
+            self.destroy_webview(tab_id);
             self.shared
                 .webview_to_tab
                 .borrow_mut()
                 .insert(webview.id(), tab_id);
+            for (id, what) in self.shared.holding.adopt(webview.id(), tab_id) {
+                self.shared.report_held(tab_id, id, what);
+            }
             self.views.insert(tab_id, webview);
             let _ = self.resize(tab_id, viewport);
+        }
+
+        fn set_guarded(&mut self, tab: TabId, guarded: bool) {
+            self.shared.holding.set_guarded(tab, guarded);
+        }
+
+        fn answer_held(&mut self, id: HeldId, allow: bool) {
+            if let Some(view) = self.shared.holding.answer(id, allow) {
+                self.shared.report_refused(view);
+            }
         }
 
         fn page_request(&mut self, tab: TabId, request: RequestId, what: PageRequest) {
@@ -820,6 +911,11 @@ mod live {
             });
             self.go_on();
             self.end_guards();
+            for view in self.shared.ask_again.take() {
+                if let Some(webview) = self.views.values().find(|one| one.id() == view) {
+                    self.ask_for_wanted(webview);
+                }
+            }
         }
 
         fn reclaim_memory(&mut self) {
@@ -837,6 +933,18 @@ mod live {
     }
 
     impl ServoEngine {
+        /// Ask Servo for the page that Blitz wants in a WebView, and again once its present page has
+        /// answered to something, until the request for it comes by.
+        fn ask_for_wanted(&self, webview: &WebView) {
+            let view = webview.id();
+            let Some(url) = self.shared.holding.wanted(view, PAGE_PATIENCE) else {
+                return;
+            };
+            webview.load(url);
+            let shared = Rc::clone(&self.shared);
+            webview.evaluate_javascript("0", move |_| shared.ask_again.borrow_mut().push(view));
+        }
+
         fn sync_visibility(&self) {
             for (&id, webview) in &self.views {
                 if Some(id) == self.active_tab {

@@ -155,7 +155,8 @@ pub enum PageFailure {
     Broken,
 }
 
-/// The kind of load being held.
+/// The kind of load being held. `url` is the whole address, or empty if it isn't known: after a
+/// redirect the engine can't tell where the load goes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HeldWhat {
     Page { url: String },
