@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_config::BlitzConfig;
 use blitz_runtime::blitz_core::page::{Choice, ControlId, DialogKind};
+use blitz_runtime::blitz_engine::EngineEvent;
 use blitz_runtime::blitz_storage::Chat;
 use blitz_ui::geometry::Rect;
 use blitz_ui::{
@@ -160,13 +161,26 @@ impl Capture {
             .unwrap_or_else(Instant::now);
         let tab = match self.scene.as_str() {
             "typing-address" | "address" => 2,
-            "page" | "right-page" | "page-error" | "ai-one-tab" | "ai-two-tabs" | "ai-reading"
-            | "ai-answer" | "ai-error" | "page-dropdown" | "page-dialog" => 1,
+            "page" | "right-page" | "address-in-doubt" | "page-error" | "ai-one-tab"
+            | "ai-two-tabs" | "ai-reading" | "ai-answer" | "ai-error" | "page-dropdown"
+            | "page-dialog" => 1,
             _ if self.works_on_expenses() => backend.model.tabs.len() - 1,
             _ => 0,
         };
         let id = backend.model.tabs[tab].id;
         backend.dispatch(BrowserCommand::ActivateTab(id));
+        if self.scene == "address-in-doubt" {
+            let title = backend.model.tabs[tab].title.clone();
+            let claimed = backend.model.tabs[tab].url.clone();
+            backend.report([
+                EngineEvent::AddressInDoubt {
+                    tab_id: id,
+                    claimed,
+                    replace_current: true,
+                },
+                EngineEvent::TitleChanged { tab_id: id, title },
+            ]);
+        }
         let model = &mut backend.model;
         model.clock = "21:08".to_string();
         model.now_unix_secs = chrono::Local::now().timestamp();
@@ -215,7 +229,7 @@ impl Capture {
                     detail: "Check your internet connection or try again in a moment.".to_string(),
                 });
             }
-            "expenses" => {}
+            "expenses" | "address-in-doubt" => {}
             "page-dropdown" => stage_dropdown(ui, model, past),
             "page-dialog" => {
                 model.dialog = Some(PageDialog {

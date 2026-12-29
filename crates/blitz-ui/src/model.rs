@@ -2,7 +2,7 @@
 
 use blitz_runtime::blitz_config::SearchEngine;
 use blitz_runtime::blitz_core::page::{Choice, ControlId, DialogKind};
-use blitz_runtime::blitz_core::{TabId, TabState};
+use blitz_runtime::blitz_core::{AddressState, TabId, TabState};
 use blitz_runtime::blitz_storage::{Bookmark, Chat, HistoryEntry};
 use blitz_runtime::{BrowserSnapshot, TabSnapshot};
 
@@ -210,11 +210,32 @@ impl UiModel {
     }
 }
 
+/// Said instead of an address that the page in place may not have.
+const DOUBTFUL_ADDRESS: &str = "Address can’t be confirmed";
+
+/// Whether the page in place may be of another site than the engine says.
+#[must_use]
+pub fn is_doubtful(tab: &TabSnapshot) -> bool {
+    tab.address == AddressState::Doubtful
+}
+
+/// Address-bar text for a tab, or what is said if its address is in doubt.
+#[must_use]
+pub fn shown_address(tab: &TabSnapshot) -> &str {
+    if is_doubtful(tab) {
+        DOUBTFUL_ADDRESS
+    } else {
+        display_url(&tab.url)
+    }
+}
+
 /// Title shown for a tab.
 #[must_use]
 pub fn tab_title(tab: &TabSnapshot) -> &str {
     if tab.url == NEW_TAB_URL {
         "New tab"
+    } else if is_doubtful(tab) && tab.title.trim().is_empty() {
+        DOUBTFUL_ADDRESS
     } else if tab.title.trim().is_empty() {
         host(&tab.url)
     } else {

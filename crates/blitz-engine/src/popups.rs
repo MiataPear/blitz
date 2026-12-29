@@ -177,6 +177,31 @@ impl PopUps {
         )
     }
 
+    /// See [`Naming::is_doubtful`].
+    pub fn is_doubtful(&self, view: WebViewId) -> bool {
+        self.naming.borrow().is_doubtful(view)
+    }
+
+    /// See [`Naming::is_wrong`].
+    pub fn is_wrong(&self, view: WebViewId) -> bool {
+        self.naming.borrow().is_wrong(view)
+    }
+
+    /// See [`Naming::can_miss`].
+    pub fn can_miss(&self, view: WebViewId) -> bool {
+        self.naming.borrow().can_miss(view)
+    }
+
+    /// See [`Naming::checked`].
+    pub fn checked(&self, view: WebViewId) {
+        self.naming.borrow_mut().checked(view);
+    }
+
+    /// Whether an address that a page gave is certainly of the site that its WebView shows.
+    pub fn is_at(&self, view: WebViewId, address: &str) -> bool {
+        Url::parse(address).is_ok_and(|url| self.naming.borrow().is_at(view, site(&url).as_deref()))
+    }
+
     /// Whether Blitz should ask the page of a WebView to say which document it is.
     pub fn is_unasked(&self, view: WebViewId) -> bool {
         self.naming.borrow_mut().is_unasked(view)

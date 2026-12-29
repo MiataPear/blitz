@@ -77,6 +77,7 @@ pub struct Seen {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageReading {
     pub document: u64,
+    /// Empty if it is not certain that the page is from there.
     pub url: String,
     pub title: String,
     /// Items appear in place, as `[12 button] Save`.

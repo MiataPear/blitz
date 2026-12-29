@@ -1,4 +1,4 @@
-//! Which site a pop-up is from.
+//! Which site a pop-up is from, and whether the address of a tab is certain.
 //!
 //! Servo names the document that asks only by a number, and says apart from that, over another
 //! channel, when a page takes the place of another. An old page can go on asking for as long as it
@@ -20,6 +20,11 @@
 //! reports both steps. So once a page may have replaced one of another site, a document that was not
 //! named before the WebView went through its history gets no name, until a page of another site has
 //! certainly been loaded.
+//!
+//! The same goes for the address of the WebView. It is in doubt in that last case, until the page in
+//! place turns out to be none that replaced another. It is also in doubt when a page started where
+//! Servo can leave out that it took over, until Servo says where the WebView is or the page does. A
+//! page that doesn't answer stays in doubt.
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -33,17 +38,35 @@ const MAX_NAMED: usize = 8;
 const MAX_ASKED: usize = 256;
 
 /// What a WebView shows.
+#[allow(clippy::struct_excessive_bools)] // Each is a doubt of its own.
 struct Place<D> {
     site: Option<String>,
-    /// How often it got another site, or went through its history.
+    /// How often it got another site, went through its history, or got a page to suspect.
     moves: u64,
     /// Documents whose site is known. A document never gets another one.
     named: Vec<(D, Option<String>)>,
     history: History,
-    /// Whether a page may have replaced one of another site, and so may have its history entries.
+    /// Whether an unknown page may have replaced one of another site, and so may have its history
+    /// entries.
     mixed: bool,
+    /// Whether the page in place may have done so and is still to be named. If it is not named before
+    /// another one comes, it stays unknown.
+    suspected: bool,
+    /// The named documents that may have done so.
+    suspects: Vec<D>,
+    /// Whether the page in place may be one of those. A page that replaces it inherits its entries.
+    inherits: bool,
     /// Whether the page in place may have the address of such an entry.
     doubtful: bool,
+    /// Whether some page had more than one history entry. Only then does one that replaces a page get
+    /// entries besides its own.
+    shared: bool,
+    /// Whether a page started where Servo can leave out that it took over.
+    started: bool,
+    /// Whether that is still open although Servo was asked, or a page says that it is of another site.
+    missed: bool,
+    /// Whether the page in place is known to be of another site.
+    wrong: bool,
 }
 
 /// What Servo reports of a WebView's history.
@@ -56,6 +79,8 @@ pub struct History {
     /// Whether an entry after the current one has the address of the entry before it. The entries of
     /// frames and those of `pushState` do. Only if there is one can Servo leave a page out.
     repeats: bool,
+    /// Whether the page of the current entry may have the one before or after it as well.
+    shared: bool,
 }
 
 impl History {
@@ -71,6 +96,13 @@ impl History {
             repeats: later
                 .windows(2)
                 .any(|two| two[0].as_ref() == two[1].as_ref()),
+            // An entry of `pushState` has the address of the one after it, at first.
+            shared: entries
+                .get(current.saturating_sub(1)..)
+                .unwrap_or_default()
+                .windows(2)
+                .take(2)
+                .any(|two| same_page(two[0].as_ref(), two[1].as_ref())),
         }
     }
 
@@ -93,6 +125,11 @@ impl History {
             self.has_later() && self.len == before.len && self.current != before.current;
         !added && !travelled
     }
+}
+
+/// Whether two addresses differ at most in their fragment.
+fn same_page(one: &str, other: &str) -> bool {
+    one.split('#').next() == other.split('#').next()
 }
 
 struct Question<V, D> {
@@ -140,6 +177,41 @@ impl<V: Copy + Eq + Hash, D: Copy + PartialEq> Naming<V, D> {
     pub fn started(&mut self, view: V) {
         note(&mut self.starting, view);
         note(&mut self.unasked, view);
+        if let Some(place) = self.places.get_mut(&view) {
+            place.started |= place.history.repeats;
+        }
+    }
+
+    /// Servo was asked where a WebView is after its last page had started, and has answered.
+    pub fn checked(&mut self, view: V) {
+        if let Some(place) = self.places.get_mut(&view) {
+            place.missed |= place.started;
+        }
+    }
+
+    /// Whether Servo can leave out that a page takes over in a WebView.
+    pub fn can_miss(&self, view: V) -> bool {
+        self.places
+            .get(&view)
+            .is_some_and(|place| place.history.repeats)
+    }
+
+    /// Whether the page in place may be of another site than Servo says.
+    pub fn is_doubtful(&self, view: V) -> bool {
+        self.places
+            .get(&view)
+            .is_some_and(|place| place.doubtful || place.missed || place.wrong)
+    }
+
+    /// Whether the page in place is certainly of another site than Servo says.
+    pub fn is_wrong(&self, view: V) -> bool {
+        self.places.get(&view).is_some_and(|place| place.wrong)
+    }
+
+    /// Whether a WebView certainly shows a page of `site`.
+    pub fn is_at(&self, view: V, site: Option<&str>) -> bool {
+        let place = self.places.get(&view);
+        !self.is_doubtful(view) && place.is_some_and(|place| place.site.as_deref() == site)
     }
 
     /// A WebView shows a page of `site`. Returns whether it was of another site before.
@@ -154,20 +226,38 @@ impl<V: Copy + Eq + Hash, D: Copy + PartialEq> Naming<V, D> {
         };
         let moved = place.site != site;
         let before = &place.history;
-        let travelled = history.may_be_travelled(before);
+        let elsewhere = history.current != before.current || history.len != before.len;
+        let changed = moved || elsewhere;
+        // Otherwise only the entry in place has changed.
+        let travelled = changed && history.may_be_travelled(before);
         if travelled {
             // As it was before this: a page that has just replaced another has its own address.
-            place.doubtful |= place.mixed;
+            place.doubtful |= place.mixed || place.suspected || !place.suspects.is_empty();
         } else if moved {
             place.doubtful = false;
         }
-        if moved && place.site.is_some() && history.may_be_replaced(before) {
-            place.mixed = true;
-        }
-        let elsewhere = history.current != before.current || history.len != before.len;
-        let changed = moved || (travelled && elsewhere);
         if changed {
+            place.mixed |= std::mem::take(&mut place.suspected);
+        }
+        let replaced = history.may_be_replaced(before);
+        // Servo can leave out an entry that was added just before.
+        let shared = place.shared || before.repeats;
+        let suspicious = replaced && (place.inherits || (shared && moved && place.site.is_some()));
+        place.suspected |= suspicious;
+        place.inherits = suspicious
+            || (place.inherits && !changed)
+            || (travelled && (place.mixed || !place.suspects.is_empty()));
+        place.shared |= history.shared;
+        if changed && !history.repeats {
+            place.started = false;
+            place.missed = false;
+        }
+        if moved || travelled {
+            place.wrong = false;
             place.site = site;
+        }
+        let changed = moved || travelled || suspicious;
+        if changed {
             place.moves += 1;
         }
         place.history = history;
@@ -178,13 +268,21 @@ impl<V: Copy + Eq + Hash, D: Copy + PartialEq> Naming<V, D> {
     }
 
     fn show(&mut self, view: V, site: Option<String>, history: History) {
+        let shared = history.shared;
         let place = Place {
             site,
             moves: 0,
             named: Vec::new(),
             history,
             mixed: false,
+            suspected: false,
+            suspects: Vec::new(),
+            inherits: false,
             doubtful: false,
+            shared,
+            started: false,
+            missed: false,
+            wrong: false,
         };
         self.places.insert(view, place);
         note(&mut self.unasked, view);
@@ -247,18 +345,44 @@ impl<V: Copy + Eq + Hash, D: Copy + PartialEq> Naming<V, D> {
         if question.moves != Some(place.moves) {
             return None;
         }
+        if site.is_some() && site != place.site {
+            // Servo would have said so before, had it not left it out.
+            place.missed = true;
+        }
         let document = question.by?;
         let known = place.named.iter().position(|(one, _)| *one == document);
         if let Some(at) = known.filter(|at| place.named[*at].1.is_some()) {
             // It is the last to be forgotten.
             let known = place.named.remove(at);
+            // It was there before, so it has replaced nothing now. One that Servo left out would be new.
+            place.suspected = false;
+            place.inherits = place.suspects.contains(&document);
+            if known.1 == place.site {
+                place.doubtful = false;
+            } else {
+                place.wrong = true;
+            }
             place.named.push(known);
-        } else if site == place.site && !place.doubtful {
+        } else if site == place.site && !(place.doubtful && place.mixed) {
+            // All that may have the address of another page are known, and it is none of them. If it
+            // has only just replaced one itself, it has its own.
+            place.doubtful = false;
             if let Some(at) = known {
                 place.named.remove(at);
             }
+            // It is new, so it is the page that started.
+            place.started = false;
+            place.missed = false;
             if place.named.len() >= MAX_NAMED {
-                place.named.remove(0);
+                let (oldest, _) = place.named.remove(0);
+                place.mixed |= place.suspects.contains(&oldest);
+            }
+            // One that Servo left out could answer for the one in place.
+            if site.is_some() && !place.history.repeats {
+                place.inherits = std::mem::take(&mut place.suspected);
+                if place.inherits {
+                    place.suspects.push(document);
+                }
             }
             place.named.push((document, site));
         }
@@ -311,7 +435,7 @@ mod tests {
 
     /// The WebView shows this one of its history entries. An entry is a site, and maybe a path.
     fn go(naming: &mut Naming<u8, u32>, entries: &[&str], current: usize) -> bool {
-        let site = entries[current].split('/').next().map(String::from);
+        let site = entries[current].split(['/', '#']).next().map(String::from);
         naming.arrived(VIEW, site, History::new(entries, current))
     }
 
@@ -421,17 +545,17 @@ mod tests {
     #[test]
     fn a_page_that_replaced_another_never_has_its_name() {
         let mut naming = on_old_page();
-        go(&mut naming, &["old.example", "old.example/#a"], 1);
+        go(&mut naming, &["old.example", "old.example#a"], 1);
         go(&mut naming, &["old.example", "new.example"], 1);
         // It has not answered yet. Now its address is that of the page before.
-        go(&mut naming, &["old.example", "old.example/#a"], 0);
+        go(&mut naming, &["old.example", "old.example#a"], 0);
         say(&mut naming, NEW, "old.example");
         assert_eq!(naming.site_of(VIEW, NEW), None);
         // Entries that it adds make no difference, and nor does going on and back again.
-        go(&mut naming, &["old.example", "old.example/#b"], 1);
+        go(&mut naming, &["old.example", "old.example#b"], 1);
         say(&mut naming, NEW, "old.example");
         assert_eq!(naming.site_of(VIEW, NEW), None);
-        let on = ["old.example", "old.example/#b", "third.example"];
+        let on = ["old.example", "old.example#b", "third.example"];
         go(&mut naming, &on, 2);
         say(&mut naming, 12, "third.example");
         assert_eq!(naming.site_of(VIEW, 12), Some("third.example"));
@@ -444,17 +568,17 @@ mod tests {
     fn a_replacement_counts_even_if_frames_or_unreported_entries_hide_it() {
         // The entry of a frame went away with it.
         let mut naming = on_old_page();
-        let frame = ["old.example", "old.example/#a", "old.example/#a"];
+        let frame = ["old.example", "old.example#a", "old.example#a"];
         go(&mut naming, &frame, 2);
         go(&mut naming, &["old.example", "new.example"], 1);
-        go(&mut naming, &["old.example", "old.example/#a"], 0);
+        go(&mut naming, &["old.example", "old.example#a"], 0);
         say(&mut naming, NEW, "old.example");
         assert_eq!(naming.site_of(VIEW, NEW), None);
 
         // An entry that was added was left out.
         let mut naming = on_old_page();
-        go(&mut naming, &["old.example", "old.example/#a", "x", "x"], 1);
-        let now = ["old.example", "old.example/#a", "new.example"];
+        go(&mut naming, &["old.example", "old.example#a", "x", "x"], 1);
+        let now = ["old.example", "old.example#a", "new.example"];
         go(&mut naming, &now, 2);
         go(&mut naming, &now, 0);
         say(&mut naming, NEW, "old.example");
@@ -475,5 +599,140 @@ mod tests {
         // Even a page that is new, as Servo had let go of it.
         say(&mut naming, 23, "old.example");
         assert_eq!(naming.site_of(VIEW, 23), Some("old.example"));
+    }
+
+    #[test]
+    fn a_page_with_the_address_of_another_is_doubtful_until_it_is_known() {
+        // Whether it was known before it took the address.
+        for known in [false, true] {
+            let mut naming = on_old_page();
+            go(&mut naming, &["old.example", "old.example#a"], 1);
+            go(&mut naming, &["old.example", "new.example"], 1);
+            assert!(!naming.is_doubtful(VIEW));
+            if known {
+                say(&mut naming, NEW, "new.example");
+            }
+            go(&mut naming, &["old.example", "old.example#a"], 0);
+            assert!(naming.is_doubtful(VIEW), "nobody has asked it yet");
+            say(&mut naming, NEW, "old.example");
+            assert!(naming.is_doubtful(VIEW));
+            assert_eq!(naming.is_wrong(VIEW), known);
+            assert!(!naming.is_at(VIEW, Some("old.example")));
+            // An entry that it adds or changes does not help it.
+            go(&mut naming, &["old.example/b", "old.example#a"], 0);
+            go(&mut naming, &["old.example", "old.example#b"], 1);
+            say(&mut naming, NEW, "old.example");
+            assert!(naming.is_doubtful(VIEW));
+            // A page of another site does.
+            let on = ["old.example", "old.example#b", "third.example"];
+            go(&mut naming, &on, 2);
+            assert!(naming.is_at(VIEW, Some("third.example")));
+            // So does an old page that was known all the time.
+            go(&mut naming, &on, 0);
+            assert!(naming.is_doubtful(VIEW));
+            say(&mut naming, OLD, "old.example");
+            assert!(naming.is_at(VIEW, Some("old.example")));
+        }
+    }
+
+    #[test]
+    fn a_page_that_had_one_entry_leaves_nothing_to_its_successor() {
+        let mut naming = on_old_page();
+        go(&mut naming, &["old.example", "login.example"], 1);
+        go(&mut naming, &["old.example", "old.example/home"], 1);
+        go(&mut naming, &["old.example", "old.example/home"], 0);
+        assert!(!naming.is_doubtful(VIEW));
+    }
+
+    #[test]
+    fn a_page_that_may_have_been_left_out_is_doubtful() {
+        let dead = ["old.example", "x.example", "x.example"];
+        let at_risk = || {
+            let mut naming = on_old_page();
+            go(&mut naming, &dead, 2);
+            go(&mut naming, &dead, 0);
+            say(&mut naming, OLD, "old.example");
+            assert!(naming.can_miss(VIEW));
+            naming.checked(VIEW);
+            assert!(!naming.is_doubtful(VIEW), "no page has started");
+            naming.started(VIEW);
+            assert!(!naming.is_doubtful(VIEW), "Servo was not asked yet");
+            naming
+        };
+        // Servo says where it is.
+        let mut naming = at_risk();
+        go(&mut naming, &["old.example", "new.example"], 1);
+        naming.checked(VIEW);
+        assert!(naming.is_at(VIEW, Some("new.example")));
+        assert!(!naming.can_miss(VIEW));
+
+        // It says nothing new, and the page in place is still the old one.
+        let mut naming = at_risk();
+        go(&mut naming, &dead, 0);
+        naming.checked(VIEW);
+        assert!(naming.is_doubtful(VIEW));
+        say(&mut naming, OLD, "old.example");
+        assert!(naming.is_doubtful(VIEW));
+        // A reload.
+        say(&mut naming, NEW, "old.example");
+        assert!(!naming.is_doubtful(VIEW));
+
+        // The page itself says that it is another one.
+        let mut naming = at_risk();
+        let text = naming.ask(VIEW);
+        naming.answered(&text, Some("new.example".into()));
+        assert!(naming.is_doubtful(VIEW));
+    }
+
+    #[test]
+    fn a_page_inherits_what_the_one_it_replaced_had_taken_over() {
+        const NEXT: u32 = 12;
+        // Whether the page that is replaced answers only after that.
+        for late in [false, true] {
+            let mut naming = on_old_page();
+            go(&mut naming, &["old.example", "old.example#a"], 1);
+            go(&mut naming, &["old.example", "new.example"], 1);
+            let text = naming.ask(VIEW);
+            naming.is_ours(VIEW, NEW, &text);
+            if !late {
+                naming.answered(&text, Some("new.example".into()));
+            }
+            go(&mut naming, &["old.example", "new.example/next"], 1);
+            if late {
+                naming.answered(&text, Some("new.example".into()));
+            }
+            go(&mut naming, &["old.example", "old.example#a"], 0);
+            say(&mut naming, NEXT, "old.example");
+            assert!(naming.is_doubtful(VIEW), "{late}");
+        }
+    }
+
+    #[test]
+    fn pages_that_are_all_known_leave_no_doubt() {
+        let mut naming = on_old_page();
+        let on = ["old.example", "old.example#a", "new.example"];
+        // It may have replaced a page, for all that Servo says.
+        go(&mut naming, &["old.example", "old.example#a", "x", "x"], 1);
+        go(&mut naming, &on, 2);
+        say(&mut naming, NEW, "new.example");
+        go(&mut naming, &on, 1);
+        assert!(naming.is_doubtful(VIEW), "it could be the new page");
+        say(&mut naming, OLD, "old.example");
+        assert!(!naming.is_doubtful(VIEW));
+        // Going back by no pages, as Blitz does to see where it is, changes nothing.
+        let ahead = ["old.example", "old.example#a", "x", "x"];
+        go(&mut naming, &ahead, 1);
+        say(&mut naming, OLD, "old.example");
+        go(&mut naming, &ahead, 1);
+        // A new page, for which Servo reports the same as for one from the history.
+        go(&mut naming, &on, 2);
+        say(&mut naming, 13, "new.example");
+        assert!(!naming.is_doubtful(VIEW));
+        go(&mut naming, &on, 1);
+        say(&mut naming, OLD, "old.example");
+        // Another copy of the last page.
+        go(&mut naming, &on, 2);
+        say(&mut naming, 12, "new.example");
+        assert!(!naming.is_doubtful(VIEW));
     }
 }

@@ -54,12 +54,12 @@ mod live {
         JSValue, JavaScriptEvaluationError, Key, KeyState, KeyboardEvent, LoadStatus, Location,
         Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey,
         OffscreenRenderingContext, Opts, Preferences, RenderingContext, SelectElement,
-        SelectElementOption, SelectElementOptionOrOptgroup, Servo, ServoBuilder, WebResourceLoad,
-        WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint,
+        SelectElementOption, SelectElementOptionOrOptgroup, Servo, ServoBuilder, TraversalId,
+        WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint,
     };
     use url::Url;
 
-    use crate::holding::{Holding, Leftovers, needs_answer};
+    use crate::holding::{Holding, Leftovers, Overdue, needs_answer};
     use crate::popups::PopUps;
     use crate::{
         DnsResolver, EngineConfig, EngineError, EngineEvent, IsolationMode, PageCursor,
@@ -80,6 +80,9 @@ mod live {
     /// How long a page can take to report a dropdown's choices after a key. A healthy one takes
     /// milliseconds, and a list that turns up later could take a key meant for something else.
     const LIST_PATIENCE: Duration = Duration::from_secs(1);
+
+    /// How often Servo is asked where a WebView is, while it can leave out that a page took over.
+    const CHECK_EVERY: Duration = Duration::from_millis(250);
 
     static RUSTLS_INIT: Once = Once::new();
 
@@ -188,6 +191,16 @@ mod live {
         several: bool,
     }
 
+    /// Servo is asked again and again where a WebView is, for as long as a page can be on its way there
+    /// without more news of it.
+    struct Check {
+        /// The last question, until it is answered.
+        open: Option<TraversalId>,
+        since: Instant,
+        /// When there was a sign of such a page.
+        sign: Instant,
+    }
+
     struct SharedState {
         webview_to_tab: RefCell<HashMap<WebViewId, TabId>>,
         last_history_index: RefCell<HashMap<WebViewId, usize>>,
@@ -210,6 +223,10 @@ mod live {
         ask_again: RefCell<Vec<WebViewId>>,
         dropdowns: RefCell<Vec<Dropdown>>,
         popups: PopUps,
+        /// WebViews whose address was reported to be in doubt, and what Servo said it was at first.
+        /// The page in place can change it from then on.
+        doubted: RefCell<HashMap<WebViewId, Url>>,
+        checks: RefCell<HashMap<WebViewId, Check>>,
         last_control: Cell<u64>,
         /// Presses and keys on their way that may be for a dropdown, the tabs they are for, and
         /// whether each is a key.
@@ -241,6 +258,8 @@ mod live {
                 ask_again: RefCell::new(Vec::new()),
                 dropdowns: RefCell::new(Vec::new()),
                 popups: PopUps::default(),
+                doubted: RefCell::new(HashMap::new()),
+                checks: RefCell::new(HashMap::new()),
                 last_control: Cell::new(0),
                 for_dropdown: RefCell::new(Vec::new()),
                 arrived_for_dropdown: RefCell::new(Vec::new()),
@@ -266,6 +285,85 @@ mod live {
             let id = ControlId(self.last_control.get() + 1);
             self.last_control.set(id.0);
             id
+        }
+
+        /// Report the address that Servo gives, or that it is in doubt.
+        fn report_address(&self, tab_id: TabId, view: WebViewId, url: &Url, replace_current: bool) {
+            let url_text = url.to_string();
+            let mut doubted = self.doubted.borrow_mut();
+            self.push(if self.popups.is_doubtful(view) {
+                doubted.entry(view).or_insert_with(|| url.clone());
+                EngineEvent::AddressInDoubt {
+                    tab_id,
+                    claimed: url_text,
+                    replace_current,
+                }
+            } else {
+                doubted.remove(&view);
+                EngineEvent::UrlChanged {
+                    tab_id,
+                    url: url_text,
+                    replace_current,
+                }
+            });
+        }
+
+        /// Ask Servo where a WebView is, if a page is on its way there and Servo can leave out that it
+        /// takes over. Going back by no pages makes it say so, and show the page in place: when it
+        /// leaves one out, the page before stays on screen and gets the clicks.
+        fn check(&self, webview: &WebView) {
+            let view = webview.id();
+            if self.popups.can_miss(view) {
+                let now = Instant::now();
+                let check = Check {
+                    open: Some(webview.go_back(0)),
+                    since: now,
+                    sign: now,
+                };
+                self.checks.borrow_mut().insert(view, check);
+            }
+        }
+
+        /// A WebView came to where Servo can leave pages out. One may have been on its way before that.
+        fn watch(&self, view: WebViewId) {
+            if self.popups.can_miss(view) {
+                let now = Instant::now();
+                self.checks.borrow_mut().entry(view).or_insert(Check {
+                    open: None,
+                    since: now,
+                    sign: now,
+                });
+            }
+        }
+
+        /// Ask again if it is time. The start of a page is a sign too, but Servo doesn't tell of it if the
+        /// page before has only started as well.
+        fn check_again(&self, webview: &WebView) {
+            let view = webview.id();
+            let mut checks = self.checks.borrow_mut();
+            let Some(check) = checks.get_mut(&view) else {
+                return;
+            };
+            let silent = webview.load_status() == LoadStatus::Started;
+            if !self.popups.can_miss(view) || (!silent && check.sign.elapsed() >= PAGE_PATIENCE) {
+                checks.remove(&view);
+            } else if check.open.is_none() && check.since.elapsed() >= CHECK_EVERY {
+                check.open = Some(webview.go_back(0));
+                check.since = Instant::now();
+            }
+        }
+
+        /// A page that Blitz asked for won't come. A WebView that has shown none has nothing to stay on.
+        fn report_stayed(&self, tab_id: TabId, view: WebViewId) {
+            if self.last_history_index.borrow().contains_key(&view) {
+                self.push(EngineEvent::PageStayed { tab_id });
+            }
+        }
+
+        /// Another page is asked for, so what became of the one before doesn't matter.
+        fn forget_stayed(&self, tab_id: TabId) {
+            let stayed = EngineEvent::PageStayed { tab_id };
+            self.events.borrow_mut().retain(|event| *event != stayed);
         }
 
         fn report_popups(&self) {
@@ -356,6 +454,7 @@ mod live {
             self.popups.stay(view);
             let tab = self.webview_to_tab.borrow().get(&view).copied();
             if let Some(tab_id) = tab {
+                self.report_stayed(tab_id, view);
                 self.push(EngineEvent::LoadStatusChanged {
                     tab_id,
                     loading: false,
@@ -484,14 +583,12 @@ mod live {
                 self.shared.holding.is_opening(view),
             );
             self.shared.push_news(gone);
-            let Some(tab_id) = self.shared.tab_for(&webview) else {
-                return;
-            };
+            self.shared.watch(view);
             let Some(url) = entries.get(current) else {
                 return;
             };
-            let raw = url.as_str();
-            if raw == "about:blank" {
+            if url.as_str() == "about:blank" && before.is_none() {
+                // What a new tab shows before its first page.
                 return;
             }
             let prev = self
@@ -499,15 +596,26 @@ mod live {
                 .last_history_index
                 .borrow_mut()
                 .insert(webview.id(), current);
+            let Some(tab_id) = self.shared.tab_for(&webview) else {
+                return;
+            };
             let host_initiated = self.shared.holding.arrived(webview.id(), url);
             // Initial load, host-initiated loads, HTTP redirects, and `history.replaceState`
             // update the active entry in-place so Back doesn't get stuck on redirect params.
             let replace_current = host_initiated || prev.is_none_or(|last| last == current);
-            self.shared.push(EngineEvent::UrlChanged {
-                tab_id,
-                url: raw.to_string(),
-                replace_current,
-            });
+            self.shared
+                .report_address(tab_id, view, url, replace_current);
+        }
+
+        fn notify_traversal_complete(&self, webview: WebView, traversal: TraversalId) {
+            let view = webview.id();
+            let mut checks = self.shared.checks.borrow_mut();
+            if let Some(check) = checks.get_mut(&view)
+                && check.open.as_ref() == Some(&traversal)
+            {
+                check.open = None;
+                self.shared.popups.checked(view);
+            }
         }
 
         fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
@@ -515,6 +623,7 @@ mod live {
                 self.shared.holding.settle(webview.id());
                 let gone = self.shared.popups.page_started(webview.id());
                 self.shared.push_news(gone);
+                self.shared.check(&webview);
             }
             if let Some(tab_id) = self.shared.tab_for(&webview) {
                 if status == LoadStatus::Started {
@@ -568,6 +677,7 @@ mod live {
             let (view, holding) = (webview.id(), &self.shared.holding);
             if load.request().is_for_main_frame {
                 holding.page_requested(view, load.request().url.as_url());
+                self.shared.check(&webview);
             }
             let tab = self.shared.tab_for(&webview);
             if !needs_answer(load.request()) || !holding.is_guarded(view, tab) {
@@ -996,9 +1106,13 @@ mod live {
             let parsed = Url::parse(url).map_err(|_| EngineError::InvalidUrl(url.to_string()))?;
             if let Some(webview) = self.views.get(&tab_id) {
                 self.shared.refuse_held(webview.id());
+                self.shared.forget_stayed(tab_id);
                 self.leave_popups(webview);
-                if self.shared.holding.is_settling(webview.id()) && webview.url().is_none() {
-                    // Servo opens nothing in a WebView whose first page was refused.
+                // Servo opens nothing in a WebView whose first page was refused. And where the address
+                // is in doubt, only a new WebView has a history that is surely its own.
+                let unusable =
+                    self.shared.holding.is_settling(webview.id()) && webview.url().is_none();
+                if unusable || self.shared.popups.is_doubtful(webview.id()) {
                     self.destroy_webview(tab_id);
                 }
             }
@@ -1010,6 +1124,7 @@ mod live {
                 } else {
                     webview.load(parsed);
                 }
+                self.shared.check(webview);
             } else {
                 let _ = self.ensure_webview(tab_id, parsed, None);
             }
@@ -1024,7 +1139,9 @@ mod live {
             if let Some(webview) = self.views.get(&tab_id) {
                 self.shared.refuse_held(webview.id());
                 self.leave_popups(webview);
-                if self.shared.holding.is_settling(webview.id()) {
+                if self.shared.holding.is_settling(webview.id())
+                    || self.shared.popups.is_doubtful(webview.id())
+                {
                     self.navigate(tab_id, url)?;
                 } else {
                     webview.reload();
@@ -1063,6 +1180,8 @@ mod live {
                     .animating_views
                     .borrow_mut()
                     .remove(&webview.id());
+                self.shared.doubted.borrow_mut().remove(&webview.id());
+                self.shared.checks.borrow_mut().remove(&webview.id());
                 self.shared
                     .letting_go
                     .borrow_mut()
@@ -1075,6 +1194,7 @@ mod live {
                 .borrow_mut()
                 .retain(|(_, tab, _)| *tab != tab_id);
             self.shared.forget_asking(tab_id);
+            self.shared.forget_stayed(tab_id);
             self.shared
                 .give_up(&PageFailure::Asleep, |one| one.tab == tab_id);
         }
@@ -1085,6 +1205,8 @@ mod live {
                 self.leave_popups(webview);
                 let (shared, view) = (Rc::clone(&self.shared), webview.id());
                 webview.evaluate_javascript("window.stop()", move |_| shared.popups.stay(view));
+                self.shared.holding.stop(view);
+                self.shared.report_stayed(tab_id, view);
             }
         }
 
@@ -1100,6 +1222,10 @@ mod live {
                 .insert(webview.id(), tab_id);
             for (id, what) in self.shared.holding.adopt(webview.id(), tab_id) {
                 self.shared.report_held(tab_id, id, what);
+            }
+            // What it has shown so far was reported to no tab.
+            if let Some(url) = webview.url().filter(|url| url.as_str() != "about:blank") {
+                self.shared.report_address(tab_id, webview.id(), &url, true);
             }
             self.views.insert(tab_id, webview);
             let _ = self.resize(tab_id, viewport);
@@ -1197,9 +1323,14 @@ mod live {
                 PageRequest::ScrollPage { down } => ("scrollPage", json!({ "down": down })),
             };
             // Servo's evaluator is borrowed while this runs, so it must not evaluate anything.
-            let shared = Rc::clone(&self.shared);
+            let (shared, view) = (Rc::clone(&self.shared), webview.id());
             webview.evaluate_javascript(page::script(call, &argument), move |result| {
-                let answer = page_answer(&what, result).unwrap_or_else(PageAnswer::Failed);
+                let mut answer = page_answer(&what, result).unwrap_or_else(PageAnswer::Failed);
+                if let PageAnswer::Read(reading) = &mut answer
+                    && !shared.popups.is_at(view, &reading.url)
+                {
+                    reading.url.clear();
+                }
                 shared.answer(request, answer);
             });
         }
@@ -1227,6 +1358,7 @@ mod live {
         fn is_animating(&self) -> bool {
             // It takes a few more spins to tell whose pop-up it is.
             self.shared.popups.has_unreported()
+                || !self.shared.checks.borrow().is_empty()
                 || self.active_webview().is_some_and(|view| {
                     self.shared
                         .animating_views
@@ -1243,6 +1375,8 @@ mod live {
             let now = Instant::now();
             self.servo.spin_event_loop();
             self.shared.holding.caught_up(now);
+            self.check_addresses();
+            self.give_up_pages(now);
             self.ask_for_names();
             self.shared.report_popups();
             self.shared.give_up(&PageFailure::NotReady, |one| {
@@ -1283,6 +1417,62 @@ mod live {
             webview.load(url);
             let shared = Rc::clone(&self.shared);
             webview.evaluate_javascript("0", move |_| shared.ask_again.borrow_mut().push(view));
+        }
+
+        /// Report addresses that came into doubt or are certain again, and put right what can be.
+        fn check_addresses(&mut self) {
+            let mut wrong = Vec::new();
+            for (&tab, webview) in &self.views {
+                let view = webview.id();
+                let told = self.shared.doubted.borrow().get(&view).cloned();
+                if told.is_some() != self.shared.popups.is_doubtful(view)
+                    && let Some(url) = webview.url()
+                {
+                    self.shared.report_address(tab, view, &url, true);
+                    if let Some(title) = webview.page_title().filter(|_| told.is_some()) {
+                        self.shared
+                            .push(EngineEvent::TitleChanged { tab_id: tab, title });
+                    }
+                }
+                if self.shared.popups.is_wrong(view) {
+                    wrong.extend(
+                        self.shared
+                            .doubted
+                            .borrow()
+                            .get(&view)
+                            .map(|url| (tab, url.clone())),
+                    );
+                }
+                self.shared.check_again(webview);
+            }
+            // Another page than the one whose address it has. That one is what going there should have
+            // shown, so nothing is lost.
+            for (tab, url) in wrong {
+                self.renew(tab, url);
+            }
+        }
+
+        /// Open a page in a new WebView, as the present one can't be used for it.
+        fn renew(&mut self, tab: TabId, url: Url) {
+            self.destroy_webview(tab);
+            let _ = self.ensure_webview(tab, url, None);
+            self.sync_visibility();
+        }
+
+        /// See to the pages that Blitz opened and that are long in coming.
+        fn give_up_pages(&mut self, now: Instant) {
+            let views: Vec<_> = self
+                .views
+                .iter()
+                .map(|(tab, one)| (*tab, one.id()))
+                .collect();
+            for (tab, view) in views {
+                match self.shared.holding.overdue(view, now, PAGE_PATIENCE) {
+                    Some(Overdue::Unheard(url)) => self.renew(tab, url),
+                    Some(Overdue::Lost) => self.shared.report_stayed(tab, view),
+                    None => {}
+                }
+            }
         }
 
         /// Find out which document each new page is, so that its pop-ups can be named.

@@ -11,6 +11,8 @@ use blitz_runtime::blitz_core::TabId;
 use blitz_runtime::blitz_core::page::{
     ControlId, DialogAnswer, HeldId, PageNews, PageRequest, RequestId,
 };
+#[cfg(feature = "capture")]
+use blitz_runtime::blitz_engine::EngineEvent;
 use blitz_runtime::blitz_engine::{EngineConfig, MockEngine, WebEngine};
 #[cfg(feature = "servo-backend")]
 use blitz_runtime::blitz_engine::{
@@ -209,6 +211,16 @@ impl Backend {
                 EngineSync::default()
             }
         }
+    }
+
+    /// Have the engine of the demo report something, to capture what follows from it.
+    #[cfg(feature = "capture")]
+    pub fn report(&mut self, events: impl IntoIterator<Item = EngineEvent>) {
+        if let Some(EngineController::Mock(ctrl)) = self.controller.as_mut() {
+            ctrl.engine_mut().report(events);
+        }
+        self.unread = self.spin_and_sync().page;
+        self.refresh();
     }
 
     /// Whether pages have said something that nobody has heard yet.

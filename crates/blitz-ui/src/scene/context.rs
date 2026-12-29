@@ -5,7 +5,7 @@ use blitz_runtime::blitz_core::TabId;
 
 use super::{PopoverEntry, PopoverSpec, Row, RowAction, Scene, Target};
 use crate::geometry::Rect;
-use crate::model::{BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, SHORTCUTS, UiModel, tab_title};
+use crate::model::{BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, SHORTCUTS, UiModel, is_doubtful, tab_title};
 use crate::state::UiState;
 
 const WIDTH: f32 = 260.0;
@@ -234,7 +234,7 @@ fn tab_menu(id: TabId, model: &UiModel, state: &UiState) -> Vec<PopoverEntry> {
         run("Reload", true, vec![BrowserCommand::Reload(id)]),
         run(
             "Duplicate",
-            true,
+            !is_doubtful(tab),
             vec![open(&tab.url, Some(tab_title(tab)), true)],
         ),
     ];
@@ -252,7 +252,8 @@ fn page_menu(model: &UiModel, state: &UiState) -> Vec<PopoverEntry> {
     let Some(tab) = model.active() else {
         return Vec::new();
     };
-    let bookmark = if model.is_bookmarked(&tab.url) {
+    let certain = !is_doubtful(tab);
+    let bookmark = if certain && model.is_bookmarked(&tab.url) {
         "Remove bookmark"
     } else {
         "Bookmark this page"
@@ -272,14 +273,14 @@ fn page_menu(model: &UiModel, state: &UiState) -> Vec<PopoverEntry> {
         PopoverEntry::Separator,
         run(
             bookmark,
-            true,
+            certain,
             vec![BrowserCommand::ToggleBookmark {
                 url: tab.url.clone(),
                 title: tab_title(tab).to_string(),
                 folder: BOOKMARKS_BAR_FOLDER.to_string(),
             }],
         ),
-        row("Copy address", true, RowAction::Copy(tab.url.clone())),
+        row("Copy address", certain, RowAction::Copy(tab.url.clone())),
     ];
     entries.extend(share_row(tab.id, model, state));
     entries

@@ -33,7 +33,7 @@ monochrome dark palette and driven by `blitz-runtime`.
 - `access.rs` — AccessKit tree built from `Scene::regions`.
 - `paint/` — modular FemtoVG painters:
   - `mod.rs` — `Artwork`, `Ui::paint`, shared `Painter` primitives, checkbox, switch, buttons, tooltip, drop shadow, and single-line fields.
-  - `chrome.rs` — tabs (including loading/sleeping/narrow/AI-shared states), toolbar, address bar, bookmarks bar, and `More bookmarks`.
+  - `chrome.rs` — tabs (including loading/sleeping/narrow/AI-shared states), toolbar, address bar, bookmarks bar, and `More bookmarks`. The address bar says “Address can’t be confirmed” while the page in place may be of another site than the engine says. The star, Copy address, and Duplicate do nothing then, and history saves nothing. Reload or a new address opens a page afresh, which ends it.
   - `page.rs` — start page (neutral butterflies, the clock from `clock.rs` drawn with the butterflies' characters, 56 px search bar, shortcuts, wallpaper controls), error page, and the placeholder used in builds without the engine.
   - `popovers.rs` — suggestions dropdown, menus/panels, ad blocker monochrome card with rolling digits, and downloads empty/active rows.
   - `ai.rs` — Bolt side panel, disconnected state, inline tab checklist, staggered contextual chips, conversation (bubbles, quote cards, actions, notices), docked angled tabs, and tab flight arc.
@@ -78,7 +78,7 @@ Add `--url <address>` to capture a live page instead of a scene.
 Scenes: `new-tab`, `narrow`, `typing-address`, `typing-search`, `menu`, `search-engines`, `history`,
 `downloads-empty`, `downloads`, `folder`, `more-bookmarks`, `edit`, `shield`, `shield-paused`,
 `ai-disconnected`, `ai`, `ai-one-tab`, `ai-two-tabs`, `ai-reading`, `ai-answer`, `ai-error`,
-`expenses`, `bolt-moving`, `bolt-working`, `bolt-approval`, `bolt-paused`, `bolt-finished`, `bolt-listening`,
+`address-in-doubt`, `expenses`, `bolt-moving`, `bolt-working`, `bolt-approval`, `bolt-paused`, `bolt-finished`, `bolt-listening`,
 `bolt-transcribing`, `bolt-attachments`, `bolt-mic-problem`, `page-error`, `page`,
 `page-dropdown`, `page-dialog`.
 

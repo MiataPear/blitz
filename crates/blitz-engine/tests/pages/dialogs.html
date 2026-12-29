@@ -33,7 +33,32 @@
         const [native, host] = [confirm, location.host];
         const get = () => (location.host === host ? null : native);
         Object.defineProperty(window, "confirm", { get });
-        onload = () => setTimeout(() => history.back(), 300);
+        onload = () =>
+          setTimeout(() => {
+            history.back();
+            if (asked.has("busy")) block(4000);
+          }, 300);
+      } else if (asked.has("busy")) {
+        block(4000);
+      }
+      if (asked.has("silent")) {
+        window.confirm = null;
+      }
+      if (asked.has("onward")) {
+        onload = () => setTimeout(() => location.replace(asked.get("onward")), 300);
+      }
+      if (asked.has("trap")) {
+        // One page is always about to open, so Servo opens no other.
+        onload = () =>
+          setInterval(() => {
+            location = "/slow";
+            history.replaceState(0, "");
+          }, 20);
+      }
+      if (asked.has("open")) {
+        // Show a page in a window, then write another in its place.
+        const opened = open(asked.get("open"));
+        setTimeout(() => (opened.location = "about:blank"), 1500);
       }
       if (asked.has("unload")) {
         addEventListener("unload", linger);
@@ -61,9 +86,12 @@
       }
       // Go on until another page has long taken over.
       function linger() {
-        const end = Date.now() + 1200;
-        while (Date.now() < end);
+        block(1200);
         confirm("Old words");
+      }
+      function block(time) {
+        const end = Date.now() + time;
+        while (Date.now() < end);
       }
     </script>
   </head>
@@ -78,8 +106,10 @@
     <button onclick="setTimeout(() => (location = asked.get('next')))">Leave</button>
     <button onclick="location = asked.get('next'); linger()">Linger</button>
     <button onclick="history.back()">Back</button>
+    <button onclick="history.forward()">Forward</button>
     <button onclick="location.hash = 'here'">Add a fragment</button>
     <button onclick="history.pushState(1, '')">Add a state</button>
+    <button onclick="history.replaceState(2, '', '?replaced')">Change the state</button>
     <button onclick="location.replace(asked.get('next'))">Replace</button>
     <script>
       const say = (what) => (document.getElementById("out").textContent = "Got " + what);

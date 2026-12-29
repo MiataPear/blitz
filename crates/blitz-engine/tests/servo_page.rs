@@ -2,7 +2,7 @@
 //!
 //! Servo starts once per process, so there is one test with a function per scenario.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -102,6 +102,10 @@ fn reply(mut stream: TcpStream, site: &str, log: &Log) {
         let _ = stream.write_all(head.as_bytes());
         return;
     }
+    if path == "/slow" {
+        thread::sleep(PATIENCE);
+        return;
+    }
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/pages")
         .join(path.trim_start_matches('/'));
@@ -126,6 +130,10 @@ struct Browser {
     /// with something else that was waited for.
     held: VecDeque<(TabId, HeldId, HeldWhat)>,
     opened: VecDeque<Option<TabId>>,
+    /// The address that each tab has, or `None` if Blitz can't tell.
+    addresses: HashMap<TabId, Option<String>>,
+    /// How often an address came into doubt.
+    doubts: usize,
 }
 
 impl Browser {
@@ -147,6 +155,8 @@ impl Browser {
             last_request: 0,
             held: VecDeque::new(),
             opened: VecDeque::new(),
+            addresses: HashMap::new(),
+            doubts: 0,
         }
     }
 
@@ -159,6 +169,13 @@ impl Browser {
                     self.held.push_back((*tab, *id, what.clone()));
                 }
                 EngineEvent::WebViewOpened { opener, .. } => self.opened.push_back(*opener),
+                EngineEvent::UrlChanged { tab_id, url, .. } => {
+                    self.addresses.insert(*tab_id, Some(url.clone()));
+                }
+                EngineEvent::AddressInDoubt { tab_id, .. } => {
+                    self.addresses.insert(*tab_id, None);
+                    self.doubts += 1;
+                }
                 _ => {}
             }
         }
@@ -474,9 +491,15 @@ fn pages_in_servo() {
     pop_ups_are_reported_and_answered(&mut browser);
     a_pop_up_names_the_site_that_asked(&mut browser);
     an_old_page_never_has_the_name_of_the_new_one(&mut browser);
-    a_page_that_servo_does_not_report_has_no_name(&mut browser);
+    a_page_that_servo_leaves_out_never_has_another_name(&mut browser);
     a_page_cannot_take_over_the_history_of_another(&mut browser);
     a_disguised_confirm_shows_nothing(&mut browser);
+    an_unreported_page_never_has_the_address_before(&mut browser);
+    a_page_never_has_the_address_it_took_over(&mut browser);
+    ordinary_browsing_shows_no_doubt(&mut browser);
+    a_page_cannot_keep_blitz_from_leaving(&mut browser);
+    a_page_that_never_comes_leaves_the_address(&mut browser);
+    a_blank_page_never_has_the_address_before(&mut browser);
     hostile_pop_ups_are_cut_and_cleaned(&mut browser);
     leaving_a_page_answers_its_pop_up(&mut browser);
     a_pestering_page_can_be_left(&mut browser);
@@ -2154,11 +2177,10 @@ impl Browser {
 }
 
 /// A frame's history entry that outlives the frame keeps Servo from reporting the next page.
-fn a_page_that_servo_does_not_report_has_no_name(browser: &mut Browser) {
+fn a_page_that_servo_leaves_out_never_has_another_name(browser: &mut Browser) {
     let [trusted, other] = browser.unrelated_sites();
-    // It asks by itself, as Servo goes on giving clicks to the page before.
     let next = format!("{other}/dialogs.html?claim={trusted}/");
-    // Without the frame the page is reported, and named.
+    // With the frame, Servo leaves the page out until Blitz makes it look again.
     for with_frame in [false, true] {
         for by_link in [false, true] {
             browser.open_trusted(&trusted, &next);
@@ -2177,12 +2199,7 @@ fn a_page_that_servo_does_not_report_has_no_name(browser: &mut Browser) {
             let asked = browser.wait("a pop-up", pop_up);
             assert_eq!(asked.message, "Later");
             browser.engine.answer_dialog(asked.id, DialogAnswer::Cancel);
-            let name = if with_frame {
-                String::new()
-            } else {
-                host(&other)
-            };
-            assert_eq!(asked.site, name, "{with_frame}, {by_link}");
+            assert_eq!(asked.site, host(&other), "{with_frame}, {by_link}");
         }
     }
 }
@@ -2191,44 +2208,248 @@ fn a_page_that_servo_does_not_report_has_no_name(browser: &mut Browser) {
 fn a_page_cannot_take_over_the_history_of_another(browser: &mut Browser) {
     let [trusted, other] = browser.unrelated_sites();
     for entries in ["fragment", "state"] {
-        browser.engine.destroy_webview(TAB);
-        let url = format!("{trusted}/dialogs.html?next={other}/dialogs.html");
-        let made = browser.engine.create_webview(TAB, &url, VIEW);
-        made.expect("a web view");
-        browser.wait_for_load("the trusted page");
+        let next = format!("{other}/dialogs.html%3Fback");
+        browser.open_anew(&format!("{trusted}/dialogs.html?next={next}"));
         browser.asks_as(&host(&trusted));
         browser.click_by_hand(&format!("Add a {entries}"));
         browser.stay_quiet();
         browser.click_by_hand("Replace");
         browser.wait_for_address(&other);
-        browser.wait_for_rest();
-        browser.asks_as(&host(&other));
-        browser.click_by_hand("Back");
-        browser.wait_for_address(&trusted);
+        browser.expect_doubt();
         browser.stay_quiet();
         // It is still the same page.
         assert_ne!(browser.site_that_asks(), host(&trusted), "{entries}");
-
-        // The same if it answers no question before that.
-        browser.engine.destroy_webview(TAB);
-        let next = format!("{other}/dialogs.html%3Fback");
-        let url = format!("{trusted}/dialogs.html?next={next}");
-        let made = browser.engine.create_webview(TAB, &url, VIEW);
-        made.expect("a web view");
-        browser.wait_for_load("the trusted page");
-        browser.asks_as(&host(&trusted));
-        browser.click_by_hand(&format!("Add a {entries}"));
-        browser.stay_quiet();
-        browser.click_by_hand("Replace");
-        browser.wait_for_address(&other);
-        browser.wait_for_address(&trusted);
-        browser.stay_quiet();
-        assert_ne!(
-            browser.site_that_asks(),
-            host(&trusted),
-            "{entries}, at once"
-        );
     }
+}
+
+impl Browser {
+    /// Start over in a new web view.
+    fn open_anew(&mut self, url: &str) {
+        self.engine.destroy_webview(TAB);
+        self.addresses.clear();
+        let made = self.engine.create_webview(TAB, url, VIEW);
+        made.expect("a web view");
+        self.wait_for_load(url);
+        self.expect_address(url);
+    }
+
+    /// Wait until the tab has this address.
+    fn expect_address(&mut self, url: &str) {
+        let started = Instant::now();
+        while self.addresses.get(&TAB) != Some(&Some(url.to_string())) {
+            let shown = &self.addresses;
+            assert!(started.elapsed() < PATIENCE, "{shown:?} is not {url}");
+            self.spin();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Wait until the tab has no certain address.
+    fn expect_doubt(&mut self) {
+        let started = Instant::now();
+        while self.addresses.get(&TAB) != Some(&None) {
+            let shown = &self.addresses;
+            assert!(started.elapsed() < PATIENCE, "{shown:?} is no doubt");
+            self.spin();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Click by hand, and wait for the address that this leads to.
+    fn click_to(&mut self, button: &str, url: &str) {
+        self.click_by_hand(button);
+        self.expect_address(url);
+        self.wait_to_read("\n");
+    }
+}
+
+/// How a page can keep Blitz from finding out what it is.
+const EVASIONS: [&str; 3] = ["plain", "silent", "busy"];
+
+/// Servo leaves out that a page took over, and goes on showing the one before.
+fn an_unreported_page_never_has_the_address_before(browser: &mut Browser) {
+    let [trusted, other] = browser.unrelated_sites();
+    for by_link in [false, true] {
+        for evasion in EVASIONS {
+            let query = format!("{by_link}&{evasion}=");
+            let next = format!("{other}/dialogs.html?{query}");
+            let link = next.replace('?', "%3F").replace('&', "%26");
+            let first = format!("{trusted}/dialogs.html?next={link}");
+            browser.open_anew(&first);
+            let url = format!("{other}/unreported.html?{trusted}");
+            browser.engine.navigate(TAB, &url).expect("a navigation");
+            browser.expect_address(&url);
+            browser.expect_address(&first);
+            browser.stay_quiet();
+            if by_link {
+                browser.click_by_hand("Leave");
+            } else {
+                browser.engine.navigate(TAB, &next).expect("a navigation");
+            }
+            browser.wait_until_asked(&format!("/dialogs.html?{query}"));
+            // A busy page is so for longer than this.
+            browser.spin_for(Duration::from_millis(1_500));
+            let shown = browser.addresses[&TAB].clone();
+            assert_eq!(shown.as_ref(), Some(&next), "{by_link}, {evasion}");
+            if evasion == "plain" {
+                // What it shows gets the clicks again, too.
+                browser.asks_as(&host(&other));
+            }
+        }
+    }
+}
+
+/// Servo gives a page that replaces another one that one's history entries, addresses included.
+fn a_page_never_has_the_address_it_took_over(browser: &mut Browser) {
+    let [trusted, other] = browser.unrelated_sites();
+    for entries in ["fragment", "state"] {
+        for evasion in ["", "back=", "back=&silent=", "back=&busy="] {
+            let next = format!("{other}/dialogs.html?{evasion}");
+            let link = next.replace('?', "%3F").replace('&', "%26");
+            let first = format!("{trusted}/dialogs.html?next={link}");
+            browser.open_anew(&first);
+            browser.asks_as(&host(&trusted));
+            browser.click_by_hand(&format!("Add a {entries}"));
+            browser.stay_quiet();
+            browser.click_by_hand("Replace");
+            browser.expect_address(&next);
+            if evasion.is_empty() {
+                // Blitz knows this page, so it can tell that it is still there, and opens the right one.
+                browser.wait_for_rest();
+                browser.asks_as(&host(&other));
+                let path = first.strip_prefix(&trusted).expect("a path").to_string();
+                let before = browser.asked(&path).len();
+                browser.click_by_hand("Back");
+                browser.expect_address(&first);
+                assert_eq!(browser.asked(&path).len(), before + 1);
+                browser.asks_as(&host(&trusted));
+                continue;
+            }
+            browser.expect_doubt();
+            browser.spin_for(Duration::from_secs(1));
+            assert_eq!(browser.addresses[&TAB], None, "{entries}, {evasion}");
+            if evasion == "back=" {
+                assert_eq!(browser.read(0).url, "", "{entries}, {evasion}");
+            }
+            // Even a busy page can't hold up what ends it.
+            browser.engine.reload(TAB, &first).expect("a reload");
+            browser.expect_address(&first);
+            browser.asks_as(&host(&trusted));
+        }
+    }
+}
+
+fn ordinary_browsing_shows_no_doubt(browser: &mut Browser) {
+    let [one, two] = browser.unrelated_sites();
+    let last = format!("{two}/dialogs.html?last");
+    let first = format!("{one}/dialogs.html?next={two}/dialogs.html%3Flast");
+    browser.doubts = 0;
+    browser.open_anew(&first);
+    for _ in 0..3 {
+        browser.asks_as(&host(&one));
+        browser.click_to("Leave", &last);
+        browser.asks_as(&host(&two));
+        browser.click_to("Back", &first);
+        browser.click_to("Forward", &last);
+        browser.engine.reload(TAB, &last).expect("a reload");
+        browser.wait_for_rest();
+        browser.expect_address(&last);
+        browser.click_to("Back", &first);
+    }
+    // A page of a single site with states of its own, and frames.
+    let here = format!("{first}#here");
+    let replaced = format!("{one}/dialogs.html?replaced");
+    browser.click_to("Add a fragment", &here);
+    browser.click_by_hand("Add a state");
+    browser.click_to("Change the state", &replaced);
+    browser.click_to("Back", &here);
+    browser.click_to("Back", &first);
+    browser.click_to("Forward", &here);
+    browser.click_to("Leave", &last);
+    browser.asks_as(&host(&two));
+    assert_eq!(browser.doubts, 0);
+    // Servo reports the same here if that page has replaced the one before. Blitz knows both, so the
+    // answer of the page in place ends the doubt.
+    browser.click_to("Back", &here);
+    let moved = format!("{one}/moved?{last}");
+    browser.engine.navigate(TAB, &moved).expect("a navigation");
+    browser.expect_address(&last);
+    browser.wait_to_read("Nothing yet");
+    browser.asks_as(&host(&two));
+    browser.expect_address(&last);
+    browser.doubts = 0;
+
+    // Signing in at another site, which gives way to the page it leads to.
+    let home = format!("{one}/dialogs.html?home");
+    let first = format!("{one}/dialogs.html?next={two}/dialogs.html%3Fonward%3D{home}");
+    for by_page in [true, false] {
+        browser.open_anew(&first);
+        browser.click_to("Leave", &home);
+        browser.asks_as(&host(&one));
+        if by_page {
+            browser.click_to("Back", &first);
+        } else {
+            browser.engine.navigate(TAB, &first).expect("a navigation");
+            browser.expect_address(&first);
+            browser.wait_to_read("Nothing yet");
+        }
+        browser.asks_as(&host(&one));
+    }
+    assert_eq!(browser.doubts, 0);
+}
+
+fn a_page_cannot_keep_blitz_from_leaving(browser: &mut Browser) {
+    let [trusted, other] = browser.unrelated_sites();
+    browser.open_anew(&format!("{other}/dialogs.html?trap"));
+    browser.wait_until_asked("/slow");
+    let url = format!("{trusted}/dialogs.html");
+    browser.engine.navigate(TAB, &url).expect("a navigation");
+    browser.expect_address(&url);
+    browser.asks_as(&host(&trusted));
+}
+
+fn a_page_that_never_comes_leaves_the_address(browser: &mut Browser) {
+    let [trusted, other] = browser.unrelated_sites();
+    let stayed = EngineEvent::PageStayed { tab_id: TAB };
+    browser.open_anew(&format!("{other}/dialogs.html"));
+    let url = format!("{trusted}/slow");
+    browser.engine.navigate(TAB, &url).expect("a navigation");
+    browser.stay_quiet();
+    browser.engine.stop(TAB);
+    assert!(browser.engine.drain_events().contains(&stayed));
+
+    browser.open_anew(&format!("{other}/dialogs.html"));
+    browser.engine.set_guarded(TAB, true);
+    browser.engine.navigate(TAB, &url).expect("a navigation");
+    let (id, _) = browser.next_held(TAB);
+    browser.engine.answer_held(id, false);
+    assert!(browser.engine.drain_events().contains(&stayed));
+    browser.engine.set_guarded(TAB, false);
+}
+
+/// The page that opened a window can put a blank page there, and write what it wants.
+fn a_blank_page_never_has_the_address_before(browser: &mut Browser) {
+    const NEW: TabId = TabId(7);
+    let [trusted, other] = browser.unrelated_sites();
+    // Servo lets a page do so only if both are on one host.
+    let other = other.replace("localhost", "127.0.0.1");
+    let shown = format!("{trusted}/form.html");
+    browser.opened.clear();
+    browser.open_anew(&format!("{other}/dialogs.html?open={shown}"));
+    let started = Instant::now();
+    while browser.opened.is_empty() {
+        assert!(started.elapsed() < PATIENCE, "no window");
+        browser.spin();
+    }
+    browser.engine.adopt_webview(NEW, VIEW);
+    let mut seen = false;
+    while !seen || browser.addresses.get(&NEW) != Some(&Some("about:blank".to_string())) {
+        assert!(started.elapsed() < PATIENCE, "{:?}", browser.addresses);
+        browser.spin();
+        seen |= browser.addresses.get(&NEW) == Some(&Some(shown.clone()));
+    }
+    browser.engine.destroy_webview(NEW);
+    browser.engine.set_active_tab(Some(TAB));
 }
 
 /// A page's own `confirm` can look like the browser's. Nobody may see what Blitz asks with.

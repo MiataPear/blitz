@@ -5,4 +5,4 @@ pub mod page;
 pub mod tabs;
 
 pub use cache::{BoundedCache, MemoryFootprint};
-pub use tabs::{Tab, TabActivation, TabId, TabManager, TabPolicy, TabState};
+pub use tabs::{AddressState, Tab, TabActivation, TabId, TabManager, TabPolicy, TabState};

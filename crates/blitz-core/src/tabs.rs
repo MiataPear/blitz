@@ -28,11 +28,34 @@ impl TabState {
     }
 }
 
+/// How far the address of a tab can be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AddressState {
+    /// The tab was asked to go there, but another page may still be in place.
+    #[default]
+    Requested,
+    /// The page in place is from there.
+    Confirmed,
+    /// The page in place may be of another site than the engine says. The address is empty.
+    Doubtful,
+}
+
+/// Where a tab was before it was asked to go elsewhere.
+#[derive(Debug, Clone, PartialEq)]
+struct Origin {
+    url: String,
+    title: String,
+    history: Vec<Box<str>>,
+    history_index: usize,
+}
+
 /// Lightweight tab metadata retained even while hibernated or unloaded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tab {
     pub id: TabId,
+    /// The address to show. Anything that decides by site needs [`Tab::confirmed_url`] instead.
     pub url: String,
+    pub address: AddressState,
     pub title: String,
     pub pinned: bool,
     pub scroll_y: f32,
@@ -40,9 +63,39 @@ pub struct Tab {
     pub last_active_secs: u64,
     history: Vec<Box<str>>,
     history_index: usize,
+    /// Kept while the address is only requested.
+    origin: Option<Box<Origin>>,
 }
 
 impl Tab {
+    /// The address of the page in place, if that is certain. Never one that the tab may have left, or
+    /// has yet to reach.
+    #[must_use]
+    pub fn confirmed_url(&self) -> Option<&str> {
+        (self.address == AddressState::Confirmed).then_some(self.url.as_str())
+    }
+
+    /// The address to load to have this tab's page anew, even if the address is in doubt.
+    #[must_use]
+    pub fn reload_url(&self) -> &str {
+        self.history
+            .get(self.history_index)
+            .map_or(self.url.as_str(), |entry| entry)
+    }
+
+    /// No page is in place any more, so what counts is what will be loaded.
+    fn sleep(&mut self) {
+        self.state = TabState::Hibernated;
+        self.request_anew();
+        self.shrink_memory();
+    }
+
+    fn request_anew(&mut self) {
+        self.url = self.reload_url().to_string();
+        self.address = AddressState::Requested;
+        self.origin = None;
+    }
+
     /// Returns `true` when there is a previous entry in this tab's navigation stack.
     #[must_use]
     pub const fn can_go_back(&self) -> bool {
@@ -188,6 +241,7 @@ impl TabManager {
         self.tabs.push(Tab {
             id,
             url: url_str,
+            address: AddressState::Requested,
             title: title.into(),
             pinned: false,
             scroll_y: 0.0,
@@ -195,6 +249,7 @@ impl TabManager {
             last_active_secs: now_secs,
             history: vec![boxed_url],
             history_index: 0,
+            origin: None,
         });
 
         let hibernated = self.enforce_live_tab_cap();
@@ -242,6 +297,7 @@ impl TabManager {
         self.tabs.push(Tab {
             id,
             url: url_str,
+            address: AddressState::Requested,
             title: title.into(),
             pinned,
             scroll_y,
@@ -249,6 +305,7 @@ impl TabManager {
             last_active_secs: now_secs,
             history: stack,
             history_index: clamped_index,
+            origin: None,
         });
         id
     }
@@ -285,6 +342,76 @@ impl TabManager {
         })
     }
 
+    /// Remember where a tab is, as it is about to be asked to go elsewhere. See [`Self::stayed`].
+    pub fn leaving(&mut self, id: TabId) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+            && tab.address == AddressState::Confirmed
+        {
+            tab.origin = Some(Box::new(Origin {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                history: tab.history.clone(),
+                history_index: tab.history_index,
+            }));
+        }
+    }
+
+    /// The page that a tab was asked for won't come, so its address is that of the page before.
+    /// Returns whether that changed anything.
+    pub fn stayed(&mut self, id: TabId) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        if tab.address != AddressState::Requested {
+            return false;
+        }
+        let Some(origin) = tab.origin.take() else {
+            return false;
+        };
+        tab.url = origin.url;
+        tab.title = origin.title;
+        tab.history = origin.history;
+        tab.history_index = origin.history_index;
+        tab.address = AddressState::Confirmed;
+        true
+    }
+
+    /// The page in place is certainly at the tab's address. Returns whether that is new.
+    pub fn confirm(&mut self, id: TabId) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        tab.origin = None;
+        std::mem::replace(&mut tab.address, AddressState::Confirmed) != AddressState::Confirmed
+    }
+
+    /// The engine says that the page in place is at `claimed`, but it may be of another site. The
+    /// tab then has no address until it is certain again.
+    pub fn doubt(&mut self, id: TabId, claimed: &str, replace_current: bool) -> bool {
+        // The title can come from an address too.
+        let changed = if replace_current {
+            self.replace_current_url(id, claimed, "")
+        } else {
+            self.navigate(id, claimed, "")
+        };
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+            tab.url.clear();
+            tab.title.clear();
+            tab.address = AddressState::Doubtful;
+            tab.origin = None;
+        }
+        changed
+    }
+
+    /// A tab's page is loaded anew. If its address was in doubt, it is the one asked for now.
+    pub fn reloading(&mut self, id: TabId) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+            && tab.address == AddressState::Doubtful
+        {
+            tab.request_anew();
+        }
+    }
+
     /// Navigate a tab to a new URL, pushing onto its per-tab history stack (capped at 100 entries).
     pub fn navigate(
         &mut self,
@@ -298,7 +425,7 @@ impl TabManager {
             return false;
         };
         let url_str = url.into();
-        if tab.url != url_str {
+        if tab.reload_url() != url_str {
             tab.history.truncate(tab.history_index + 1);
             tab.history.push(url_str.clone().into_boxed_str());
             if tab.history.len() > MAX_TAB_HISTORY {
@@ -307,6 +434,7 @@ impl TabManager {
             tab.history_index = tab.history.len() - 1;
         }
         tab.url = url_str;
+        tab.address = AddressState::Requested;
         tab.title = title.into();
         tab.scroll_y = 0.0;
         true
@@ -331,6 +459,7 @@ impl TabManager {
             tab.history_index = tab.history.len() - 1;
         }
         tab.url = url_str;
+        tab.address = AddressState::Requested;
         let next_title = title.into();
         if tab.title.trim().is_empty() {
             tab.title = next_title;
@@ -347,6 +476,7 @@ impl TabManager {
         tab.history_index -= 1;
         tab.url.clear();
         tab.url.push_str(&tab.history[tab.history_index]);
+        tab.address = AddressState::Requested;
         tab.scroll_y = 0.0;
         Some(tab.url.as_str())
     }
@@ -360,6 +490,7 @@ impl TabManager {
         tab.history_index += 1;
         tab.url.clear();
         tab.url.push_str(&tab.history[tab.history_index]);
+        tab.address = AddressState::Requested;
         tab.scroll_y = 0.0;
         Some(tab.url.as_str())
     }
@@ -422,8 +553,7 @@ impl TabManager {
                 && !tab.pinned
                 && now_secs.saturating_sub(tab.last_active_secs) >= self.policy.hibernate_after_secs
             {
-                tab.state = TabState::Hibernated;
-                tab.shrink_memory();
+                tab.sleep();
                 hibernated.push(tab.id);
             }
         }
@@ -463,8 +593,7 @@ impl TabManager {
             let Some(idx) = candidate else {
                 break;
             };
-            self.tabs[idx].state = TabState::Hibernated;
-            self.tabs[idx].shrink_memory();
+            self.tabs[idx].sleep();
             hibernated.push(self.tabs[idx].id);
         }
         hibernated
@@ -534,5 +663,54 @@ mod tests {
         assert_eq!(mgr.go_back(t1), Some("https://rust-lang.org"));
         assert!(mgr.tab(t1).expect("tab").can_go_forward());
         assert_eq!(mgr.go_forward(t1), Some("https://docs.rs"));
+    }
+
+    #[test]
+    fn only_the_page_in_place_confirms_an_address() {
+        let mut mgr = TabManager::new(test_policy());
+        let (tab, _) = mgr.open_tab("https://a.example/", "A", true, 0);
+        let confirmed = |mgr: &TabManager| {
+            let url = mgr.tab(tab).expect("a tab").confirmed_url();
+            url.map(str::to_string)
+        };
+        assert_eq!(confirmed(&mgr), None);
+        assert!(mgr.confirm(tab));
+        assert!(!mgr.confirm(tab));
+        assert_eq!(confirmed(&mgr).as_deref(), Some("https://a.example/"));
+
+        // Asked to go elsewhere twice, but no page comes.
+        mgr.leaving(tab);
+        mgr.navigate(tab, "https://b.example/", "B");
+        assert_eq!(confirmed(&mgr), None);
+        mgr.leaving(tab);
+        mgr.navigate(tab, "https://c.example/", "C");
+        assert!(mgr.stayed(tab));
+        assert!(!mgr.stayed(tab));
+        assert_eq!(confirmed(&mgr).as_deref(), Some("https://a.example/"));
+        let now = mgr.tab(tab).expect("a tab");
+        assert_eq!((now.title.as_str(), now.can_go_back()), ("A", false));
+    }
+
+    #[test]
+    fn a_tab_in_doubt_has_no_address() {
+        let mut mgr = TabManager::new(test_policy());
+        let (tab, _) = mgr.open_tab("https://bank.example/", "Bank", true, 0);
+        mgr.confirm(tab);
+        for replace_current in [false, true] {
+            mgr.doubt(tab, "https://bank.example/#a", replace_current);
+            let now = mgr.tab(tab).expect("a tab");
+            assert_eq!(now.address, AddressState::Doubtful);
+            assert_eq!((now.url.as_str(), now.title.as_str()), ("", ""));
+            assert_eq!(now.confirmed_url(), None);
+            assert_eq!(now.reload_url(), "https://bank.example/#a");
+            assert_eq!(now.history().len(), 2);
+        }
+        // What it is asked for next has no page to stay on.
+        mgr.leaving(tab);
+        mgr.reloading(tab);
+        let now = mgr.tab(tab).expect("a tab");
+        assert_eq!(now.address, AddressState::Requested);
+        assert_eq!(now.url, "https://bank.example/#a");
+        assert!(!mgr.stayed(tab));
     }
 }

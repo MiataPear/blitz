@@ -18,7 +18,9 @@ use crate::chat::{ChatCommand, ConnectForm, ConnectStatus};
 use crate::cursor::PageCursor;
 use crate::field::{Motion, TextField};
 use crate::geometry::Rect;
-use crate::model::{BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, SHORTCUTS, UiModel, site_icon, tab_title};
+use crate::model::{
+    BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, SHORTCUTS, UiModel, is_doubtful, site_icon, tab_title,
+};
 use crate::motion::{self, Easing, RollingCounter, TabFlight, Transition};
 use crate::scene::{ContextMenu, PROMPT_TEXT, RowAction, Scene, Target, ai_chips, can_list_chats};
 use crate::text::TextEngine;
@@ -1611,7 +1613,7 @@ impl Ui {
             Target::DialogCancel => self.answer_dialog(false),
             Target::Star => model
                 .active()
-                .filter(|tab| tab.url != NEW_TAB_URL)
+                .filter(|tab| tab.url != NEW_TAB_URL && !is_doubtful(tab))
                 .map(|tab| {
                     UiCommand::Browser(BrowserCommand::ToggleBookmark {
                         url: tab.url.clone(),

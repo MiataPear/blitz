@@ -7,7 +7,7 @@
 
 use blitz_config::{BlitzConfig, SearchEngine};
 use blitz_core::page::PageNews;
-use blitz_core::{BoundedCache, TabId, TabManager, TabPolicy, TabState};
+use blitz_core::{AddressState, BoundedCache, TabId, TabManager, TabPolicy, TabState};
 use blitz_engine::{EngineError, EngineEvent, IsolationMode, PageCursor, ViewportRect, WebEngine};
 use blitz_storage::{Bookmark, HistoryEntry, SavedSessionTab, Storage, StorageError};
 use thiserror::Error;
@@ -98,7 +98,10 @@ pub enum BrowserEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TabSnapshot {
     pub id: TabId,
+    /// Empty while the address is in doubt.
     pub url: String,
+    /// Anything that decides by site may only go by a confirmed address.
+    pub address: AddressState,
     pub title: String,
     pub state: TabState,
     pub pinned: bool,
@@ -326,9 +329,8 @@ impl<E: WebEngine> BrowserController<E> {
                     url,
                     replace_current,
                 } => {
-                    if let Some(tab) = self.tabs.tab(tab_id)
-                        && tab.url != url
-                    {
+                    let changed = self.tabs.tab(tab_id).is_some_and(|tab| tab.url != url);
+                    if changed {
                         let title = derive_title_from_url(&url);
                         if replace_current {
                             self.tabs.replace_current_url(tab_id, &url, &title);
@@ -336,6 +338,21 @@ impl<E: WebEngine> BrowserController<E> {
                             self.tabs.navigate(tab_id, &url, &title);
                         }
                         self.record_visit_if_navigable(&url, &title, now_secs)?;
+                        session_dirty = true;
+                    }
+                    sync.ui_changed |= self.tabs.confirm(tab_id) || changed;
+                }
+                EngineEvent::AddressInDoubt {
+                    tab_id,
+                    claimed,
+                    replace_current,
+                } => {
+                    self.tabs.doubt(tab_id, &claimed, replace_current);
+                    sync.ui_changed = true;
+                    session_dirty = true;
+                }
+                EngineEvent::PageStayed { tab_id } => {
+                    if self.tabs.stayed(tab_id) {
                         sync.ui_changed = true;
                         session_dirty = true;
                     }
@@ -393,6 +410,7 @@ impl<E: WebEngine> BrowserController<E> {
             .map(|t| TabSnapshot {
                 id: t.id,
                 url: t.url.clone(),
+                address: t.address,
                 title: t.title.clone(),
                 state: t.state,
                 pinned: t.pinned,
@@ -654,6 +672,7 @@ impl<E: WebEngine> BrowserController<E> {
         let resolved = self.resolve_omnibox_input(input);
         let title = derive_title_from_url(&resolved);
 
+        self.tabs.leaving(tab_id);
         self.tabs.navigate(tab_id, &resolved, &title);
         if tab_state.is_live() {
             self.engine.navigate(tab_id, &resolved)?;
@@ -678,6 +697,7 @@ impl<E: WebEngine> BrowserController<E> {
         if self.tabs.tab(tab_id).is_none() {
             return Err(RuntimeError::UnknownTab(tab_id));
         }
+        self.tabs.leaving(tab_id);
         let target = if back {
             self.tabs.go_back(tab_id).map(str::to_owned)
         } else {
@@ -708,6 +728,7 @@ impl<E: WebEngine> BrowserController<E> {
     }
 
     fn handle_reload(&mut self, tab_id: TabId) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        self.tabs.reloading(tab_id);
         let Some(tab) = self.tabs.tab(tab_id) else {
             return Err(RuntimeError::UnknownTab(tab_id));
         };
@@ -727,6 +748,10 @@ impl<E: WebEngine> BrowserController<E> {
         folder: &str,
         now_secs: u64,
     ) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        if url.is_empty() {
+            // The address of the page is in doubt.
+            return Ok(Vec::new());
+        }
         let removed = self.storage.remove_bookmark(url)?;
         let bookmarked = if removed {
             false
@@ -770,7 +795,7 @@ impl<E: WebEngine> BrowserController<E> {
                     .saturating_sub(start)
                     .min(history.len().saturating_sub(1));
                 SavedSessionTab {
-                    url: tab.url.clone(),
+                    url: tab.reload_url().to_string(),
                     title: tab.title.clone(),
                     pinned: tab.pinned,
                     scroll_y: tab.scroll_y,
@@ -1317,6 +1342,90 @@ mod tests {
         ctrl.dispatch(BrowserCommand::CloseTab(tab_id), 4)
             .expect("close");
         assert!(ctrl.snapshot().loading_tabs.is_empty());
+    }
+
+    #[test]
+    fn an_address_in_doubt_is_neither_shown_nor_kept() {
+        let (mut ctrl, tab_id) = scripted();
+        let report = |ctrl: &mut BrowserController<ScriptedEngine>, event| {
+            ctrl.engine_mut().events.push(event);
+            let changed = ctrl.spin_and_sync(5).expect("sync").ui_changed;
+            let tab = ctrl.snapshot().tabs.swap_remove(0);
+            (changed, tab.address, tab.url)
+        };
+        let at = |url: &str| EngineEvent::UrlChanged {
+            tab_id,
+            url: url.to_string(),
+            replace_current: true,
+        };
+        let servo = "https://servo.org".to_string();
+        let confirmed = AddressState::Confirmed;
+        assert_eq!(ctrl.snapshot().tabs[0].address, AddressState::Requested);
+        assert_eq!(
+            report(&mut ctrl, at(&servo)),
+            (true, confirmed, servo.clone())
+        );
+        assert!(!report(&mut ctrl, at(&servo)).0, "nothing new to show");
+
+        let claimed = "https://bank.example/".to_string();
+        let doubt = EngineEvent::AddressInDoubt {
+            tab_id,
+            claimed: claimed.clone(),
+            replace_current: false,
+        };
+        let in_doubt = (true, AddressState::Doubtful, String::new());
+        assert_eq!(report(&mut ctrl, doubt.clone()), in_doubt);
+        assert_eq!(ctrl.snapshot().active_url, "");
+        assert_eq!(ctrl.search_history("bank", 9).expect("history"), []);
+        let star = BrowserCommand::ToggleBookmark {
+            url: String::new(),
+            title: String::new(),
+            folder: String::new(),
+        };
+        assert_eq!(ctrl.dispatch(star, 5).expect("nothing"), []);
+        assert_eq!(ctrl.list_bookmarks().expect("bookmarks"), []);
+
+        // It turns out to be right.
+        assert_eq!(
+            report(&mut ctrl, at(&claimed)),
+            (true, confirmed, claimed.clone())
+        );
+        assert_eq!(ctrl.search_history("bank", 9).expect("history").len(), 1);
+
+        // A reload asks for it again.
+        report(&mut ctrl, doubt);
+        ctrl.dispatch(BrowserCommand::Reload(tab_id), 6)
+            .expect("a reload");
+        let tab = ctrl.snapshot().tabs.swap_remove(0);
+        assert_eq!((tab.address, tab.url), (AddressState::Requested, claimed));
+    }
+
+    #[test]
+    fn a_page_that_never_comes_leaves_the_address_of_the_one_in_place() {
+        let (mut ctrl, tab_id) = scripted();
+        let confirm = EngineEvent::UrlChanged {
+            tab_id,
+            url: "https://servo.org".to_string(),
+            replace_current: true,
+        };
+        ctrl.engine_mut().events.push(confirm);
+        ctrl.spin_and_sync(2).expect("sync");
+        let to = BrowserCommand::Navigate {
+            tab_id,
+            input: "https://bank.example/".to_string(),
+        };
+        ctrl.dispatch(to, 3).expect("a navigation");
+        assert_eq!(ctrl.snapshot().tabs[0].address, AddressState::Requested);
+        ctrl.engine_mut()
+            .events
+            .push(EngineEvent::PageStayed { tab_id });
+        assert!(ctrl.spin_and_sync(4).expect("sync").ui_changed);
+        let tab = ctrl.snapshot().tabs.swap_remove(0);
+        assert_eq!(tab.address, AddressState::Confirmed);
+        assert_eq!(
+            (tab.url.as_str(), tab.can_go_back),
+            ("https://servo.org", false)
+        );
     }
 
     #[test]

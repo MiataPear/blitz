@@ -6,7 +6,7 @@ use femtovg::{Color, LineCap, Paint, Path, Renderer};
 
 use crate::geometry::{Corner, Rect, angled_tab_path};
 use crate::icons::Icon;
-use crate::model::{NEW_TAB_URL, WindowControlsStyle, display_url};
+use crate::model::{NEW_TAB_URL, WindowControlsStyle, display_url, shown_address};
 use crate::paint::Painter;
 use crate::scene::{ADDRESS_TEXT, LABEL, Target};
 use crate::text::{Face, TextStyle};
@@ -389,11 +389,11 @@ impl<R: Renderer> Painter<'_, R> {
                 18.0,
             );
         } else {
-            let url = self.model.active().map_or(NEW_TAB_URL, |tab| &tab.url);
-            let label = self
-                .ui
-                .text
-                .fit(display_url(url), ADDRESS_TEXT, rect.w - 100.0);
+            let address = self
+                .model
+                .active()
+                .map_or(display_url(NEW_TAB_URL), shown_address);
+            let label = self.ui.text.fit(address, ADDRESS_TEXT, rect.w - 100.0);
             let cx = rect.center().0;
             self.text_centered(&label, ADDRESS_TEXT, theme::TEXT_ADDRESS, cx, rect.y + 11.0);
             if self.scene.region(Target::Star).is_some() {

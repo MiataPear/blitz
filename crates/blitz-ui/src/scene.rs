@@ -23,7 +23,7 @@ use crate::geometry::Rect;
 use crate::icons::Icon;
 use crate::model::{
     DownloadState, NEW_TAB_URL, PageError, SHORTCUTS, UiModel, WindowControlsStyle, display_url,
-    host, site_icon, tab_title,
+    host, is_doubtful, shown_address, site_icon, tab_title,
 };
 use crate::state::{PopoverKind, UiState};
 use crate::text::{Face, TextEngine, TextStyle};
@@ -833,15 +833,15 @@ impl Scene {
         self.set_last(on_page || loading, None);
 
         let address = self.address;
-        let url = active.map_or("New tab", |t| display_url(&t.url));
-        self.add(
-            Target::Address,
-            address,
-            Role::UrlInput,
-            format!("Address: {url}"),
-        );
+        let url = active.map_or("New tab", shown_address);
+        let label = if active.is_some_and(is_doubtful) {
+            url.to_string()
+        } else {
+            format!("Address: {url}")
+        };
+        self.add(Target::Address, address, Role::UrlInput, label);
         let typing_address = state.address_focused();
-        if let Some(tab) = active.filter(|_| on_page && !typing_address) {
+        if let Some(tab) = active.filter(|tab| on_page && !typing_address && !is_doubtful(tab)) {
             let saved = model.is_bookmarked(&tab.url);
             let star = Rect::centered(address.right() - 23.0, address.center().1, 40.0, 40.0);
             let label = if saved {
@@ -1103,7 +1103,7 @@ impl Scene {
                 continue;
             }
             let title = tab_title(tab);
-            let short = display_url(&tab.url).to_string();
+            let short = shown_address(tab).to_string();
             if title.to_ascii_lowercase().contains(&needle)
                 || short.to_ascii_lowercase().contains(&needle)
             {
@@ -2006,7 +2006,7 @@ mod tests {
     use super::*;
     use crate::model::{NEW_TAB_URL, UiModel};
     use blitz_runtime::TabSnapshot;
-    use blitz_runtime::blitz_core::TabState;
+    use blitz_runtime::blitz_core::{AddressState, TabState};
 
     fn model(tabs: u64) -> UiModel {
         UiModel {
@@ -2014,6 +2014,7 @@ mod tests {
                 .map(|id| TabSnapshot {
                     id: TabId(id),
                     url: NEW_TAB_URL.to_string(),
+                    address: AddressState::Confirmed,
                     title: "New tab".to_string(),
                     state: TabState::Background,
                     pinned: false,

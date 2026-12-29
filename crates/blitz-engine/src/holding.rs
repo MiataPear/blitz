@@ -27,6 +27,35 @@ const MAX_URL: usize = 8_000;
 /// of what a person sends from other tabs just before closing them.
 const STRAGGLERS: Duration = Duration::from_secs(5);
 
+/// How long Servo can take to ask for a page that Blitz opens. It is a matter of milliseconds, but
+/// Servo ignores Blitz while the present page has one of its own on the way, and a page can always
+/// have one.
+const UNHEARD: Duration = Duration::from_secs(2);
+
+/// A page that Blitz opens.
+struct Opening {
+    url: Url,
+    since: Instant,
+    /// Whether Servo has asked for it.
+    asked: bool,
+}
+
+impl Opening {
+    fn is_unheard(&self) -> bool {
+        // Servo doesn't tell of other requests.
+        !self.asked && matches!(self.url.scheme(), "http" | "https")
+    }
+}
+
+/// What became of a page that Blitz opens and that is long in coming.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Overdue {
+    /// Servo never asked for it.
+    Unheard(Url),
+    /// Its site sent nothing to show, or nothing at all yet.
+    Lost,
+}
+
 /// A load that waits for an answer.
 struct Held {
     id: HeldId,
@@ -66,7 +95,7 @@ pub struct Holding {
     /// Pages that Blitz opens in those WebViews, asked for again and again until Servo listens.
     wanted: RefCell<HashMap<WebViewId, (Url, Instant)>>,
     /// Pages that Blitz opens, until they are in the WebView's history or refused.
-    opening: RefCell<HashMap<WebViewId, Url>>,
+    opening: RefCell<HashMap<WebViewId, Opening>>,
     /// When a guarded WebView last closed, if its loads can still come by.
     guarded_closed: Cell<Option<Instant>>,
     /// Whether any tab was ever guarded.
@@ -109,7 +138,27 @@ impl Holding {
 
     /// Note that Blitz opens a page in a WebView.
     pub fn open(&self, view: WebViewId, url: Url) {
-        self.opening.borrow_mut().insert(view, url);
+        let opening = Opening {
+            url,
+            since: Instant::now(),
+            asked: false,
+        };
+        self.opening.borrow_mut().insert(view, opening);
+    }
+
+    /// What became of the page that Blitz opens in a WebView, if that takes longer than `patience`,
+    /// or if Servo doesn't even ask for it. Says so once.
+    pub fn overdue(&self, view: WebViewId, now: Instant, patience: Duration) -> Option<Overdue> {
+        let mut all = self.opening.borrow_mut();
+        let one = all.get(&view)?;
+        let waited = now.saturating_duration_since(one.since);
+        if one.is_unheard() && waited >= UNHEARD {
+            return all.remove(&view).map(|one| Overdue::Unheard(one.url));
+        }
+        if waited < patience {
+            return None;
+        }
+        all.remove(&view).map(|_| Overdue::Lost)
     }
 
     /// Whether Blitz is opening a page in a WebView.
@@ -120,7 +169,20 @@ impl Holding {
     /// Note that a WebView's history changed. Returns whether that is because Blitz opened a page.
     pub fn arrived(&self, view: WebViewId, url: &Url) -> bool {
         self.stop_wanting(view, url);
-        self.opening.borrow_mut().remove(&view).is_some()
+        let mut all = self.opening.borrow_mut();
+        // Until Servo has asked for it, it is the present page that changes the history.
+        let ours = all
+            .get(&view)
+            .is_some_and(|one| !one.is_unheard() || leads_to(&one.url, url));
+        if ours {
+            all.remove(&view);
+        }
+        ours
+    }
+
+    /// Note that the page which Blitz opens in a WebView is not wanted any more.
+    pub fn stop(&self, view: WebViewId) {
+        self.opening.borrow_mut().remove(&view);
     }
 
     /// Note that a WebView shows a new page, so Servo is done with any refused one.
@@ -133,6 +195,9 @@ impl Holding {
     pub fn page_requested(&self, view: WebViewId, url: &Url) {
         if self.stop_wanting(view, url) {
             self.settle(view);
+        }
+        if let Some(opening) = self.opening.borrow_mut().get_mut(&view) {
+            opening.asked |= leads_to(&opening.url, url);
         }
     }
 
@@ -150,7 +215,9 @@ impl Holding {
     /// Whether a request is for the page that Blitz opens in a WebView.
     pub fn is_ours(&self, view: WebViewId, url: &Url) -> bool {
         let opening = self.opening.borrow();
-        opening.get(&view).is_some_and(|page| leads_to(page, url))
+        opening
+            .get(&view)
+            .is_some_and(|page| leads_to(&page.url, url))
     }
 
     /// Hold a load, or refuse it at once if there are too many or its address is too long. An address

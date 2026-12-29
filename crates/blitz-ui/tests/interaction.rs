@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use blitz_runtime::blitz_core::page::{Choice, ControlId, DialogAnswer, DialogKind};
-use blitz_runtime::blitz_core::{TabId, TabState};
+use blitz_runtime::blitz_core::{AddressState, TabId, TabState};
 use blitz_runtime::blitz_storage::{Bookmark, Chat};
 use blitz_runtime::{BrowserCommand, TabSnapshot};
 use blitz_ui::geometry::Rect;
@@ -46,6 +46,7 @@ impl Harness {
             .map(|(url, id)| TabSnapshot {
                 id: TabId(id),
                 url: (*url).to_string(),
+                address: AddressState::Confirmed,
                 title: String::new(),
                 state: TabState::Background,
                 pinned: false,
@@ -1787,6 +1788,54 @@ fn a_page_menu_follows_the_page() {
         app.choose("Back"),
         browser([BrowserCommand::GoBack(TabId(1))])
     );
+}
+
+#[test]
+fn an_address_in_doubt_is_said_in_words_and_never_kept() {
+    let mut app = Harness::new(&["https://servo.org", "https://example.com"]);
+    app.model.tabs[0].url = String::new();
+    app.model.tabs[0].address = AddressState::Doubtful;
+    // Even if a bookmark has no address.
+    app.model.bookmarks = vec![bookmark("")];
+    app.layout();
+    let label = |app: &Harness, target| {
+        let region = app.ui.scene().region(target).expect("on screen");
+        region.label.clone()
+    };
+    assert_eq!(label(&app, Target::Address), "Address can’t be confirmed");
+    assert_eq!(
+        label(&app, Target::Tab(TabId(1))),
+        "Address can’t be confirmed"
+    );
+    // The star does nothing, and nor do its keys.
+    assert!(app.ui.scene().region(Target::Star).is_none());
+    assert!(app.key(Key::Char('d'), CTRL).is_empty());
+
+    let (x, y) = app.page_point();
+    app.right_click_at(x, y);
+    assert_eq!(
+        app.rows(),
+        [
+            "[Back]",
+            "[Forward]",
+            "Reload",
+            "[Bookmark this page]",
+            "[Copy address]"
+        ]
+    );
+    assert_eq!(
+        app.choose("Reload"),
+        browser([BrowserCommand::Reload(TabId(1))])
+    );
+    app.right_click(Target::Tab(TabId(1)));
+    assert!(app.rows().contains(&"[Duplicate]".to_string()));
+    app.key(Key::Escape, PLAIN);
+
+    // There is nothing to edit, but a new address can be typed.
+    app.click(Target::Address);
+    assert_eq!(app.ui.state.address.text(), "");
+    app.typing("rust-lang.org");
+    assert_eq!(app.key(Key::Enter, PLAIN), navigate("rust-lang.org"));
 }
 
 #[test]

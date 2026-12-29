@@ -53,6 +53,19 @@ pub enum EngineEvent {
         /// `true` for in-place redirects / `history.replaceState`; `false` for new history entries.
         replace_current: bool,
     },
+    /// The page in place may be of another site than the engine says, so its address is not certain.
+    /// Lasts until the next [`EngineEvent::UrlChanged`].
+    AddressInDoubt {
+        tab_id: TabId,
+        /// What the engine says. Loading it anew ends the doubt, but nobody may take it for the
+        /// address of the page in place.
+        claimed: String,
+        replace_current: bool,
+    },
+    /// A page that Blitz asked for won't come, and the one before stays in place.
+    PageStayed {
+        tab_id: TabId,
+    },
     LoadStatusChanged {
         tab_id: TabId,
         loading: bool,
@@ -153,7 +166,8 @@ pub trait WebEngine {
     /// Destroy a tab's WebView (used on tab close and automatic hibernation to reclaim RAM).
     fn destroy_webview(&mut self, tab_id: TabId);
 
-    /// Reload an existing live WebView (defaults to re-navigating when unsupported).
+    /// Reload an existing live WebView (defaults to re-navigating when unsupported). `url` is what to
+    /// load if the WebView can't be trusted any more.
     fn reload(&mut self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
         self.navigate(tab_id, url)
     }
@@ -216,6 +230,7 @@ pub trait WebEngine {
 pub struct MockEngine {
     config: EngineConfig,
     views: HashMap<TabId, MockView>,
+    events: Vec<EngineEvent>,
     dns: DnsResolver,
 }
 
@@ -231,6 +246,7 @@ impl MockEngine {
         Self {
             config,
             views: HashMap::new(),
+            events: Vec::new(),
             dns: DnsResolver::system(256, 600),
         }
     }
@@ -268,6 +284,20 @@ impl MockEngine {
         Ok(format!("https://{trimmed}"))
     }
 
+    /// Report something that no page here can bring about.
+    pub fn report(&mut self, events: impl IntoIterator<Item = EngineEvent>) {
+        self.events.extend(events);
+    }
+
+    /// Every page is there at once.
+    fn arrived(&mut self, tab_id: TabId, url: String) {
+        self.events.push(EngineEvent::UrlChanged {
+            tab_id,
+            url,
+            replace_current: true,
+        });
+    }
+
     /// Inspect current URL loaded in a mock WebView.
     #[must_use]
     pub fn current_url(&self, tab_id: TabId) -> Option<&str> {
@@ -294,10 +324,11 @@ impl WebEngine for MockEngine {
         self.views.insert(
             tab_id,
             MockView {
-                url: normalized,
+                url: normalized.clone(),
                 viewport,
             },
         );
+        self.arrived(tab_id, normalized);
         Ok(())
     }
 
@@ -307,8 +338,13 @@ impl WebEngine for MockEngine {
             .views
             .get_mut(&tab_id)
             .ok_or(EngineError::UnknownTab(tab_id))?;
-        view.url = normalized;
+        view.url.clone_from(&normalized);
+        self.arrived(tab_id, normalized);
         Ok(())
+    }
+
+    fn drain_events(&mut self) -> Vec<EngineEvent> {
+        std::mem::take(&mut self.events)
     }
 
     fn resize(&mut self, tab_id: TabId, viewport: ViewportRect) -> Result<(), EngineError> {
