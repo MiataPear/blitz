@@ -10,10 +10,15 @@ workspace = true
 
 [features]
 default = []
-# Enable once Servo's native build prerequisites (Xcode CLT / MSVC + Windows SDK + uv) are bootstrapped.
-servo-backend = []
+# Enable Servo + SpiderMonkey rendering engine (`cargo run -p blitz-app --features servo-backend`).
+servo-backend = ["dep:dpi", "dep:euclid", "dep:rustls", "dep:servo", "dep:url"]
 
 [dependencies]
 blitz-config.workspace = true
 blitz-core.workspace = true
+dpi = { workspace = true, optional = true }
+euclid = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+servo = { workspace = true, optional = true }
 thiserror.workspace = true
+url = { workspace = true, optional = true }

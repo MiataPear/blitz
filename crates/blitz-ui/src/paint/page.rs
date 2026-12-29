@@ -105,7 +105,7 @@ impl<R: Renderer> Painter<'_, R> {
         }
         self.single_line_field(
             Target::Search,
-            "Search or enter address",
+            self.model.search_engine.search_placeholder(),
             search.y + 16.0,
             SEARCH_TEXT.line_height(),
         );

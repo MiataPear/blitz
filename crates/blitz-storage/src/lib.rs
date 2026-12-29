@@ -42,6 +42,10 @@ pub struct SavedSessionTab {
     pub pinned: bool,
     pub scroll_y: f32,
     pub position: i64,
+    /// Per-tab navigation stack (oldest to newest) so Back/Forward survive restarts.
+    pub history: Vec<String>,
+    /// Index of the active URL within `history`.
+    pub history_index: usize,
 }
 
 /// A saved chat, without its messages.
@@ -90,7 +94,7 @@ impl Storage {
     }
 
     fn initialize(conn: Connection) -> Result<Self, StorageError> {
-        // Keep SQLite memory bounded (~2 MiB page cache) with WAL durability.
+        // Keep SQLite memory bounded (~2 MiB page cache, no mmap RSS bloat, 4 MiB WAL cap).
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -98,6 +102,8 @@ impl Storage {
             PRAGMA foreign_keys = ON;
             PRAGMA secure_delete = ON;
             PRAGMA cache_size = -2000;
+            PRAGMA mmap_size = 0;
+            PRAGMA journal_size_limit = 4194304;
             PRAGMA temp_store = MEMORY;
             ",
         )?;
@@ -130,11 +136,13 @@ impl Storage {
                 ON history (visited_at DESC);
 
             CREATE TABLE IF NOT EXISTS session_tabs (
-                position   INTEGER PRIMARY KEY,
-                url        TEXT NOT NULL,
-                title      TEXT NOT NULL,
-                pinned     INTEGER NOT NULL DEFAULT 0,
-                scroll_y   REAL NOT NULL DEFAULT 0.0
+                position        INTEGER PRIMARY KEY,
+                url             TEXT NOT NULL,
+                title           TEXT NOT NULL,
+                pinned          INTEGER NOT NULL DEFAULT 0,
+                scroll_y        REAL NOT NULL DEFAULT 0.0,
+                history_entries TEXT NOT NULL DEFAULT '',
+                history_index   INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS chats (
@@ -155,6 +163,37 @@ impl Storage {
             ) WITHOUT ROWID;
             ",
         )?;
+        self.ensure_column(
+            "session_tabs",
+            "history_entries",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "session_tabs",
+            "history_index",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Ok(())
+    }
+
+    fn ensure_column(
+        &self,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> Result<(), StorageError> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .any(|name| name == column);
+        if !exists {
+            self.conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -293,20 +332,31 @@ impl Storage {
         Ok(removed)
     }
 
+    /// Release cached SQLite heap pages back to the allocator and passively checkpoint WAL.
+    pub fn reclaim_memory(&self) -> Result<(), StorageError> {
+        self.conn
+            .execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);")?;
+        Ok(())
+    }
+
     /// Replace persisted session tabs for lazy restoration on next launch.
     pub fn save_session_tabs(&mut self, tabs: &[SavedSessionTab]) -> Result<(), StorageError> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM session_tabs", [])?;
         for tab in tabs {
+            let encoded_history = encode_history(&tab.history);
+            let history_index = i64::try_from(tab.history_index).unwrap_or(0);
             tx.execute(
-                "INSERT INTO session_tabs (position, url, title, pinned, scroll_y)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO session_tabs (position, url, title, pinned, scroll_y, history_entries, history_index)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     tab.position,
                     tab.url,
                     tab.title,
                     i64::from(tab.pinned),
                     f64::from(tab.scroll_y),
+                    encoded_history,
+                    history_index,
                 ],
             )?;
         }
@@ -317,19 +367,27 @@ impl Storage {
     /// Load previously persisted session tabs ordered by position.
     pub fn load_session_tabs(&self) -> Result<Vec<SavedSessionTab>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT position, url, title, pinned, scroll_y
+            "SELECT position, url, title, pinned, scroll_y, history_entries, history_index
              FROM session_tabs
              ORDER BY position ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let pinned: i64 = row.get(3)?;
             let scroll_y: f64 = row.get(4)?;
+            let url: String = row.get(1)?;
+            let raw_history: String = row.get(5)?;
+            let raw_index: i64 = row.get(6)?;
+            let history = decode_history(&raw_history, &url);
+            let max_idx = history.len().saturating_sub(1);
+            let history_index = usize::try_from(raw_index).unwrap_or(0).min(max_idx);
             Ok(SavedSessionTab {
                 position: row.get(0)?,
-                url: row.get(1)?,
+                url,
                 title: row.get(2)?,
                 pinned: pinned != 0,
                 scroll_y: scroll_y as f32,
+                history,
+                history_index,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -421,6 +479,27 @@ impl Storage {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+}
+
+fn encode_history(entries: &[String]) -> String {
+    entries
+        .iter()
+        .map(|entry| entry.replace(['\r', '\n'], ""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn decode_history(raw: &str, fallback_url: &str) -> Vec<String> {
+    let entries: Vec<String> = raw
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if entries.is_empty() {
+        vec![fallback_url.to_string()]
+    } else {
+        entries
     }
 }
 
@@ -516,6 +595,8 @@ mod tests {
                 pinned: true,
                 scroll_y: 120.5,
                 position: 0,
+                history: vec!["about:newtab".to_string(), "https://servo.org".to_string()],
+                history_index: 1,
             },
             SavedSessionTab {
                 url: "https://rust-lang.org".to_string(),
@@ -523,11 +604,39 @@ mod tests {
                 pinned: false,
                 scroll_y: 0.0,
                 position: 1,
+                history: vec!["https://rust-lang.org".to_string()],
+                history_index: 0,
             },
         ];
 
         storage.save_session_tabs(&tabs).expect("save session");
         let loaded = storage.load_session_tabs().expect("load session");
         assert_eq!(loaded, tabs);
+    }
+
+    #[test]
+    fn migrates_legacy_session_tabs_table_without_history_columns() {
+        let conn = Connection::open_in_memory().expect("open raw db");
+        conn.execute_batch(
+            "
+            CREATE TABLE session_tabs (
+                position INTEGER PRIMARY KEY,
+                url      TEXT NOT NULL,
+                title    TEXT NOT NULL,
+                pinned   INTEGER NOT NULL DEFAULT 0,
+                scroll_y REAL NOT NULL DEFAULT 0.0
+            );
+            INSERT INTO session_tabs (position, url, title, pinned, scroll_y)
+            VALUES (0, 'https://example.com', 'Example', 0, 42.0);
+            ",
+        )
+        .expect("seed legacy schema");
+
+        let storage = Storage::initialize(conn).expect("migrate legacy db");
+        let loaded = storage.load_session_tabs().expect("load migrated session");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].url, "https://example.com");
+        assert_eq!(loaded[0].history, vec!["https://example.com".to_string()]);
+        assert_eq!(loaded[0].history_index, 0);
     }
 }

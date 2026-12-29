@@ -2,11 +2,11 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use femtovg::{LineCap, Paint, Path, Renderer};
+use femtovg::{Color, LineCap, Paint, Path, Renderer};
 
 use crate::geometry::{Corner, Rect, angled_tab_path};
 use crate::icons::Icon;
-use crate::model::{NEW_TAB_URL, display_url};
+use crate::model::{NEW_TAB_URL, WindowControlsStyle, display_url};
 use crate::paint::Painter;
 use crate::scene::{ADDRESS_TEXT, LABEL, Target};
 use crate::text::{Face, TextStyle};
@@ -146,6 +146,10 @@ impl<R: Renderer> Painter<'_, R> {
     }
 
     fn window_buttons(&mut self) {
+        if self.model.window_controls == WindowControlsStyle::MacOs {
+            self.mac_window_buttons();
+            return;
+        }
         for target in [Target::Minimize, Target::Maximize, Target::CloseWindow] {
             let Some(region) = self.scene.region(target) else {
                 continue;
@@ -185,6 +189,36 @@ impl<R: Renderer> Painter<'_, R> {
                     self.outline(rect.child(18.0, 19.0, 10.0, 10.0), 1.5, color, 1.0);
                 }
                 _ => self.cross(rect.x + 23.0, rect.y + 24.0, 4.95, 1.0, color),
+            }
+        }
+    }
+
+    fn mac_window_buttons(&mut self) {
+        let buttons = [
+            (Target::CloseWindow, Color::rgb(0xFF, 0x5F, 0x57)),
+            (Target::Minimize, Color::rgb(0xFE, 0xBC, 0x2E)),
+            (Target::Maximize, Color::rgb(0x28, 0xC8, 0x40)),
+        ];
+        let group_hovered = buttons.iter().any(|(target, _)| self.hovered(*target));
+        let unfocused = Color::rgb(0x3D, 0x3F, 0x47);
+        let glyph = Color::rgba(0x1E, 0x1E, 0x22, 0xD8);
+        for (target, active) in buttons {
+            let Some(region) = self.scene.region(target) else {
+                continue;
+            };
+            let (cx, cy) = region.rect.center();
+            let lit = self.ui.window_focused || group_hovered;
+            self.circle(cx, cy, 6.0, if lit { active } else { unfocused });
+            if !group_hovered {
+                continue;
+            }
+            match target {
+                Target::CloseWindow => self.cross(cx, cy, 2.6, 1.25, glyph),
+                Target::Minimize => self.line([(cx - 3.2, cy), (cx + 3.2, cy)], 1.25, glyph),
+                _ => {
+                    self.line([(cx - 3.0, cy), (cx + 3.0, cy)], 1.25, glyph);
+                    self.line([(cx, cy - 3.0), (cx, cy + 3.0)], 1.25, glyph);
+                }
             }
         }
     }
@@ -234,7 +268,19 @@ impl<R: Renderer> Painter<'_, R> {
             if loading {
                 p.icon(Icon::Close, r.child(11.0, 11.0, 16.0, 16.0), tint);
             } else {
-                p.icon(Icon::Reload, r.child(9.0, 9.0, 20.0, 20.0), tint);
+                let rect = r.child(9.0, 9.0, 20.0, 20.0);
+                let turn = if p.ui.reload_motion.is_active(p.now) {
+                    p.ui.reload_motion.value(p.now) * std::f32::consts::TAU
+                } else {
+                    0.0
+                };
+                let (cx, cy) = rect.center();
+                p.canvas.save();
+                p.canvas.translate(cx, cy);
+                p.canvas.rotate(turn);
+                p.canvas.translate(-cx, -cy);
+                p.icon(Icon::Reload, rect, tint);
+                p.canvas.restore();
             }
         });
 
@@ -338,7 +384,7 @@ impl<R: Renderer> Painter<'_, R> {
             );
             self.single_line_field(
                 Target::Address,
-                "Search or enter address",
+                self.model.search_engine.search_placeholder(),
                 rect.y + 11.0,
                 18.0,
             );

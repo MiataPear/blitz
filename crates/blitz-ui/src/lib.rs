@@ -34,10 +34,13 @@ pub use access::{access_tree, target_for_node};
 pub use agent::{
     Agent, AgentCommand, AgentEvent, Approval, CursorStyle, StepState, Task, TaskFile, TaskStatus,
 };
+pub use blitz_runtime::blitz_config::SearchEngine;
 pub use chat::{ChatCommand, ChatEvent, ConnectForm, ConnectRequest, ConnectStatus, ModelInfo};
 pub use cursor::{PageCursor, TRAVEL};
 pub use expenses::{EXPENSES_URL, ExpensesPage};
-pub use model::{DownloadItem, DownloadState, NEW_TAB_URL, PageError, Protection, UiModel};
+pub use model::{
+    DownloadItem, DownloadState, NEW_TAB_URL, PageError, Protection, UiModel, WindowControlsStyle,
+};
 pub use paint::Artwork;
 pub use scene::{ContextMenu, FieldAction, MIN_WINDOW, Target};
 pub use state::{

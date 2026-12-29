@@ -1,5 +1,6 @@
 //! Read-only data the chrome draws, assembled by the app from the backend each time it changes.
 
+use blitz_runtime::blitz_config::SearchEngine;
 use blitz_runtime::blitz_core::{TabId, TabState};
 use blitz_runtime::blitz_storage::{Bookmark, Chat, HistoryEntry};
 use blitz_runtime::{BrowserSnapshot, TabSnapshot};
@@ -47,6 +48,16 @@ pub struct PageError {
     pub detail: String,
 }
 
+/// Platform layout for custom borderless window buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowControlsStyle {
+    /// Windows / Linux: Minimize, Maximize, Close on the top-right.
+    #[default]
+    Windows,
+    /// macOS: Close, Minimize, Zoom circular traffic lights on the top-left.
+    MacOs,
+}
+
 /// Everything the chrome needs to draw a frame.
 #[derive(Debug, Clone, Default)]
 #[allow(clippy::struct_excessive_bools)] // Independent feature and window flags.
@@ -60,6 +71,7 @@ pub struct UiModel {
     pub loading_tabs: Vec<TabId>,
     pub page_error: Option<PageError>,
     pub show_bookmarks_bar: bool,
+    pub search_engine: SearchEngine,
     pub protection: Protection,
     /// `false` until an AI model backend is connected.
     pub ai_connected: bool,
@@ -80,6 +92,7 @@ pub struct UiModel {
     pub maximized: bool,
     /// Contents of the sample page, when there is one.
     pub expenses: Option<ExpensesPage>,
+    pub window_controls: WindowControlsStyle,
     /// `true` once the engine draws the page area itself.
     pub engine_paints_page: bool,
 }
@@ -89,6 +102,8 @@ impl UiModel {
     pub fn apply_snapshot(&mut self, snapshot: BrowserSnapshot) {
         self.tabs = snapshot.tabs;
         self.active_tab = snapshot.active_tab;
+        self.search_engine = snapshot.search_engine;
+        self.loading_tabs = snapshot.loading_tabs;
     }
 
     #[must_use]

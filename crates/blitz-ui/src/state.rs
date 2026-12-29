@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use blitz_runtime::BrowserCommand;
+use blitz_runtime::blitz_config::SearchEngine;
 use blitz_runtime::blitz_core::TabId;
 
 use crate::agent::{AgentCommand, AgentEvent, StepState, Task, TaskStatus};
@@ -33,6 +34,7 @@ pub enum PopoverKind {
     Downloads,
     Menu,
     History,
+    SearchEngines,
     Folder(usize),
     MoreBookmarks,
     EditStartPage,
@@ -73,6 +75,7 @@ pub enum UiCommand {
     Voice(VoiceCommand),
     /// Open the system file picker and pass the result to [`Ui::attach`].
     PickFiles,
+    SetSearchEngine(SearchEngine),
 }
 
 /// Keys the interface understands. Text arrives separately through [`Ui::text_input`].
@@ -421,6 +424,7 @@ pub struct Ui {
     tooltip_target: Option<Target>,
     tooltip_since: Option<Instant>,
     tooltip_warm_until: Option<Instant>,
+    pub(crate) reload_motion: Transition,
     pub(crate) wallpaper_time: f32,
     wallpaper_tick: Option<Instant>,
     pub(crate) voice_motion: Transition,
@@ -433,7 +437,7 @@ pub struct Ui {
     pub(crate) bolt_wings: Option<f32>,
     bolt_tick: Option<Instant>,
     pub(crate) caret_since: Instant,
-    window_focused: bool,
+    pub(crate) window_focused: bool,
     selecting: bool,
     pointer: (f32, f32),
     last_shared_metadata: Vec<(TabId, String, String)>,
@@ -471,6 +475,7 @@ impl Ui {
             tooltip_target: None,
             tooltip_since: None,
             tooltip_warm_until: None,
+            reload_motion: Transition::at(0.0),
             wallpaper_time: 0.0,
             wallpaper_tick: None,
             voice_motion: Transition::at(0.0),
@@ -485,6 +490,11 @@ impl Ui {
             pointer: (-1.0, -1.0),
             last_shared_metadata: Vec::new(),
         }
+    }
+
+    /// Reclaim cached UI text-shaping memory when the window is occluded or minimized.
+    pub fn trim_memory(&mut self) {
+        self.text.trim_memory();
     }
 
     /// Text context to create the canvas with.
@@ -771,6 +781,7 @@ impl Ui {
             &self.ai_motion,
             &self.switch_motion,
             &self.voice_motion,
+            &self.reload_motion,
         ];
         let spinner_active = !self.state.reduced_motion
             && (self.scene.tabs.iter().any(|t| t.loading)
@@ -834,7 +845,7 @@ impl Ui {
 
     pub(crate) fn caret_visible(&self, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.caret_since).as_millis();
-        self.window_focused && (elapsed / CARET_BLINK.as_millis()) % 2 == 0
+        self.window_focused && (elapsed / CARET_BLINK.as_millis()).is_multiple_of(2)
     }
 
     /// The window gained or lost focus.
@@ -1269,6 +1280,34 @@ impl Ui {
         }
     }
 
+    fn reload(&mut self, model: &UiModel, now: Instant) -> Vec<UiCommand> {
+        if !model.on_new_tab_page() {
+            self.reload_motion = Transition::at(0.0);
+            let duration = self.motion_duration(motion::MOVE);
+            self.reload_motion.go(1.0, duration, Easing::Out, now);
+        }
+        let reload = model.active_tab.map(BrowserCommand::Reload);
+        reload.map(UiCommand::Browser).into_iter().collect()
+    }
+
+    /// Handle a shortcut that works everywhere, also while a web page has the keyboard. Returns
+    /// `None` if the key is not one, so the page should get it.
+    pub fn browser_shortcut(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        model: &UiModel,
+        now: Instant,
+    ) -> Option<Vec<UiCommand>> {
+        let cancels_voice = key == Key::Escape && self.state.voice.is_some();
+        if key == Key::ContextMenu || cancels_voice {
+            return Some(self.key(key, mods, model, now));
+        }
+        let commands = self.shortcut(key, mods, model, now)?;
+        self.close_context_menu(now);
+        Some(commands)
+    }
+
     fn shortcut(
         &mut self,
         key: Key,
@@ -1296,13 +1335,16 @@ impl Ui {
                 } % count;
                 Some(self.activate(Target::Tab(model.tabs[next].id), model, now))
             }
-            Key::F5 => on_active(BrowserCommand::Reload),
+            Key::F5 => Some(self.reload(model, now)),
             Key::Left if mods.alt => on_active(BrowserCommand::GoBack),
             Key::Right if mods.alt => on_active(BrowserCommand::GoForward),
+            Key::Home if mods.alt => Some(self.go_start_page(model, now)),
             Key::Char(c) if mods.primary && !mods.alt => match (c, mods.shift) {
                 ('t', false) => Some(self.activate(Target::NewTab, model, now)),
                 ('w', false) => on_active(BrowserCommand::CloseTab),
-                ('r', _) => on_active(BrowserCommand::Reload),
+                ('r', _) => Some(self.reload(model, now)),
+                ('[', false) => on_active(BrowserCommand::GoBack),
+                (']', false) => on_active(BrowserCommand::GoForward),
                 ('l', false) => {
                     self.close_popover(now);
                     self.focus_on(Target::Address, false, model, now);
@@ -1316,6 +1358,7 @@ impl Ui {
                     self.open_popover(PopoverKind::Downloads, now);
                     Some(Vec::new())
                 }
+                ('h', true) => Some(self.go_start_page(model, now)),
                 ('h' | 'y', false) => {
                     self.popover_trigger = Some(Target::Menu);
                     self.open_popover(PopoverKind::History, now);
@@ -1498,7 +1541,10 @@ impl Ui {
             Target::CloseWindow => vec![UiCommand::Window(WindowCommand::Close)],
             Target::Back => on_active(BrowserCommand::GoBack),
             Target::Forward => on_active(BrowserCommand::GoForward),
-            Target::Reload | Target::RetryPage => on_active(BrowserCommand::Reload),
+            Target::Reload if model.active_tab.is_some_and(|id| model.is_tab_loading(id)) => {
+                on_active(BrowserCommand::Stop)
+            }
+            Target::Reload | Target::RetryPage => self.reload(model, now),
             Target::Address
             | Target::Search
             | Target::Prompt
@@ -1799,8 +1845,13 @@ impl Ui {
         }
         match action {
             RowAction::NewTab => return self.activate(Target::NewTab, model, now),
+            RowAction::StartPage => return self.go_start_page(model, now),
             RowAction::ShowHistory => self.open_popover(PopoverKind::History, now),
             RowAction::ShowDownloads => self.open_popover(PopoverKind::Downloads, now),
+            RowAction::ShowSearchEngines => self.open_popover(PopoverKind::SearchEngines, now),
+            RowAction::SetSearchEngine(engine) => {
+                return vec![UiCommand::SetSearchEngine(engine)];
+            }
             RowAction::ToggleBookmarksBar => {
                 return vec![UiCommand::ShowBookmarksBar(!model.show_bookmarks_bar)];
             }
@@ -1840,6 +1891,11 @@ impl Ui {
             RowAction::ToggleMotion => return self.activate(Target::ToggleMotion, model, now),
         }
         Vec::new()
+    }
+
+    fn go_start_page(&mut self, model: &UiModel, now: Instant) -> Vec<UiCommand> {
+        self.leave_page(now);
+        self.navigate(NEW_TAB_URL.to_string(), model)
     }
 
     fn navigate(&mut self, input: String, model: &UiModel) -> Vec<UiCommand> {

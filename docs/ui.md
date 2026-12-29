@@ -33,7 +33,7 @@ monochrome dark palette and driven by `blitz-runtime`.
 - `paint/` — modular FemtoVG painters:
   - `mod.rs` — `Artwork`, `Ui::paint`, shared `Painter` primitives, checkbox, switch, buttons, tooltip, drop shadow, and single-line fields.
   - `chrome.rs` — tabs (including loading/sleeping/narrow/AI-shared states), toolbar, address bar, bookmarks bar, and `More bookmarks`.
-  - `page.rs` — start page (neutral butterflies, the clock from `clock.rs` drawn with the butterflies' characters, 56 px search bar, shortcuts, wallpaper controls), error page, and placeholder page.
+  - `page.rs` — start page (neutral butterflies, the clock from `clock.rs` drawn with the butterflies' characters, 56 px search bar, shortcuts, wallpaper controls), error page, and the placeholder used in builds without the engine.
   - `popovers.rs` — suggestions dropdown, menus/panels, ad blocker monochrome card with rolling digits, and downloads empty/active rows.
   - `ai.rs` — Bolt side panel, disconnected state, inline tab checklist, staggered contextual chips, conversation (bubbles, quote cards, actions, notices), docked angled tabs, and tab flight arc.
   - `bolt.rs` — animated butterfly, agents with their cursors, steps, files, and the approval card.
@@ -71,7 +71,9 @@ who shares one must follow GPL-3.0 for it. Release builds leave it out. Linux ne
 `libasound2-dev` to build it. Speech takes about 55 MB of memory while in use, and is unloaded
 after a minute. A panic inside tinyasr would close the browser, because release builds abort.
 
-Scenes: `new-tab`, `narrow`, `typing-address`, `typing-search`, `menu`, `history`,
+Add `--url <address>` to capture a live page instead of a scene.
+
+Scenes: `new-tab`, `narrow`, `typing-address`, `typing-search`, `menu`, `search-engines`, `history`,
 `downloads-empty`, `downloads`, `folder`, `more-bookmarks`, `edit`, `shield`, `shield-paused`,
 `ai-disconnected`, `ai`, `ai-one-tab`, `ai-two-tabs`, `ai-reading`, `ai-answer`, `ai-error`,
 `expenses`, `bolt-moving`, `bolt-working`, `bolt-approval`, `bolt-paused`, `bolt-finished`, `bolt-listening`,
@@ -111,8 +113,12 @@ or `#`.
    Figma. The scene also lists every interactive `Region`.
 3. Hit testing, Tab-key focus, arrow-key navigation, and the AccessKit tree all read those same
    regions, so a control that can be clicked can also be reached by keyboard and screen reader.
-4. `Ui::paint` draws the scene with FemtoVG. Text is shaped by Cosmic Text.
-5. Input goes to `Ui`, which returns `UiCommand`s. The app runs them and starts again at 1.
+4. `Ui::paint_to` draws the scene with FemtoVG into a texture. Text is shaped by Cosmic Text.
+5. If `Scene::shows_web_page`, Servo's frame is copied to the page area first. The texture goes on
+   top; it is transparent where the page shows.
+6. Input goes to `Ui`, which returns `UiCommand`s. The app runs them and starts again at 1. While
+   the page has the keyboard, `Ui::browser_shortcut` picks out the browser's own shortcuts and the
+   page gets the rest. Presses that start on the page belong to it until they are released.
 
 ## Performance rules
 
@@ -132,7 +138,8 @@ or `#`.
 
 | Feature | Today | Where to plug it in |
 | --- | --- | --- |
-| Web pages | Placeholder, because `blitz-engine` only has `MockEngine` | Swap the engine in `blitz-app/src/backend.rs`, draw it in `Scene::page`, and set `UiModel::engine_paints_page` |
+| Stop | Works once a page starts arriving. Servo 0.9 can't cancel a request the server hasn't answered, so the button stays Refresh until then | Report loading from the request on, once Servo can abort it |
+| Load failures | Servo shows its own error page in the page area | Set `UiModel::page_error` once Servo reports failed loads |
 | Ad blocking | The switch works; nothing is blocked and counts stay at 0 | Fill `UiModel::protection` and act on `UiState::blocking_paused` |
 | Bolt's agents | With a model connected, Bolt only chats. `--demo` plays a scripted task through the same events real agents will use | Set `UiModel::agents_ready`, act on `UiCommand::Agent`, and report through `Ui::agent_event`, as `blitz-app/src/demo.rs` does. For cursors on real pages, answer `Scene::page_element` from the engine |
 | Downloads | Panel UI works with empty and active rows; commands log only | `UiCommand::{CancelDownload, OpenDownload, RetryDownload}` in `blitz-app/src/app.rs` |

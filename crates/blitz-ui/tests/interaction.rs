@@ -199,6 +199,31 @@ fn arrow_keys_navigate_suggestions_and_inline_completion() {
 }
 
 #[test]
+fn enter_goes_where_the_text_says_unless_a_suggestion_completes_it() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    app.model.bookmarks = vec![Bookmark {
+        id: 1,
+        url: "https://gmail.com".to_string(),
+        title: "Gmail".to_string(),
+        folder: "default".to_string(),
+        created_at: 0,
+    }];
+    // "mail" is only in the middle of the bookmark, so it is a search. The bookmark stays on offer.
+    app.typing("mail");
+    let suggestions = app.ui.scene().suggestions.as_ref().expect("suggestions");
+    assert_eq!(suggestions.rows.len(), 2);
+    assert!(suggestions.rows[0].selected);
+    assert_eq!(suggestions.rows[1].title, "Gmail");
+    assert_eq!(app.key(Key::Enter, PLAIN), navigate("mail"));
+
+    // A whole address goes to that address.
+    let mut app = Harness::new(&["https://servo.org"]);
+    app.key(Key::Char('l'), CTRL);
+    app.typing("servo.org");
+    assert_eq!(app.key(Key::Enter, PLAIN), navigate("servo.org"));
+}
+
+#[test]
 fn arrow_keys_navigate_popover_rows_and_escape_restores_trigger_focus() {
     let mut app = Harness::new(&[NEW_TAB_URL]);
     app.ui.focus_on(Target::Menu, true, &app.model, app.now);
@@ -582,6 +607,7 @@ fn every_state_paints_without_a_gpu() {
         PopoverKind::Downloads,
         PopoverKind::Menu,
         PopoverKind::History,
+        PopoverKind::SearchEngines,
         PopoverKind::Folder(0),
         PopoverKind::MoreBookmarks,
         PopoverKind::EditStartPage,
@@ -1967,4 +1993,165 @@ fn nothing_moves_while_a_menu_is_open() {
     let (x, y) = app.page_point();
     app.right_click_at(x, y);
     assert_eq!(app.ui.next_frame(app.now + Duration::from_secs(2)), None);
+}
+
+#[test]
+fn mac_window_controls_sit_on_top_left_and_shift_tabs_right() {
+    let mut app = Harness::new(&[NEW_TAB_URL, "https://www.google.com"]);
+    app.model.window_controls = blitz_ui::WindowControlsStyle::MacOs;
+    app.layout();
+
+    let close = app
+        .ui
+        .scene()
+        .region(Target::CloseWindow)
+        .expect("mac close button")
+        .rect;
+    let minimize = app
+        .ui
+        .scene()
+        .region(Target::Minimize)
+        .expect("mac minimize button")
+        .rect;
+    let maximize = app
+        .ui
+        .scene()
+        .region(Target::Maximize)
+        .expect("mac maximize button")
+        .rect;
+    let first_tab = app.ui.scene().tabs[0].rect;
+
+    assert!(close.x < minimize.x && minimize.x < maximize.x);
+    assert!(maximize.right() < first_tab.x);
+}
+
+#[test]
+fn mac_layout_allows_adding_tabs_going_back_reloading_and_returning_to_start_page() {
+    let mut app = Harness::new(&["https://www.google.com/search?q=hello+world"]);
+    app.model.window_controls = blitz_ui::WindowControlsStyle::MacOs;
+    app.model.tabs[0].can_go_back = true;
+    app.layout();
+
+    // Clicking `+` opens a new Start Page tab.
+    assert!(matches!(
+        app.click(Target::NewTab).as_slice(),
+        [UiCommand::Browser(BrowserCommand::OpenTab { url, activate: true, .. })]
+            if url == NEW_TAB_URL
+    ));
+
+    // Clicking Back and Cmd+[ both trigger GoBack.
+    assert_eq!(
+        app.click(Target::Back),
+        vec![UiCommand::Browser(BrowserCommand::GoBack(TabId(1)))]
+    );
+    assert_eq!(
+        app.key(Key::Char('['), CTRL),
+        vec![UiCommand::Browser(BrowserCommand::GoBack(TabId(1)))]
+    );
+
+    // Clicking Reload triggers Reload and plays a brief spin animation that returns to idle.
+    assert_eq!(
+        app.click(Target::Reload),
+        vec![UiCommand::Browser(BrowserCommand::Reload(TabId(1)))]
+    );
+    assert!(app.ui.next_frame(app.now).is_some());
+    assert_eq!(app.ui.next_frame(app.now + Duration::from_secs(1)), None);
+
+    // Cmd+Shift+H and Menu -> Start page both return directly to `about:newtab`.
+    let shift_ctrl = Modifiers {
+        primary: true,
+        shift: true,
+        alt: false,
+        ctrl: false,
+    };
+    assert_eq!(app.key(Key::Char('h'), shift_ctrl), navigate(NEW_TAB_URL));
+
+    app.click(Target::Menu);
+    assert_eq!(app.click(Target::Row(1)), navigate(NEW_TAB_URL));
+}
+
+#[test]
+fn menu_switches_search_engine_between_google_and_duckduckgo() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    assert_eq!(app.model.search_engine, blitz_ui::SearchEngine::Google);
+
+    // Open menu -> click "Search engine" row -> opens SearchEngines picker.
+    app.click(Target::Menu);
+    app.layout();
+    let search_row = app
+        .ui
+        .scene()
+        .popover
+        .as_ref()
+        .expect("menu popover")
+        .rows
+        .iter()
+        .position(|r| r.label == "Search engine")
+        .expect("Search engine row");
+    assert!(app.click(Target::Row(search_row)).is_empty());
+    app.layout();
+    assert_eq!(
+        app.ui.state.open_popover(),
+        Some(PopoverKind::SearchEngines)
+    );
+
+    // Click DuckDuckGo (row 1) -> emits UiCommand::SetSearchEngine(DuckDuckGo).
+    assert_eq!(
+        app.click(Target::Row(1)),
+        vec![UiCommand::SetSearchEngine(
+            blitz_ui::SearchEngine::DuckDuckGo
+        )]
+    );
+    app.model.search_engine = blitz_ui::SearchEngine::DuckDuckGo;
+    app.layout();
+
+    // Click Google (row 0) -> switches back to Google.
+    assert_eq!(
+        app.click(Target::Row(0)),
+        vec![UiCommand::SetSearchEngine(blitz_ui::SearchEngine::Google)]
+    );
+}
+
+#[test]
+fn the_reload_button_stops_a_page_that_is_still_loading() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    let on_tab = |make: fn(TabId) -> BrowserCommand| vec![UiCommand::Browser(make(TabId(1)))];
+    app.model.loading_tabs = vec![TabId(1)];
+    app.layout();
+    assert_eq!(app.click(Target::Reload), on_tab(BrowserCommand::Stop));
+    // The key always means reload, also when a page is stuck.
+    assert_eq!(app.key(Key::F5, PLAIN), on_tab(BrowserCommand::Reload));
+    app.model.loading_tabs.clear();
+    app.layout();
+    assert_eq!(app.click(Target::Reload), on_tab(BrowserCommand::Reload));
+}
+
+#[test]
+fn a_web_page_gets_every_key_that_is_not_a_browser_shortcut() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    let mut shortcut = |key, mods| app.ui.browser_shortcut(key, mods, &app.model, app.now);
+    for key in [Key::Enter, Key::Escape, Key::Tab, Key::Down, Key::PageDown] {
+        assert_eq!(shortcut(key, PLAIN), None, "{key:?}");
+    }
+    // Copying, and Ctrl+B for bold, belong to the page.
+    for key in ['a', 'b', 'c'] {
+        assert_eq!(shortcut(Key::Char(key), CTRL), None, "{key}");
+    }
+    let close = vec![UiCommand::Browser(BrowserCommand::CloseTab(TabId(1)))];
+    assert_eq!(shortcut(Key::Char('w'), CTRL), Some(close));
+    assert_eq!(shortcut(Key::Char('l'), CTRL), Some(Vec::new()));
+    assert_eq!(app.ui.focused(), Some(Target::Address));
+}
+
+#[test]
+fn only_real_pages_leave_the_page_area_to_the_engine() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    assert!(app.ui.scene().shows_web_page());
+    app.model.tabs[0].url = NEW_TAB_URL.to_string();
+    app.layout();
+    assert!(!app.ui.scene().shows_web_page());
+    app.model.tabs[0].url = EXPENSES_URL.to_string();
+    app.model.expenses = Some(ExpensesPage::default());
+    app.layout();
+    assert!(!app.ui.scene().shows_web_page());
 }

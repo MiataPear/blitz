@@ -7,17 +7,20 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version label for dry-run artifacts (e.g. v0.1.0-rc.1)"
+        description: "Version label for dry-run artifacts (e.g. v0.2.0-rc.1)"
         required: false
         default: "dev"
+      include_macos:
+        description: "Also build macOS on GitHub runners (slower queue; omit when using ./scripts/release-macos.sh)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
-  RELEASE_PACKAGE: blitz-app
-  RELEASE_BIN: blitz
 
 jobs:
   build:
@@ -32,32 +35,21 @@ jobs:
             target: x86_64-pc-windows-msvc
             ext: .exe
             archive: zip
-          - label: macos-arm64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            ext: ""
-            archive: tar.gz
-          - label: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            ext: ""
-            archive: tar.gz
           - label: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             ext: ""
             archive: tar.gz
           - label: linux-arm64
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             ext: ""
             archive: tar.gz
-            cross_linux_arm64: true
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Determine release version
+      - name: Determine release metadata
         id: meta
         shell: bash
         run: |
@@ -67,11 +59,23 @@ jobs:
             echo "version=${{ inputs.version || 'dev' }}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install Linux ARM64 cross-compiler
-        if: matrix.cross_linux_arm64 == true
+          if [[ -f "crates/blitz-app/Cargo.toml" ]]; then
+            echo "package=blitz-app" >> "$GITHUB_OUTPUT"
+            echo "bin=blitz" >> "$GITHUB_OUTPUT"
+          else
+            echo "package=blitz-runtime" >> "$GITHUB_OUTPUT"
+            echo "bin=blitz-backend" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Linux UI & system libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang libclang-dev cmake curl libx11-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev \
+            libwayland-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev \
+            libatk1.0-dev libegl1-mesa-dev libgl1-mesa-dev
 
       - uses: dtolnay/rust-toolchain@1.92.0
         with:
@@ -83,23 +87,20 @@ jobs:
 
       - name: Build release binary
         shell: bash
-        env:
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
           cargo build --release --locked \
             --target "${{ matrix.target }}" \
-            -p "${RELEASE_PACKAGE}" \
-            --bin "${RELEASE_BIN}"
+            -p "${{ steps.meta.outputs.package }}" \
+            --bin "${{ steps.meta.outputs.bin }}"
 
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          STAGE="${RELEASE_BIN}-${{ steps.meta.outputs.version }}-${{ matrix.label }}"
+          BIN="${{ steps.meta.outputs.bin }}"
+          STAGE="${BIN}-${{ steps.meta.outputs.version }}-${{ matrix.label }}"
           mkdir -p "dist/${STAGE}"
-          cp "target/${{ matrix.target }}/release/${RELEASE_BIN}${{ matrix.ext }}" "dist/${STAGE}/"
+          cp "target/${{ matrix.target }}/release/${BIN}${{ matrix.ext }}" "dist/${STAGE}/"
           cp README.md "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
@@ -107,9 +108,10 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $stage = "${env:RELEASE_BIN}-${{ steps.meta.outputs.version }}-${{ matrix.label }}"
+          $bin = "${{ steps.meta.outputs.bin }}"
+          $stage = "${bin}-${{ steps.meta.outputs.version }}-${{ matrix.label }}"
           New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${env:RELEASE_BIN}${{ matrix.ext }}" "dist/$stage/"
+          Copy-Item "target/${{ matrix.target }}/release/${bin}${{ matrix.ext }}" "dist/$stage/"
           Copy-Item "README.md" "dist/$stage/"
           Compress-Archive -Path "dist/$stage/*" -DestinationPath "dist/$stage.zip" -Force
 
@@ -121,12 +123,72 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
+  # Opt-in GitHub macOS runner (skipped by default so releases publish in ~2 minutes;
+  # build & attach macOS archives locally via `./scripts/release-macos.sh <tag>`).
+  build-macos:
+    name: Build (macos-arm64 + macos-x86_64)
+    if: inputs.include_macos == true || vars.BLITZ_CI_MACOS == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ inputs.version || 'dev' }}" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [[ -f "crates/blitz-app/Cargo.toml" ]]; then
+            echo "package=blitz-app" >> "$GITHUB_OUTPUT"
+            echo "bin=blitz" >> "$GITHUB_OUTPUT"
+          else
+            echo "package=blitz-runtime" >> "$GITHUB_OUTPUT"
+            echo "bin=blitz-backend" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Build and package macOS archives
+        shell: bash
+        run: |
+          PKG="${{ steps.meta.outputs.package }}"
+          BIN="${{ steps.meta.outputs.bin }}"
+          VER="${{ steps.meta.outputs.version }}"
+
+          for pair in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x86_64"; do
+            TARGET="${pair%%:*}"
+            LABEL="${pair##*:}"
+            cargo build --release --locked --target "${TARGET}" -p "${PKG}" --bin "${BIN}"
+            STAGE="${BIN}-${VER}-${LABEL}"
+            mkdir -p "dist/${STAGE}"
+            cp "target/${TARGET}/release/${BIN}" "dist/${STAGE}/"
+            cp README.md "dist/${STAGE}/"
+            tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          done
+
+      - name: Upload macOS archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*.tar.gz
+
   publish:
     name: Checksums & GitHub Release
-    needs: build
+    needs: [build, build-macos]
+    if: always() && needs.build.result == 'success' && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
-      - name: Download all platform archives
+      - name: Download all built platform archives
         uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -150,7 +212,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release-assets/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "Blitz ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Blitz ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

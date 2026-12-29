@@ -193,6 +193,13 @@ impl TextEngine {
         self.context.clone()
     }
 
+    /// Drop cached shaped lines to reclaim heap memory when the window is hidden.
+    pub fn trim_memory(&mut self) {
+        self.cache.clear();
+        self.cache.shrink_to_fit();
+        self.cached_lines = 0;
+    }
+
     /// Shape a single line, reusing the cached result when there is one.
     pub fn line(&mut self, text: &str, style: TextStyle) -> Rc<Line> {
         let key = (style.face, style.size.to_bits(), style.tracking.to_bits());

@@ -1,8 +1,11 @@
-//! Window event loop: translates winit events for the interface and runs what it asks for.
+//! Window event loop: translates winit events for the interface and the web page, runs what the
+//! interface asks for, and lays it over the page the engine paints.
 
 mod chat;
 
 use std::error::Error;
+#[cfg(feature = "servo-backend")]
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use accesskit::{Action, ActionRequest};
@@ -27,13 +30,18 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 use crate::backend::Backend;
 use crate::gl::Gpu;
+#[cfg(feature = "servo-backend")]
+use crate::input;
 
-/// Width of the invisible resize border, since the window draws its own frame.
+/// Width of the invisible resize border on windows that draw their own frame.
 const RESIZE_BORDER: f32 = 5.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
 /// Pixels scrolled by one notch of the mouse wheel.
 const WHEEL_NOTCH: f32 = 64.0;
+/// Frame interval while an active web page is running CSS/RAF animations (~60 fps).
+#[cfg(feature = "servo-backend")]
+const ENGINE_ANIMATION_FRAME: Duration = Duration::from_millis(16);
 
 /// Messages delivered to the event loop from other threads.
 #[derive(Debug)]
@@ -47,11 +55,32 @@ pub enum UserEvent {
     /// Something happened in the recording with this number.
     #[cfg(feature = "voice")]
     Voice(u64, blitz_voice::VoiceEvent),
+    /// The engine has work to do.
+    #[cfg(feature = "servo-backend")]
+    ServoWake,
+    /// The engine has a new frame of the page.
+    #[cfg(feature = "servo-backend")]
+    ServoRedraw,
 }
 
 impl From<accesskit_winit::Event> for UserEvent {
     fn from(event: accesskit_winit::Event) -> Self {
         Self::Access(event)
+    }
+}
+
+#[cfg(feature = "servo-backend")]
+#[derive(Clone)]
+struct ServoWaker(EventLoopProxy<UserEvent>);
+
+#[cfg(feature = "servo-backend")]
+impl blitz_runtime::blitz_engine::servo::EventLoopWaker for ServoWaker {
+    fn clone_box(&self) -> Box<dyn blitz_runtime::blitz_engine::servo::EventLoopWaker> {
+        Box::new(Self(self.0.clone()))
+    }
+
+    fn wake(&self) {
+        let _ = self.0.send_event(UserEvent::ServoWake);
     }
 }
 
@@ -84,6 +113,9 @@ pub struct App {
     clipboard: Option<arboard::Clipboard>,
     modifiers: ModifiersState,
     pointer: (f32, f32),
+    pointer_in_page: bool,
+    /// A press that began on the page: it gets the moves and the release wherever they happen.
+    page_drag: bool,
     clicks: Option<Clicks>,
     last_frame: Instant,
     next_minute: Instant,
@@ -92,6 +124,10 @@ pub struct App {
     error: Option<Box<dyn Error>>,
     #[cfg(feature = "capture")]
     pub capture: Option<crate::capture::Capture>,
+    #[cfg(feature = "capture")]
+    live_capture_ready: Option<Instant>,
+    #[cfg(feature = "capture")]
+    live_capture_deadline: Option<Instant>,
     #[cfg(feature = "capture")]
     demo: crate::demo::Demo,
     #[cfg(feature = "capture")]
@@ -118,6 +154,8 @@ impl App {
             clipboard: None,
             modifiers: ModifiersState::empty(),
             pointer: (-1.0, -1.0),
+            pointer_in_page: false,
+            page_drag: false,
             clicks: None,
             last_frame: now,
             next_minute: now,
@@ -126,6 +164,10 @@ impl App {
             error: None,
             #[cfg(feature = "capture")]
             capture: None,
+            #[cfg(feature = "capture")]
+            live_capture_ready: None,
+            #[cfg(feature = "capture")]
+            live_capture_deadline: None,
             #[cfg(feature = "capture")]
             demo: crate::demo::Demo::default(),
             #[cfg(feature = "capture")]
@@ -151,6 +193,15 @@ impl App {
             .map_or(1.0, |s| s.window.scale_factor() as f32)
     }
 
+    #[cfg(feature = "servo-backend")]
+    fn is_static_capture(&self) -> bool {
+        #[cfg(feature = "capture")]
+        if let Some(capture) = &self.capture {
+            return capture.is_static_screenshot();
+        }
+        false
+    }
+
     /// Once a minute: update the clock and let the backend hibernate idle tabs.
     fn tick_minute(&mut self, now: Instant) {
         let time = chrono::Local::now();
@@ -159,6 +210,45 @@ impl App {
         let left = 60 - u64::from(time.second().min(59));
         self.next_minute = now + Duration::from_secs(left);
         self.backend.dispatch(BrowserCommand::TickHibernation);
+    }
+
+    /// Pump Servo and refresh chrome / request redraw when page state or frames update.
+    fn sync_engine(&mut self) {
+        let sync = self.backend.spin_and_sync();
+        if sync.ui_changed {
+            self.refresh();
+        } else {
+            if sync.cursor.is_some() {
+                self.update_cursor();
+            }
+            if sync.frame_ready
+                && let Some(shell) = &self.shell
+            {
+                shell.window.request_redraw();
+            }
+        }
+    }
+
+    fn update_cursor(&self) {
+        let Some(shell) = &self.shell else {
+            return;
+        };
+        let cursor = match self.resize_direction() {
+            Some(direction) => direction.into(),
+            None if self.ui.wants_text_cursor() => CursorIcon::Text,
+            None if self.pointer_in_page => {
+                #[cfg(feature = "servo-backend")]
+                {
+                    input::map_page_cursor(self.backend.page_cursor())
+                }
+                #[cfg(not(feature = "servo-backend"))]
+                {
+                    CursorIcon::Default
+                }
+            }
+            None => CursorIcon::Default,
+        };
+        shell.window.set_cursor(cursor);
     }
 
     /// Lay out again, tell the engine and screen readers what moved, and schedule a repaint.
@@ -172,7 +262,6 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return;
         }
-        self.backend.model.maximized = shell.window.is_maximized();
         let model = &self.backend.model;
         let (width, height) = (size.width as f32 / scale, size.height as f32 / scale);
         self.ui.layout(width, height, model);
@@ -181,12 +270,6 @@ impl App {
         shell
             .access
             .update_if_active(|| access_tree(ui, model, f64::from(scale)));
-        let cursor = if self.ui.wants_text_cursor() {
-            CursorIcon::Text
-        } else {
-            CursorIcon::Default
-        };
-        shell.window.set_cursor(cursor);
         let ime_allowed = self.ui.focused() != Some(Target::ConnectKey);
         if self.ime_allowed != ime_allowed {
             self.ime_allowed = ime_allowed;
@@ -207,6 +290,7 @@ impl App {
             self.backend
                 .dispatch(BrowserCommand::ResizeViewport(viewport));
         }
+        self.update_cursor();
     }
 
     fn paint(&mut self, event_loop: &ActiveEventLoop) {
@@ -220,25 +304,68 @@ impl App {
         }
         let now = Instant::now();
         self.ui.tick(&self.backend.model, now);
+        let live_page = self.ui.scene().shows_web_page() && self.backend.has_live_webview();
+
+        // 1. Render Blitz chrome & popovers (or Start Page) into FemtoVG's target.
+        let target = shell.gpu.chrome_target(size.width, size.height);
         let canvas = &mut shell.gpu.canvas;
         canvas.set_size(size.width, size.height, scale);
-        self.ui
-            .paint(canvas, &mut shell.artwork, &self.backend.model, scale, now);
+        self.ui.paint_to(
+            canvas,
+            &mut shell.artwork,
+            &self.backend.model,
+            scale,
+            now,
+            target,
+        );
         canvas.flush();
+
+        // 2. Composite live Servo page (when active) and FemtoVG chrome onto the window FBO.
+        let painted = live_page && self.backend.paint_active_webview();
+        shell.gpu.prepare_window_composite(size.width, size.height);
+        if painted && let Some(vp) = self.viewport {
+            let gl_x = vp.x.cast_signed();
+            let gl_y = size.height.cast_signed() - (vp.y.cast_signed() + vp.height.cast_signed());
+            self.backend.blit_active_webview((
+                gl_x,
+                gl_y,
+                vp.width.cast_signed(),
+                vp.height.cast_signed(),
+            ));
+        }
+        shell.gpu.composite_chrome(size.width, size.height);
         self.last_frame = now;
 
         #[cfg(feature = "capture")]
-        if let Some(capture) = &self.capture
-            && let Some(result) = capture.save(&mut shell.gpu.canvas)
-        {
-            self.error = result.err();
-            event_loop.exit();
-            return;
+        if let Some(capture) = &self.capture {
+            let ready = if capture.live_url().is_some() {
+                let elapsed = self.live_capture_ready.is_some_and(|at| now >= at);
+                let timed_out = self
+                    .live_capture_deadline
+                    .is_some_and(|deadline| now >= deadline);
+                elapsed || timed_out
+            } else {
+                true
+            };
+            if ready {
+                #[cfg(feature = "servo-backend")]
+                let result = shell
+                    .gpu
+                    .read_composited_rgb(size.width, size.height)
+                    .and_then(|(w, h, rgb)| capture.save_rgb(w, h, &rgb));
+                #[cfg(not(feature = "servo-backend"))]
+                let result = capture.save(&mut shell.gpu.canvas);
+                if let Some(result) = result {
+                    self.error = result.err();
+                    event_loop.exit();
+                    return;
+                }
+            }
         }
 
         shell.window.pre_present_notify();
         if let Err(error) = shell.gpu.present() {
-            self.error = Some(error.into());
+            self.error = Some(error);
             event_loop.exit();
         }
     }
@@ -272,6 +399,7 @@ impl App {
                     }
                 }
                 UiCommand::ShowBookmarksBar(show) => self.backend.show_bookmarks_bar(show),
+                UiCommand::SetSearchEngine(engine) => self.backend.set_search_engine(engine),
                 UiCommand::CancelDownload(id) => {
                     eprintln!("blitz: cancel download {id} (not connected yet)");
                 }
@@ -421,7 +549,9 @@ impl App {
         match command {
             WindowCommand::Minimize => shell.window.set_minimized(true),
             WindowCommand::ToggleMaximize => {
-                shell.window.set_maximized(!shell.window.is_maximized());
+                let next = !shell.window.is_maximized();
+                shell.window.set_maximized(next);
+                self.backend.model.maximized = next;
             }
             WindowCommand::Drag => {
                 // Some platforms refuse when the button is already up; nothing to do then.
@@ -434,7 +564,7 @@ impl App {
     fn quit(&mut self, event_loop: &ActiveEventLoop) {
         self.put_chat_away();
         if let Some(shell) = &self.shell
-            && !shell.window.is_maximized()
+            && !self.backend.model.maximized
         {
             let size: LogicalSize<u32> = shell
                 .window
@@ -475,10 +605,12 @@ impl App {
     // --- Input ---------------------------------------------------------------------------------
 
     fn resize_direction(&self) -> Option<ResizeDirection> {
-        let shell = self.shell.as_ref()?;
-        if shell.window.is_maximized() {
+        // On macOS AppKit handles native window edge resizing directly on the full-size window,
+        // and winit's `drag_resize_window` is unsupported there.
+        if cfg!(target_os = "macos") || self.backend.model.maximized {
             return None;
         }
+        let _ = self.shell.as_ref()?;
         let (width, height) = self.ui.scene().size;
         let (x, y) = self.pointer;
         let (left, right) = (x < RESIZE_BORDER, x >= width - RESIZE_BORDER);
@@ -496,32 +628,100 @@ impl App {
         }
     }
 
+    /// Whether a page painted by the engine is showing.
+    fn page_is_live(&self) -> bool {
+        self.ui.scene().shows_web_page() && self.backend.has_live_webview()
+    }
+
+    /// Physical pixel coordinates relative to `Scene::page` when the pointer targets a live web page.
+    fn page_point(&self) -> Option<(f32, f32)> {
+        if !self.page_is_live() || self.ui.state.open_popover().is_some() {
+            return None;
+        }
+        let (x, y) = self.pointer;
+        let scene = self.ui.scene();
+        let page = scene.visible_page();
+        if !self.page_drag && (scene.hit(x, y).is_some() || !page.contains(x, y)) {
+            return None;
+        }
+        let scale = self.scale();
+        Some(((x - page.x) * scale, (y - page.y) * scale))
+    }
+
+    /// Whether typing goes to the web page instead of the interface.
+    fn page_owns_keyboard(&self) -> bool {
+        self.page_is_live() && self.ui.focused().is_none() && self.ui.state.open_popover().is_none()
+    }
+
     fn pointer_moved(&mut self, position: PhysicalPosition<f64>) {
         let scale = f64::from(self.scale());
         self.pointer = ((position.x / scale) as f32, (position.y / scale) as f32);
         let (x, y) = self.pointer;
         let changed = self.ui.pointer_moved(x, y, Instant::now());
-        let Some(shell) = &self.shell else {
-            return;
-        };
-        let cursor = match self.resize_direction() {
-            Some(direction) => direction.into(),
-            None if self.ui.wants_text_cursor() => CursorIcon::Text,
-            None => CursorIcon::Default,
-        };
-        shell.window.set_cursor(cursor);
-        if changed {
+
+        if let Some((px, py)) = self.page_point() {
+            self.pointer_in_page = true;
+            #[cfg(feature = "servo-backend")]
+            self.backend.send_page_input(input::mouse_move(px, py));
+            #[cfg(not(feature = "servo-backend"))]
+            let _ = (px, py);
+        } else if self.pointer_in_page {
+            self.pointer_in_page = false;
+            #[cfg(feature = "servo-backend")]
+            self.backend.send_page_input(
+                blitz_runtime::blitz_engine::servo::InputEvent::MouseLeftViewport(
+                    blitz_runtime::blitz_engine::servo::MouseLeftViewportEvent::default(),
+                ),
+            );
+        }
+
+        self.update_cursor();
+        if changed && let Some(shell) = &self.shell {
             shell.window.request_redraw();
         }
     }
 
-    fn pointer_pressed(&mut self, event_loop: &ActiveEventLoop) {
-        if cfg!(target_os = "macos") && self.modifiers.control_key() {
+    fn pointer_pressed(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        if cfg!(target_os = "macos") && button == MouseButton::Left && self.modifiers.control_key()
+        {
             self.right_click();
             return;
         }
-        if let (Some(direction), Some(shell)) = (self.resize_direction(), &self.shell) {
+        if button == MouseButton::Left
+            && let (Some(direction), Some(shell)) = (self.resize_direction(), &self.shell)
+        {
             let _ = shell.window.drag_resize_window(direction);
+            return;
+        }
+
+        // The secondary button opens Blitz's own menu, on release.
+        if button != MouseButton::Right
+            && let Some((px, py)) = self.page_point()
+        {
+            // Clicking web page content blurs any focused Blitz chrome field and focuses Servo.
+            let now = Instant::now();
+            let commands =
+                self.ui
+                    .pointer_down(1, self.modifiers.shift_key(), &self.backend.model, now);
+            self.page_drag = button == MouseButton::Left;
+            self.backend.set_page_focused(true);
+            #[cfg(feature = "servo-backend")]
+            {
+                let ev = input::mouse_button(button, ElementState::Pressed, px, py);
+                self.backend.send_page_input(ev);
+                self.sync_engine();
+            }
+            #[cfg(not(feature = "servo-backend"))]
+            let _ = (px, py);
+            if commands.is_empty() {
+                self.refresh();
+            } else {
+                self.run(commands, event_loop);
+            }
+            return;
+        }
+
+        if button != MouseButton::Left {
             return;
         }
         let now = Instant::now();
@@ -545,9 +745,69 @@ impl App {
         let shift = self.modifiers.shift_key();
         let commands = self.ui.pointer_down(count, shift, &self.backend.model, now);
         self.run(commands, event_loop);
+        self.backend.set_page_focused(self.page_owns_keyboard());
     }
 
-    fn key_pressed(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+    fn pointer_released(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        if button != MouseButton::Right
+            && let Some((px, py)) = self.page_point()
+        {
+            #[cfg(feature = "servo-backend")]
+            {
+                let ev = input::mouse_button(button, ElementState::Released, px, py);
+                self.backend.send_page_input(ev);
+                self.sync_engine();
+            }
+            #[cfg(not(feature = "servo-backend"))]
+            let _ = (px, py);
+        }
+        if button == MouseButton::Left {
+            self.page_drag = false;
+        }
+        let now = Instant::now();
+        match button {
+            MouseButton::Left => {
+                let commands = self.ui.pointer_up(&self.backend.model, now);
+                self.run(commands, event_loop);
+            }
+            MouseButton::Middle => {
+                let commands = self.ui.middle_click(&self.backend.model);
+                self.run(commands, event_loop);
+            }
+            MouseButton::Right => self.right_click(),
+            _ => {}
+        }
+    }
+
+    fn mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        #[cfg(feature = "servo-backend")]
+        if let Some((px, py)) = self.page_point() {
+            self.backend
+                .send_page_input(input::wheel(delta, px, py, self.modifiers));
+            self.sync_engine();
+            return;
+        }
+        // Scrolling down reports a negative distance.
+        let distance = match delta {
+            MouseScrollDelta::LineDelta(_, lines) => -lines * WHEEL_NOTCH,
+            MouseScrollDelta::PixelDelta(by) => -(by.y as f32) / self.scale(),
+        };
+        if self.ui.scroll(distance) {
+            self.refresh();
+        }
+    }
+
+    fn key_event(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+        if event.state == ElementState::Released {
+            #[cfg(feature = "servo-backend")]
+            if self.page_owns_keyboard() {
+                self.backend
+                    .send_page_input(input::keyboard(event, self.modifiers));
+                self.sync_engine();
+            }
+            return;
+        }
+
         let held = self.modifiers;
         let mac = cfg!(target_os = "macos");
         let mods = Modifiers {
@@ -569,6 +829,26 @@ impl App {
         };
         if event.repeat && key == Some(UiKey::ContextMenu) {
             return; // Holding the key would open and close the menu over and over.
+        }
+        // The page gets everything but the browser's own shortcuts.
+        if self.page_owns_keyboard() {
+            let commands = key.and_then(|key| {
+                self.ui
+                    .browser_shortcut(key, mods, &self.backend.model, now)
+            });
+            if let Some(commands) = commands {
+                self.run(commands, event_loop);
+                self.backend.set_page_focused(self.page_owns_keyboard());
+                return;
+            }
+            #[cfg(feature = "servo-backend")]
+            {
+                let ev = input::clipboard_shortcut(event, self.modifiers)
+                    .unwrap_or_else(|| input::keyboard(event, self.modifiers));
+                self.backend.send_page_input(ev);
+                self.sync_engine();
+            }
+            return;
         }
         // Space can choose a row, which gives focus back to a field. It must not type there too.
         let in_menu = self.ui.context_menu().is_some();
@@ -592,6 +872,7 @@ impl App {
             self.ui.text_input(text, &self.backend.model, now);
         }
         self.run(commands, event_loop);
+        self.backend.set_page_focused(self.page_owns_keyboard());
     }
 
     fn access_action(&mut self, request: &ActionRequest, event_loop: &ActiveEventLoop) {
@@ -654,7 +935,7 @@ fn ui_key(event: &KeyEvent, shortcut: bool) -> Option<UiKey> {
             let typed = text.chars().next().map(|c| c.to_ascii_lowercase());
             // On layouts without Latin letters, fall back to the key's US position.
             typed
-                .filter(char::is_ascii_alphanumeric)
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '[' | ']'))
                 .or_else(|| physical_letter(event.physical_key))
                 .map(UiKey::Char)
         }
@@ -681,6 +962,8 @@ const fn physical_letter(key: PhysicalKey) -> Option<char> {
         KeyCode::KeyW => 'w',
         KeyCode::KeyX => 'x',
         KeyCode::KeyY => 'y',
+        KeyCode::BracketLeft => '[',
+        KeyCode::BracketRight => ']',
         _ => return None,
     })
 }
@@ -692,8 +975,11 @@ impl ApplicationHandler<UserEvent> for App {
             if now >= self.next_minute {
                 self.tick_minute(now);
                 self.refresh();
-            } else if let Some(shell) = &self.shell {
-                shell.window.request_redraw();
+            } else {
+                self.sync_engine();
+                if let Some(shell) = &self.shell {
+                    shell.window.request_redraw();
+                }
             }
         }
     }
@@ -707,9 +993,22 @@ impl ApplicationHandler<UserEvent> for App {
             .with_title("Blitz")
             .with_inner_size(LogicalSize::new(width, height))
             .with_min_inner_size(LogicalSize::new(MIN_WINDOW.0, MIN_WINDOW.1))
-            .with_decorations(false)
             // AccessKit has to attach before the window is first shown.
             .with_visible(false);
+        #[cfg(target_os = "macos")]
+        let attributes = {
+            // Keep Titled|Resizable so winit's `is_maximized()` never mutates `NSWindow.styleMask`
+            // (which breaks macOS mouse click tracking) and native macOS edge resizing works.
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attributes
+                .with_decorations(true)
+                .with_fullsize_content_view(true)
+                .with_titlebar_transparent(true)
+                .with_title_hidden(true)
+                .with_titlebar_buttons_hidden(true)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let attributes = attributes.with_decorations(false);
         #[cfg(target_os = "windows")]
         let attributes = {
             use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
@@ -723,17 +1022,57 @@ impl ApplicationHandler<UserEvent> for App {
                 let access =
                     Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
                 window.set_ime_allowed(true);
+                let scale = window.scale_factor() as f32;
+                self.backend.model.maximized = window.is_maximized();
+                #[cfg(feature = "servo-backend")]
+                let offscreen = gpu.offscreen_context();
                 self.shell = Some(Shell {
                     gpu,
                     artwork: Artwork::default(),
                     access,
                     window,
                 });
+
                 #[cfg(feature = "capture")]
                 if let Some(capture) = &self.capture {
                     capture.stage(&mut self.ui, &mut self.backend);
                 }
+
+                // Upgrade to live Servo + SpiderMonkey rendering for interactive desktop sessions.
+                #[cfg(feature = "servo-backend")]
+                if !self.is_static_capture() {
+                    let redraw_proxy = self.proxy.clone();
+                    let on_frame_ready = Rc::new(move || {
+                        let _ = redraw_proxy.send_event(UserEvent::ServoRedraw);
+                    });
+                    let clipboard = Rc::new(input::ArboardClipboardDelegate::default());
+                    self.backend.attach_servo(
+                        offscreen,
+                        Box::new(ServoWaker(self.proxy.clone())),
+                        scale,
+                        on_frame_ready,
+                        clipboard,
+                    );
+                }
+                #[cfg(not(feature = "servo-backend"))]
+                let _ = scale;
+
                 self.refresh();
+
+                #[cfg(feature = "capture")]
+                if let Some(url) = self
+                    .capture
+                    .as_ref()
+                    .and_then(crate::capture::Capture::live_url)
+                    .map(str::to_owned)
+                    && let Some(tab_id) = self.backend.model.active_tab
+                {
+                    self.backend
+                        .dispatch(BrowserCommand::Navigate { tab_id, input: url });
+                    self.live_capture_deadline = Some(Instant::now() + Duration::from_secs(10));
+                    self.refresh();
+                }
+
                 // Paint before showing, so the first thing on screen is the finished interface.
                 self.paint(event_loop);
                 if let Some(shell) = &self.shell {
@@ -766,6 +1105,23 @@ impl ApplicationHandler<UserEvent> for App {
                 self.voice_event(recording, event);
                 return;
             }
+            #[cfg(feature = "servo-backend")]
+            UserEvent::ServoWake => {
+                self.sync_engine();
+                return;
+            }
+            #[cfg(feature = "servo-backend")]
+            UserEvent::ServoRedraw => {
+                #[cfg(feature = "capture")]
+                if self.live_capture_deadline.is_some() && self.live_capture_ready.is_none() {
+                    // Wait 1.5s after first Servo frame so async fonts/images/JS settle cleanly.
+                    self.live_capture_ready = Some(Instant::now() + Duration::from_millis(1500));
+                }
+                if let Some(shell) = &self.shell {
+                    shell.window.request_redraw();
+                }
+                return;
+            }
         };
         match event.window_event {
             accesskit_winit::WindowEvent::InitialTreeRequested => self.refresh(),
@@ -786,61 +1142,81 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => self.quit(event_loop),
             WindowEvent::Resized(PhysicalSize { width, height }) => {
                 shell.gpu.resize(width, height);
+                self.backend.model.maximized = shell.window.is_maximized();
                 self.refresh();
             }
-            WindowEvent::ScaleFactorChanged { .. } => self.refresh(),
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let scale = self.scale();
+                self.backend.set_scale_factor(scale);
+                self.refresh();
+            }
             WindowEvent::RedrawRequested => self.paint(event_loop),
             WindowEvent::Focused(focused) => {
                 self.ui.window_focus(focused, now);
+                self.page_drag = false;
+                self.backend
+                    .set_page_focused(focused && self.page_owns_keyboard());
                 self.refresh();
             }
             WindowEvent::Occluded(occluded) => {
                 self.visible = !occluded;
+                if occluded {
+                    self.ui.trim_memory();
+                    shell.artwork.release_wallpaper(&mut shell.gpu.canvas);
+                    self.backend.reclaim_memory();
+                }
                 self.refresh();
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position),
             WindowEvent::CursorLeft { .. } => {
                 self.ui.pointer_left();
-                shell.window.request_redraw();
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                // Scrolling down reports a negative distance.
-                let distance = match delta {
-                    MouseScrollDelta::LineDelta(_, lines) => -lines * WHEEL_NOTCH,
-                    MouseScrollDelta::PixelDelta(by) => {
-                        -(by.y / shell.window.scale_factor()) as f32
-                    }
-                };
-                if self.ui.scroll(distance) {
-                    self.refresh();
+                if self.pointer_in_page {
+                    self.pointer_in_page = false;
+                    #[cfg(feature = "servo-backend")]
+                    self.backend.send_page_input(
+                        blitz_runtime::blitz_engine::servo::InputEvent::MouseLeftViewport(
+                            blitz_runtime::blitz_engine::servo::MouseLeftViewportEvent::default(),
+                        ),
+                    );
+                }
+                if let Some(shell) = &self.shell {
+                    shell.window.request_redraw();
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
-                (MouseButton::Left, ElementState::Pressed) => self.pointer_pressed(event_loop),
-                (MouseButton::Left, ElementState::Released) => {
-                    let commands = self.ui.pointer_up(&self.backend.model, now);
-                    self.run(commands, event_loop);
-                }
-                (MouseButton::Right, ElementState::Released) => self.right_click(),
-                (MouseButton::Middle, ElementState::Released) => {
-                    let commands = self.ui.middle_click(&self.backend.model);
-                    self.run(commands, event_loop);
-                }
-                _ => {}
+            WindowEvent::MouseInput { state, button, .. } => match state {
+                ElementState::Pressed => self.pointer_pressed(button, event_loop),
+                ElementState::Released => self.pointer_released(button, event_loop),
             },
+            WindowEvent::MouseWheel { delta, .. } => self.mouse_wheel(delta),
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,
                 ..
-            } if event.state == ElementState::Pressed => self.key_pressed(&event, event_loop),
+            } => self.key_event(&event, event_loop),
             WindowEvent::Ime(Ime::Preedit(text, _)) => {
-                self.ui.preedit(&text, now);
-                self.refresh();
+                if self.page_owns_keyboard() {
+                    #[cfg(feature = "servo-backend")]
+                    {
+                        self.backend.send_page_input(input::ime_preedit(&text));
+                        self.sync_engine();
+                    }
+                } else {
+                    self.ui.preedit(&text, now);
+                    self.refresh();
+                }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                self.ui.text_input(&text, &self.backend.model, now);
-                self.refresh();
+                if self.page_owns_keyboard() {
+                    #[cfg(feature = "servo-backend")]
+                    {
+                        self.backend.send_page_input(input::ime_commit(&text));
+                        self.sync_engine();
+                    }
+                } else {
+                    self.ui.text_input(&text, &self.backend.model, now);
+                    self.refresh();
+                }
             }
             _ => {}
         }
@@ -867,6 +1243,14 @@ impl ApplicationHandler<UserEvent> for App {
             } else {
                 wake = wake.min(frame);
             }
+        }
+        #[cfg(feature = "servo-backend")]
+        if self.visible && self.backend.is_engine_animating() {
+            wake = wake.min(self.last_frame + ENGINE_ANIMATION_FRAME);
+        }
+        #[cfg(feature = "capture")]
+        if let Some(target) = self.live_capture_ready.or(self.live_capture_deadline) {
+            wake = wake.min(target);
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }

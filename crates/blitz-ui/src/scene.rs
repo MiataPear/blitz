@@ -11,6 +11,7 @@ mod expenses;
 
 use accesskit::Role;
 use blitz_runtime::BrowserCommand;
+use blitz_runtime::blitz_config::SearchEngine;
 use blitz_runtime::blitz_core::TabId;
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use taffy::prelude::*;
@@ -20,8 +21,8 @@ use crate::expenses::EXPENSES_URL;
 use crate::geometry::Rect;
 use crate::icons::Icon;
 use crate::model::{
-    DownloadState, NEW_TAB_URL, PageError, SHORTCUTS, UiModel, display_url, host, site_icon,
-    tab_title,
+    DownloadState, NEW_TAB_URL, PageError, SHORTCUTS, UiModel, WindowControlsStyle, display_url,
+    host, site_icon, tab_title,
 };
 use crate::state::{PopoverKind, UiState};
 use crate::text::{Face, TextEngine, TextStyle};
@@ -164,8 +165,11 @@ impl Target {
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowAction {
     NewTab,
+    StartPage,
     ShowHistory,
     ShowDownloads,
+    ShowSearchEngines,
+    SetSearchEngine(SearchEngine),
     ToggleBookmarksBar,
     ToggleReducedMotion,
     ToggleMinimalShortcuts,
@@ -462,6 +466,12 @@ impl Scene {
         scene
     }
 
+    /// Whether the page area belongs to a web page, not to something Blitz draws itself.
+    #[must_use]
+    pub const fn shows_web_page(&self) -> bool {
+        self.start.is_none() && self.page_error.is_none() && self.expenses.is_none()
+    }
+
     /// The part of the page that Bolt's panel does not cover.
     #[must_use]
     pub fn visible_page(&self) -> Rect {
@@ -596,8 +606,12 @@ impl Scene {
 
     fn place_tabs(&mut self, model: &UiModel, state: &UiState, text: &mut TextEngine) {
         let bar = self.title_bar;
-        let buttons_x = bar.right() - WINDOW_BUTTONS_WIDTH;
-        let left = 10.0;
+        let mac_controls = model.window_controls == WindowControlsStyle::MacOs;
+        let (left, buttons_x) = if mac_controls {
+            (84.0, bar.right() - 10.0)
+        } else {
+            (10.0, bar.right() - WINDOW_BUTTONS_WIDTH)
+        };
         // Room for tabs after the new tab button (30 px plus 10 px gap) and the drag strip.
         let room = (buttons_x - DRAG_STRIP - 40.0 - left).max(TAB_NARROW_WIDTH);
         let count = model.tabs.len().max(1);
@@ -617,7 +631,9 @@ impl Scene {
             (w, w + TAB_SELECTED_EXTRA, TAB_GAP)
         };
 
-        self.tab_clip = Rect::new(0.0, bar.y, left + room + 10.0, bar.h);
+        // Tabs may scroll to the window's edge, but not under the macOS buttons.
+        let clip_left = if mac_controls { left - 10.0 } else { 0.0 };
+        self.tab_clip = Rect::new(clip_left, bar.y, left + room + 10.0 - clip_left, bar.h);
 
         let tab_width = |index: usize| {
             if active == Some(index) {
@@ -711,8 +727,10 @@ impl Scene {
         let clip_right = self.new_tab.x - 4.0;
         self.regions.retain_mut(|region| {
             if matches!(region.target, Some(Target::Tab(_) | Target::CloseTab(_))) {
-                region.rect.w = region.rect.w.min(clip_right - region.rect.x);
-                region.rect.w > 0.0 && region.rect.right() > 0.0
+                let right = region.rect.right().min(clip_right);
+                region.rect.x = region.rect.x.max(clip_left);
+                region.rect.w = right - region.rect.x;
+                region.rect.w > 0.0
             } else {
                 true
             }
@@ -725,16 +743,31 @@ impl Scene {
         } else {
             "Maximize"
         };
-        for (index, (target, label)) in [
-            (Target::Minimize, "Minimize"),
-            (Target::Maximize, maximize),
-            (Target::CloseWindow, "Close window"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let rect = Rect::new(buttons_x + index as f32 * 46.0, bar.y, 46.0, bar.h);
-            self.add(target, rect, Role::Button, label);
+        if mac_controls {
+            // Native macOS top-left traffic light order: Close, Minimize, Zoom.
+            for (index, (target, label)) in [
+                (Target::CloseWindow, "Close window"),
+                (Target::Minimize, "Minimize"),
+                (Target::Maximize, maximize),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rect = Rect::new(14.0 + index as f32 * 20.0, bar.y + 15.0, 18.0, 18.0);
+                self.add(target, rect, Role::Button, label);
+            }
+        } else {
+            for (index, (target, label)) in [
+                (Target::Minimize, "Minimize"),
+                (Target::Maximize, maximize),
+                (Target::CloseWindow, "Close window"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rect = Rect::new(buttons_x + index as f32 * 46.0, bar.y, 46.0, bar.h);
+                self.add(target, rect, Role::Button, label);
+            }
         }
     }
 
@@ -932,7 +965,7 @@ impl Scene {
             Target::Search,
             search,
             Role::SearchInput,
-            "Search or enter address",
+            model.search_engine.search_placeholder(),
         );
 
         let pitch = ((page.w - 40.0) / 5.0).min(110.0);
@@ -1074,20 +1107,6 @@ impl Scene {
             }
         }
 
-        // Always offer web search as the last row.
-        rows.push(SuggestionItem {
-            rect: Rect::default(),
-            icon: Icon::SearchSmall,
-            title: format!("Search the web for “{query}”"),
-            address: String::new(),
-            source: "",
-            selected: false,
-            action: RowAction::Open(query.to_string()),
-        });
-
-        let selected_idx = state.selected_suggestion.min(rows.len() - 1);
-        rows[selected_idx].selected = true;
-
         let inline_completion = rows.first().and_then(|first| {
             if first.address.is_empty() {
                 return None;
@@ -1103,6 +1122,25 @@ impl Scene {
                 None
             }
         });
+
+        // Enter opens the first row, so what was typed comes first unless a suggestion completes it.
+        let typed = SuggestionItem {
+            rect: Rect::default(),
+            icon: Icon::SearchSmall,
+            title: format!("Search the web for “{query}”"),
+            address: String::new(),
+            source: "",
+            selected: false,
+            action: RowAction::Open(query.to_string()),
+        };
+        let place = if inline_completion.is_some() {
+            rows.len()
+        } else {
+            0
+        };
+        rows.insert(place, typed);
+        let selected_idx = state.selected_suggestion.min(rows.len() - 1);
+        rows[selected_idx].selected = true;
 
         let (x, y, w) = if anchor == Target::Address {
             (self.address.x, self.toolbar.bottom(), self.address.w)
@@ -1291,7 +1329,9 @@ impl Scene {
 
         let opens_up = matches!(kind, PopoverKind::EditStartPage | PopoverKind::TabPicker);
         let anchor_rect = match kind {
-            PopoverKind::Menu | PopoverKind::History => self.region(Target::Menu).map(|r| r.rect),
+            PopoverKind::Menu | PopoverKind::History | PopoverKind::SearchEngines => {
+                self.region(Target::Menu).map(|r| r.rect)
+            }
             PopoverKind::Downloads => self.region(Target::Downloads).map(|r| r.rect),
             PopoverKind::Folder(index) => self.region(Target::Folder(index)).map(|r| r.rect),
             PopoverKind::MoreBookmarks => self.region(Target::MoreBookmarks).map(|r| r.rect),
@@ -1330,9 +1370,10 @@ impl Scene {
         };
 
         let x = match kind {
-            PopoverKind::Menu | PopoverKind::History | PopoverKind::MoreBookmarks => {
-                width - w - 12.0
-            }
+            PopoverKind::Menu
+            | PopoverKind::History
+            | PopoverKind::SearchEngines
+            | PopoverKind::MoreBookmarks => width - w - 12.0,
             PopoverKind::Folder(_) | PopoverKind::Assistant => anchor_rect.x,
             PopoverKind::EditStartPage => self
                 .start
@@ -1495,6 +1536,14 @@ fn popover_spec(
                     RowAction::NewTab,
                 ),
                 row(
+                    "Start page",
+                    START_PAGE_KEYS.to_string(),
+                    None,
+                    None,
+                    None,
+                    RowAction::StartPage,
+                ),
+                row(
                     "History",
                     HISTORY_KEYS.to_string(),
                     None,
@@ -1511,6 +1560,14 @@ fn popover_spec(
                     RowAction::ShowDownloads,
                 ),
                 PopoverEntry::Separator,
+                row(
+                    "Search engine",
+                    model.search_engine.label().to_string(),
+                    None,
+                    None,
+                    None,
+                    RowAction::ShowSearchEngines,
+                ),
                 row(
                     "Bookmarks bar",
                     String::new(),
@@ -1556,6 +1613,26 @@ fn popover_spec(
                 entries,
             }
         }
+        PopoverKind::SearchEngines => PopoverSpec {
+            has_header: true,
+            title: "Search engine".to_string(),
+            subtitle: "",
+            empty: "",
+            width: 280.0,
+            entries: SearchEngine::ALL
+                .into_iter()
+                .map(|engine| {
+                    row(
+                        engine.label(),
+                        String::new(),
+                        None,
+                        Some(model.search_engine == engine),
+                        None,
+                        RowAction::SetSearchEngine(engine),
+                    )
+                })
+                .collect(),
+        },
         PopoverKind::Folder(index) => {
             let name = model.folders().get(index).copied().unwrap_or_default();
             let entries = model
@@ -1724,6 +1801,11 @@ const NEW_TAB_KEYS: &str = if cfg!(target_os = "macos") {
     "⌘T"
 } else {
     "Ctrl+T"
+};
+const START_PAGE_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘⇧H"
+} else {
+    "Alt+Home"
 };
 const HISTORY_KEYS: &str = if cfg!(target_os = "macos") {
     "⌘Y"

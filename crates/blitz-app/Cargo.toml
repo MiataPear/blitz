@@ -2,8 +2,9 @@
 name = "blitz-app"
 version.workspace = true
 edition.workspace = true
-rust-version = "1.92"
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "The Blitz desktop browser."
 
 [lints]
@@ -14,11 +15,15 @@ name = "blitz"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["servo-backend"]
+# Live Servo + SpiderMonkey rendering engine with zero-copy GPU compositing.
+servo-backend = ["blitz-runtime/servo-backend"]
 # Sample session (`--demo`) and one-frame screenshots (`--capture`) for design review.
 capture = ["dep:png", "dep:rfd"]
 # Voice input. Builds with it contain tinyasr and must follow GPL-3.0-or-later.
 voice = ["dep:blitz-voice"]
+# Heap allocation profiling via DHAT (`cargo run --profile profiling -p blitz-app --features dhat-heap`).
+dhat-heap = ["dep:dhat"]
 
 [dependencies]
 accesskit.workspace = true
@@ -29,6 +34,7 @@ blitz-runtime.workspace = true
 blitz-ui.workspace = true
 blitz-voice = { workspace = true, optional = true }
 chrono.workspace = true
+dhat = { workspace = true, optional = true }
 femtovg.workspace = true
 glutin.workspace = true
 glutin-winit.workspace = true

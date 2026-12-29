@@ -38,7 +38,7 @@ pub struct Tab {
     pub scroll_y: f32,
     pub state: TabState,
     pub last_active_secs: u64,
-    history: Vec<String>,
+    history: Vec<Box<str>>,
     history_index: usize,
 }
 
@@ -53,6 +53,25 @@ impl Tab {
     #[must_use]
     pub fn can_go_forward(&self) -> bool {
         self.history_index + 1 < self.history.len()
+    }
+
+    /// Borrow this tab's navigation history stack (oldest to newest).
+    #[must_use]
+    pub fn history(&self) -> &[Box<str>] {
+        &self.history
+    }
+
+    /// Index of the current entry inside [`Tab::history`].
+    #[must_use]
+    pub const fn history_index(&self) -> usize {
+        self.history_index
+    }
+
+    /// Release spare heap capacity on metadata buffers (called on hibernation).
+    pub fn shrink_memory(&mut self) {
+        self.url.shrink_to_fit();
+        self.title.shrink_to_fit();
+        self.history.shrink_to_fit();
     }
 }
 
@@ -165,15 +184,16 @@ impl TabManager {
         }
 
         let url_str = url.into();
+        let boxed_url: Box<str> = url_str.clone().into_boxed_str();
         self.tabs.push(Tab {
             id,
-            url: url_str.clone(),
+            url: url_str,
             title: title.into(),
             pinned: false,
             scroll_y: 0.0,
             state: initial_state,
             last_active_secs: now_secs,
-            history: vec![url_str],
+            history: vec![boxed_url],
             history_index: 0,
         });
 
@@ -190,19 +210,45 @@ impl TabManager {
         scroll_y: f32,
         now_secs: u64,
     ) -> TabId {
+        let url_str = url.into();
+        let history = vec![url_str.clone()];
+        self.restore_lazy_tab_with_history(url_str, title, pinned, scroll_y, history, 0, now_secs)
+    }
+
+    /// Restore a lazy tab together with its saved back/forward navigation stack.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_lazy_tab_with_history(
+        &mut self,
+        url: impl Into<String>,
+        title: impl Into<String>,
+        pinned: bool,
+        scroll_y: f32,
+        history: Vec<String>,
+        history_index: usize,
+        now_secs: u64,
+    ) -> TabId {
         let id = TabId(self.next_id);
         self.next_id += 1;
         let url_str = url.into();
+        let mut stack: Vec<Box<str>> = history
+            .into_iter()
+            .filter(|entry| !entry.is_empty())
+            .map(String::into_boxed_str)
+            .collect();
+        if stack.is_empty() {
+            stack.push(url_str.clone().into_boxed_str());
+        }
+        let clamped_index = history_index.min(stack.len() - 1);
         self.tabs.push(Tab {
             id,
-            url: url_str.clone(),
+            url: url_str,
             title: title.into(),
             pinned,
             scroll_y,
             state: TabState::Unloaded,
             last_active_secs: now_secs,
-            history: vec![url_str],
-            history_index: 0,
+            history: stack,
+            history_index: clamped_index,
         });
         id
     }
@@ -254,7 +300,7 @@ impl TabManager {
         let url_str = url.into();
         if tab.url != url_str {
             tab.history.truncate(tab.history_index + 1);
-            tab.history.push(url_str.clone());
+            tab.history.push(url_str.clone().into_boxed_str());
             if tab.history.len() > MAX_TAB_HISTORY {
                 tab.history.remove(0);
             }
@@ -266,6 +312,32 @@ impl TabManager {
         true
     }
 
+    /// Replace the active history entry URL in-place (for redirects and `history.replaceState`)
+    /// without pushing a duplicate Back entry.
+    pub fn replace_current_url(
+        &mut self,
+        id: TabId,
+        url: impl Into<String>,
+        title: impl Into<String>,
+    ) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        let url_str = url.into();
+        if let Some(entry) = tab.history.get_mut(tab.history_index) {
+            *entry = url_str.clone().into_boxed_str();
+        } else {
+            tab.history.push(url_str.clone().into_boxed_str());
+            tab.history_index = tab.history.len() - 1;
+        }
+        tab.url = url_str;
+        let next_title = title.into();
+        if tab.title.trim().is_empty() {
+            tab.title = next_title;
+        }
+        true
+    }
+
     /// Move backward one entry in a tab's navigation stack, returning the target URL if available.
     pub fn go_back(&mut self, id: TabId) -> Option<&str> {
         let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
@@ -273,7 +345,8 @@ impl TabManager {
             return None;
         }
         tab.history_index -= 1;
-        tab.url.clone_from(&tab.history[tab.history_index]);
+        tab.url.clear();
+        tab.url.push_str(&tab.history[tab.history_index]);
         tab.scroll_y = 0.0;
         Some(tab.url.as_str())
     }
@@ -285,9 +358,19 @@ impl TabManager {
             return None;
         }
         tab.history_index += 1;
-        tab.url.clone_from(&tab.history[tab.history_index]);
+        tab.url.clear();
+        tab.url.push_str(&tab.history[tab.history_index]);
         tab.scroll_y = 0.0;
         Some(tab.url.as_str())
+    }
+
+    /// Update a tab's title (e.g. after navigating back/forward or receiving a page title).
+    pub fn set_title(&mut self, id: TabId, title: impl Into<String>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        tab.title = title.into();
+        true
     }
 
     /// Toggle whether a tab is pinned (pinned tabs are exempt from idle hibernation).
@@ -340,10 +423,20 @@ impl TabManager {
                 && now_secs.saturating_sub(tab.last_active_secs) >= self.policy.hibernate_after_secs
             {
                 tab.state = TabState::Hibernated;
+                tab.shrink_memory();
                 hibernated.push(tab.id);
             }
         }
         hibernated
+    }
+
+    /// Shrink excess buffer capacity across all hibernated and unloaded tabs.
+    pub fn shrink_hibernated_memory(&mut self) {
+        for tab in &mut self.tabs {
+            if !tab.state.is_live() {
+                tab.shrink_memory();
+            }
+        }
     }
 
     fn demote_active_tab(&mut self, now_secs: u64) {
@@ -371,6 +464,7 @@ impl TabManager {
                 break;
             };
             self.tabs[idx].state = TabState::Hibernated;
+            self.tabs[idx].shrink_memory();
             hibernated.push(self.tabs[idx].id);
         }
         hibernated

@@ -1,4 +1,4 @@
-//! Headless backend verification & DHAT memory-profiling harness for Blitz.
+//! Headless verification & DHAT heap-profiling harness for Blitz Core Backend.
 
 use std::env;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,7 +8,7 @@ use blitz_engine::{EngineConfig, MockEngine};
 use blitz_runtime::{BrowserCommand, BrowserController};
 use blitz_storage::Storage;
 
-#[cfg(feature = "dhat-heap")]
+#[cfg(all(feature = "dhat-heap", not(feature = "servo-backend")))]
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
@@ -19,7 +19,7 @@ fn unix_now_secs() -> u64 {
 }
 
 fn main() {
-    #[cfg(feature = "dhat-heap")]
+    #[cfg(all(feature = "dhat-heap", not(feature = "servo-backend")))]
     let _profiler = dhat::Profiler::new_heap();
 
     let args: Vec<String> = env::args().collect();

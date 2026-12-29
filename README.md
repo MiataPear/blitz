@@ -2,14 +2,15 @@
 
 A modern desktop web browser built in Rust for speed, simplicity, and productivity—without Electron or Chromium.
 
-## Architecture Split
+## Architecture
 
-- **Core Backend (this workspace):** `blitz-config`, `blitz-storage`, `blitz-core`, `blitz-engine` (Servo + SpiderMonkey boundary), and `blitz-runtime` (`BrowserController` facade).
-- **Native UI:** `blitz-ui` (chrome) and `blitz-app` (the `blitz` binary) consume `blitz-runtime` (`BrowserCommand` / `BrowserSnapshot`) and render with `Winit`, `FemtoVG`, `Taffy`, `Cosmic Text`, and `AccessKit`. See [docs/ui.md](docs/ui.md).
+- **Core Backend:** `blitz-config` (TOML + Serde), `blitz-storage` (SQLite + `rusqlite`), `blitz-core` (lazy/hibernating `TabManager` + `BoundedCache`), `blitz-engine` (Servo + SpiderMonkey boundary), and `blitz-runtime` (`BrowserController` facade).
+- **Native UI:** `blitz-ui` (Taffy layout, FemtoVG painting, Cosmic Text shaping, AccessKit accessibility, motion & input) and `blitz-app` (the `blitz` desktop binary via Winit + OpenGL). See [docs/ui.md](docs/ui.md) and [docs/architecture.md](docs/architecture.md).
 
 ## Engineering Priorities
 
 - Minimal RAM and CPU consumption with minimal dependencies
+- Native custom UI without Electron or Chromium
 - Automatic tab hibernation and lazy tab loading
 - Bounded memory caches (strict entry + byte caps) and 2 MiB SQLite WAL cache
 - Security and process isolation (`IsolationMode::MultiProcessSandboxed`)
@@ -17,35 +18,48 @@ A modern desktop web browser built in Rust for speed, simplicity, and productivi
 
 ## Quick Start
 
-### Option A: Test on macOS using Docker (no local Rust required)
+### Run Blitz Desktop Browser (Native Rust)
 
 ```bash
-# Run all workspace unit/integration tests + headless smoke check
+# Launch the native Blitz desktop browser
+cargo run --release -p blitz-app
+
+# Launch with the Figma sample session (in-memory throwaway profile)
+cargo run -p blitz-app --features capture -- --demo
+
+# Render a one-frame design review screenshot
+cargo run -p blitz-app --features capture -- --capture preview.png --scene new-tab --size 1440x900
+```
+
+Set `BLITZ_PROFILE` to a custom directory to isolate settings, history, and bookmarks.
+
+### Local Quality Gate (Native Rust or Docker fallback)
+
+```bash
+./scripts/check.sh
+```
+
+Runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `blitz-backend --smoke`.
+
+### Docker Verification & DHAT Profiling
+
+```bash
 docker compose run --rm test
-
-# Run rustfmt and strict clippy (-D warnings)
 docker compose run --rm lint
-
-# Run DHAT heap profiling smoke test (generates dhat-heap.json)
 docker compose run --rm dhat
 ```
 
-### Option B: Native Local Build (macOS / Windows / Linux)
+## Fast Cross-Platform Releases
 
-Install Rust via [rustup](https://rustup.rs/), then:
+- **Windows (`x86_64`) + Linux (`x86_64`, `arm64`)** build automatically on GitHub Actions when you push a version tag (`git tag v0.2.0 && git push origin v0.2.0`).
+- **macOS (`arm64` Apple Silicon + `x86_64` Intel)** build locally on your MacBook and attach directly to the GitHub Release (with merged `SHA256SUMS.txt`), bypassing slow GitHub macOS runner queues:
 
 ```bash
-cargo test --workspace
-cargo run -p blitz-runtime -- --smoke
-cargo run --release -p blitz-app   # the browser window
+# Dry-run local macOS arm64 + x86_64 release build
+./scripts/release-macos.sh v0.2.0 --dry-run
+
+# Build & upload macOS archives to GitHub Release v0.2.0
+./scripts/release-macos.sh v0.2.0
 ```
 
-See [docs/architecture.md](docs/architecture.md) for crate boundaries, the UI integration contract, and profiling workflows.
-
-## Cross-Platform Releases
-
-[.github/workflows/release.yml](.github/workflows/release.yml) builds release archives and `SHA256SUMS.txt` for **Windows (`x86_64`)**, **macOS (`arm64` + `x86_64`)**, and **Linux (`x86_64` + `arm64`)**:
-
-- **Publish a GitHub Release:** push a version tag (e.g., `git tag v0.1.0 && git push origin v0.1.0`).
-- **Dry-run build without tagging:** trigger the **Release** workflow manually via GitHub Actions (**Run workflow**) to download all 5 platform archives from the `blitz-release-bundle` artifact.
-
+GitHub macOS runners remain available on demand via **Actions → Release → Run workflow → `include_macos: true`**.

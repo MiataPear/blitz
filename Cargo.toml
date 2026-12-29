@@ -15,10 +15,10 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.92"
 license = "MPL-2.0"
 repository = "https://github.com/MiataPear/blitz"
-description = "Core backend for Blitz — a fast, low-memory Rust + Servo desktop browser."
+description = "Blitz — a fast, low-memory native Rust + Servo desktop browser."
 
 [workspace.dependencies]
 # Core & Serialization
@@ -27,7 +27,7 @@ toml = "0.8"
 thiserror = "2"
 
 # Storage
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
 
 # Profiling
 dhat = "0.3"
@@ -61,6 +61,13 @@ ureq = { version = "3", default-features = false, features = ["native-tls"] }
 # System file picker
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
+# Rendering Engine (optional `servo-backend` feature)
+dpi = "0.1"
+euclid = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+servo = { version = "0.9.0", default-features = false, features = ["aws-lc-rs", "baked-in-resources", "harfrust", "js_jit", "multiprocess"] }
+url = "2.5"
+
 # Internal Workspace Crates
 blitz-assistant = { path = "crates/blitz-assistant" }
 blitz-config = { path = "crates/blitz-config" }
@@ -91,6 +98,20 @@ opt-level = 3
 
 [profile.dev.package.miniz_oxide]
 opt-level = 3
+
+# Keep external rendering/JS/CSS engine crates optimized even in `cargo run` dev builds.
+# This cuts Stylo's recursive stack frames by ~6-8x (preventing StyleThread stack overflows
+# on deeply nested sites) and makes interactive browsing near-release speed while Blitz's
+# own workspace crates remain fast to recompile at opt-level 0.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# `servo-script` is ~400k LOC of generated WebIDL DOM bindings; `opt-level = 1` keeps
+# stack frames lean and runtime responsive while cutting cold dev/CI compile time ~3x.
+[profile.dev.package.servo-script]
+opt-level = 1
+debug = false
 
 [profile.release]
 opt-level = 3

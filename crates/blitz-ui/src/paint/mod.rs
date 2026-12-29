@@ -81,17 +81,22 @@ pub struct Artwork {
 }
 
 impl Artwork {
-    /// Render each butterfly once, upright, at twice the display resolution.
+    /// Free the wallpaper's textures while nothing shows them.
+    pub fn release_wallpaper<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
+        for image in self.butterflies.drain(..) {
+            canvas.delete_image(image);
+        }
+    }
+
+    /// Render each butterfly once, upright, at 1.5 times the display resolution.
     fn prepare<R: Renderer>(&mut self, canvas: &mut Canvas<R>, ui: &mut Ui, scale: f32) {
-        let scale = (scale * 2.0).min(4.0);
+        let scale = (scale * 1.5).min(3.0);
         if self.butterflies.len() == BUTTERFLIES.len()
             && self.butterfly_scale.to_bits() == scale.to_bits()
         {
             return;
         }
-        for image in self.butterflies.drain(..) {
-            canvas.delete_image(image);
-        }
+        self.release_wallpaper(canvas);
         self.butterfly_scale = scale;
         for art in &BUTTERFLIES {
             let width = (BUTTERFLY_COLUMNS * CELL.0 * art.size * scale).ceil() as usize;
@@ -127,7 +132,8 @@ impl Artwork {
 }
 
 impl Ui {
-    /// Paint a frame. The canvas must already be sized to the window in physical pixels.
+    /// Paint a frame to the screen. The canvas must already be sized to the window in physical
+    /// pixels.
     pub fn paint<R: Renderer>(
         &mut self,
         canvas: &mut Canvas<R>,
@@ -135,6 +141,19 @@ impl Ui {
         model: &UiModel,
         scale: f32,
         now: Instant,
+    ) {
+        self.paint_to(canvas, artwork, model, scale, now, RenderTarget::Screen);
+    }
+
+    /// Paint a frame into `target`, such as a texture that is laid over a live web page.
+    pub fn paint_to<R: Renderer>(
+        &mut self,
+        canvas: &mut Canvas<R>,
+        artwork: &mut Artwork,
+        model: &UiModel,
+        scale: f32,
+        now: Instant,
+        target: RenderTarget,
     ) {
         self.advance_wallpaper(now);
         self.advance_butterfly(now);
@@ -145,11 +164,20 @@ impl Ui {
         }
         if self.scene.start.is_some() && self.state.wallpaper {
             artwork.prepare(canvas, self, scale);
+        } else {
+            artwork.release_wallpaper(canvas);
         }
 
+        canvas.set_render_target(target);
         let (width, height) = (canvas.width(), canvas.height());
         canvas.reset();
-        canvas.clear_rect(0, 0, width, height, theme::SURFACE_PAGE);
+        // The engine's page lies underneath and shows through wherever nothing is drawn.
+        let background = if model.engine_paints_page && self.scene.shows_web_page() {
+            Color::rgba(0, 0, 0, 0)
+        } else {
+            theme::SURFACE_PAGE
+        };
+        canvas.clear_rect(0, 0, width, height, background);
         canvas.scale(scale, scale);
 
         let scene = std::mem::take(&mut self.scene);

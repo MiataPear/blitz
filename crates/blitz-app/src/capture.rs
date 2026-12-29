@@ -2,6 +2,7 @@
 //!
 //! `blitz --demo` opens the design's sample session in a throwaway profile.
 //! `blitz --capture <file.png> [--scene <name>] [--size <W>x<H>]` renders one frame and exits.
+//! With `--url <address>` it loads that page in the engine first.
 
 use std::error::Error;
 use std::fs::File;
@@ -17,7 +18,9 @@ use blitz_ui::{
     EXPENSES_URL, ExpensesPage, Message, ModelInfo, NEW_TAB_URL, PageError, PopoverKind,
     Protection, Target, Ui,
 };
+#[cfg(not(feature = "servo-backend"))]
 use femtovg::Canvas;
+#[cfg(not(feature = "servo-backend"))]
 use femtovg::renderer::OpenGl;
 
 use crate::backend::{Backend, in_memory};
@@ -64,6 +67,7 @@ const BOOKMARKS: [(&str, &str, &str); 9] = [
 pub struct Capture {
     file: Option<PathBuf>,
     scene: String,
+    url: Option<String>,
     size: (u32, u32),
 }
 
@@ -85,6 +89,7 @@ impl Capture {
         Some(Self {
             file,
             scene: value("--scene").unwrap_or_else(|| "new-tab".to_string()),
+            url: value("--url"),
             size: size.unwrap_or((1440, 900)),
         })
     }
@@ -144,6 +149,9 @@ impl Capture {
             ui.state.prompt.set(SAMPLE_TASK);
             return;
         }
+        if self.url.is_some() {
+            return;
+        }
         // Far enough back that every transition has already finished.
         let past = Instant::now()
             .checked_sub(Duration::from_secs(1))
@@ -181,6 +189,7 @@ impl Capture {
                 ui.text_input("git", model, now);
             }
             "menu" => ui.open_popover(PopoverKind::Menu, past),
+            "search-engines" => ui.open_popover(PopoverKind::SearchEngines, past),
             "history" => stage_history(ui, model, past),
             "downloads-empty" => {
                 model.downloads.clear();
@@ -213,9 +222,35 @@ impl Capture {
     }
 
     /// Write the frame just rendered. Returns `None` when only `--demo` was asked for.
+    #[cfg(not(feature = "servo-backend"))]
     pub fn save(&self, canvas: &mut Canvas<OpenGl>) -> Option<Result<(), Box<dyn Error>>> {
         let file = self.file.as_ref()?;
         Some(write_png(canvas, file))
+    }
+
+    /// Write raw composited RGB pixels from the window framebuffer.
+    #[cfg(feature = "servo-backend")]
+    pub fn save_rgb(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Option<Result<(), Box<dyn Error>>> {
+        let file = self.file.as_ref()?;
+        Some(write_rgb_png(width, height, pixels, file))
+    }
+
+    /// Returns `true` when running a static one-frame Figma `--capture` without a live `--url`.
+    #[cfg(feature = "servo-backend")]
+    #[must_use]
+    pub const fn is_static_screenshot(&self) -> bool {
+        self.file.is_some() && self.url.is_none()
+    }
+
+    /// Optional URL to load in live Servo before saving a `--capture` screenshot.
+    #[must_use]
+    pub fn live_url(&self) -> Option<&str> {
+        self.url.as_deref()
     }
 }
 
@@ -552,6 +587,7 @@ fn stage_bolt(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: 
     }
 }
 
+#[cfg(not(feature = "servo-backend"))]
 fn write_png(canvas: &mut Canvas<OpenGl>, file: &PathBuf) -> Result<(), Box<dyn Error>> {
     let image = canvas.screenshot()?;
     let (width, height) = (
@@ -559,9 +595,18 @@ fn write_png(canvas: &mut Canvas<OpenGl>, file: &PathBuf) -> Result<(), Box<dyn 
         u32::try_from(image.height())?,
     );
     let pixels: Vec<u8> = image.pixels().flat_map(|p| [p.r, p.g, p.b]).collect();
+    write_rgb_png(width, height, &pixels, file)
+}
+
+fn write_rgb_png(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    file: &PathBuf,
+) -> Result<(), Box<dyn Error>> {
     let mut encoder = png::Encoder::new(BufWriter::new(File::create(file)?), width, height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder.write_header()?.write_image_data(&pixels)?;
+    encoder.write_header()?.write_image_data(pixels)?;
     Ok(())
 }
