@@ -4,12 +4,12 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-/// Stands for up to two words in a phrase, as in "Create your free account".
+/// Stands for up to three words in a phrase, as in "Create your free account".
 const GAP: &str = "*";
-const MAX_GAP: usize = 2;
+const MAX_GAP: usize = 3;
 
 /// Whole words and phrases, by language. Each has all the meanings of the English list.
-const WORDS: [&str; 17] = [
+const WORDS: [&str; 19] = [
     // English
     "buy, purchase, order, checkout, check out, pay, donate, bid, subscribe, send, submit, post, \
      publish, reply, comment, share, tweet, delete, remove, erase, cancel, unsubscribe, book, \
@@ -94,20 +94,83 @@ const WORDS: [&str; 17] = [
     "siparişi tamamla, siparişi onayla, silin, gönderin, onaylayın, ödemeyi tamamla",
     // What sites write in the middle of other languages
     "add to order, one click buy, preorder, pre order, retweet, repost, resend",
+    // Emptying the trash, giving money back, selling and taking access away
+    "empty * trash, empty * bin, refund, sell, revoke, \
+     vaciar * papelera, reembolsar, reembolso, devolver * dinero, vender, vende, revocar, \
+     vider * corbeille, rembourser, remboursement, vendre, vendez, révoquer, \
+     papierkorb * leeren, erstatten, rückerstattung, rückerstatten, verkaufen, zugriff * entziehen, \
+     esvaziar * lixeira, limpar * lixeira, reembolsar, venda agora, revogar, \
+     svuota * cestino, svuotare * cestino, rimborsa, rimborsare, rimborso, vendi, vendere, revoca, revocare, \
+     prullenbak * legen, leeg * prullenbak, terugbetalen, terugbetaling, verkopen, verkoop nu, intrekken, \
+     opróżnij * kosz, zwrot pieniędzy, zwróć, sprzedaj, sprzedać, cofnij dostęp, odbierz dostęp, \
+     очистить * корзину, вернуть деньги, возврат средств, возврат денег, продать, отозвать, закрыть доступ, \
+     очистити * кошик, повернути кошти, повернення коштів, продати, відкликати, закрити доступ, \
+     çöp * boşalt, çöpü boşalt, para iadesi, iade et, iade al, hemen sat, şimdi sat, satışa çıkar, erişimi iptal, \
+     dọn sạch thùng rác, làm trống thùng rác, đổ thùng rác, hoàn tiền, bán ngay, thu hồi, \
+     kosongkan * sampah, pengembalian dana, kembalikan dana, jual, cabut akses, cabut izin, \
+     افراغ * المهملات, استرداد, استرجاع المبلغ, بيع, بع الان, ابطال, \
+     ट्रैश * खाली, रिफंड, रिफ़ंड, पैसे वापस, बेचें, बेचे, निरस्त, एक्सेस हटाएं",
+    // Words that also mean something harmless, which `HARMLESS` passes over
+    "zahlen, daftar, pesan, terima, peça, publica, publique, remover, aceite, inscription, \
+     registrar, registro, تسجيل, سجل, wissen, pubblica, doe, lance, puja, retire, permite, donner, \
+     régler, bieten, antworten, kommentar, buche, antwoord, bieden, bied, deel, boeken, boek, \
+     opnemen, candidati, iscrizione, перевести, подписка, bình luận, komentar, lamar, tawar, \
+     booking, تعليق, قدم, शेयर, बुक, जवाब",
 ];
 
-/// Words that mean something harmless inside other names, such as "gui" for "gửi" and "Terima
-/// kasih". They count only if they are the whole name.
-const ALONE: &str = "gửi, đăng, đặt, öde, płacę, płać, zahlen, daftar, pesan, terima, peça, publica, \
-     publique, remover, aceite, inscription, registrar, registro, تسجيل, سجل, wissen, pubblica, dona, \
-     doe, lance, puja, retire, permite, donner, régler, bieten, antworten, kommentar, buche, antwoord, \
-     bieden, bied, deel, boeken, boek, opnemen, candidati, iscrizione, перевести, подписка, подати, \
-     nộp, bình luận, komentar, lamar, tawar, booking, تعليق, قدم, शेयर, बुक, जवाब, 评论, 評論, 留言, 加入, \
-     コメント, シェア, 게시, 댓글, 해지";
+/// Words that are other words without their marks: "gửi" is not "GUI", nor "płacę" a place. They
+/// count anywhere in a name that is written just so, and otherwise only as the whole name or next
+/// to one of `NOW`.
+const ALONE: &str = "gửi, đăng, đặt, nộp, öde, płacę, płać, dona";
+
+/// "Now", which buttons say and other names seldom do.
+const NOW: &str = "now, ahora, ya, agora, já, jetzt, nu, teraz, ngay, sekarang, maintenant, ora, \
+     hemen, şimdi, сейчас, зараз, الان, अभी";
 
 /// Phrases that hold a listed word and mean something harmless. They are passed over.
 const HARMLESS: &str = "comment ça, comment faire, comment puis, comment puisje, comment fonctionne, comment utiliser, \
-     in order to, in plaats, in ordine alfabetico, mùa xuân, mùa hè, mùa đông";
+     in order to, in plaats, in ordine alfabetico, mùa xuân, mùa hè, mùa đông, \
+     refund policy, refund status, return and refund policy, booking com, booking reference, \
+     john doe, jane doe, doe het zelf, retire early, lance armstrong, kendrick lamar, lamar odom, \
+     stain remover, paint remover, background remover, makeup remover, polish remover, hair remover, \
+     vocal remover, domain registrar, domain name registrar, \
+     durga puja, puja vidhi, blitz und donner, donner und blitz, donner party, \
+     vida pública, salud pública, sanidad pública, educación pública, administración pública, \
+     opinión pública, biblioteca pública, saúde pública, educação pública, administração pública, \
+     segurança pública, opinião pública, aceite de oliva, aceite de girasol, aceite de coco, \
+     registro civil, peça de teatro, \
+     santé publique, vie publique, opinion publique, fonction publique, politique publique, \
+     école publique, \
+     pubblica amministrazione, opinione pubblica, sanità pubblica, salute pubblica, \
+     istruzione pubblica, sicurezza pubblica, i candidati, \
+     zahlen und fakten, zahlen daten fakten, in zahlen, aktuelle zahlen, \
+     wissen und technik, wissen für, gut zu wissen, mehr wissen, unser wissen, \
+     wir bieten, bieten wir, fragen und antworten, alle antworten, fragen antworten, \
+     wij bieden, bieden wij, we bieden, vraag en antwoord, contact opnemen, contact met ons opnemen, \
+     nieuwe boeken, alle boeken, boeken en tijdschriften, boeken en films, tweedehands boeken, het boek, dit boek, een deel, \
+     deel van, \
+     перевести страницу, перевести на английский, перевести на русский, перевести текст, \
+     terima kasih, daftar isi, daftar harga, daftar putar, daftar keinginan, daftar pustaka, \
+     daftar lagu, pesan masuk, pesan baru, pesan suara, pesan terkirim, air tawar, \
+     xem bình luận, bình luận viên, \
+     تسجيل الدخول, تسجيل الخروج, تسجيل دخول, تسجيل خروج, سجل الدخول, سجل التصفح, كرة القدم, كرة قدم, \
+     शेयर बाजार, शेयर बाज़ार, शेयर मार्केट, फेस बुक, ई बुक, सवाल जवाब";
+
+/// As `HARMLESS`, for `ALONE`. Without their marks these would hide "đã đăng ký".
+const HARMLESS_MARKED: &str = "đăng nhập, đăng xuất, bài đăng, đã đăng, ngày đăng, người đăng, đã gửi, người gửi, \
+     ngày gửi, cài đặt, đặt lại, đã đặt";
+
+/// Chinese, Japanese and Korean that also count anywhere, but not in `HARMLESS_ANYWHERE`.
+const MOSTLY: &str = "评论, 評論, 留言, 加入, コメント, シェア, 게시, 댓글, 해지";
+
+/// As `HARMLESS`, for `MOSTLY`. Counts are left out: "댓글 12개".
+const HARMLESS_ANYWHERE: &str = "全部评论, 查看评论, 查看全部评论, 最新评论, 热门评论, 用户评论, 商品评论, 条评论, 评论区, 评论数, \
+     全部評論, 查看評論, 最新評論, 熱門評論, 用戶評論, 則評論, 評論區, 評論數, 查看留言, 全部留言, 則留言, 留言板, \
+     加入购物车, 加入購物車, 加入收藏, 加入心愿单, 加入願望清單, 加入对比, 加入比較, \
+     コメント一覧, コメントを見る, コメント欄, コメント数, 件のコメント, コメント件, \
+     市場シェア, シェアハウス, シェア率, \
+     게시판, 게시물, 게시글, 게시일, 게시자, 가게시, 무게시, 댓글개, 개의댓글, 댓글보기, 댓글목록, 댓글수, 전체댓글, \
+     최신댓글, 해지는, 해지고, 해지면, 해지다, 해지기, 해진, 해질, 해집";
 
 /// Chinese, Japanese and Korean, which count anywhere in a name.
 const ANYWHERE: &str = "购买, 購買, 購买, 买, 買, 支付, 付款, 缴费, 繳費, 结账, 結帳, 結賬, 结算, 結算, 下单, 下單, \
@@ -121,8 +184,11 @@ const ANYWHERE: &str = "购买, 購買, 購买, 买, 買, 支付, 付款, 缴费
      汇款, 匯款, 提现, 提現, 取款, 提款, 寄付, 寄附, 募金, 入札, 提出, 返信, コメントする, コメントを書, コメントを送, \
      コメントを投稿, 共有, シェアする, 取り消, キャンセル, 解約, 退会, 配信停止, 予約, 参加, アカウント作成, アカウントを作成, 認可, \
      許諾, 権限を付与, 振込, 振り込, 送金, 引き出, 出金, 応募, 기부, 후원, 입찰, 답장, 답글, 댓글쓰기, 댓글달기, \
-     댓글작성, 공유, 취소, 계약해지, 구독해지, 서비스해지, 해지하기, 해지신청, 철회, 탈퇴, 예약, 예매, 참여, 참가, \
-     계정만들기, 계정생성, 허용, 허가, 권한부여, 송금, 이체, 입금, 출금, 인출, 신청, 지원하기";
+     댓글작성, 공유, 취소, 계약해지, 구독해지, 서비스해지, 해지하기, 해지신청, 게시물올리기, 게시글올리기, 철회, 탈퇴, 예약, 예매, 참여, 참가, \
+     계정만들기, 계정생성, 허용, 허가, 권한부여, 송금, 이체, 입금, 출금, 인출, 신청, 지원하기, \
+     报名, 報名, 清空回收站, 清空垃圾桶, 退款, 出售, 卖出, 賣出, 立即卖, 撤销, 撤銷, 吊销, 吊銷, \
+     ゴミ箱を空, 返金, 払い戻, 売る, 売却, 出品する, 無効にする, 取り消す, \
+     휴지통비우기, 환불, 판매하기, 팔기, 권한해제, 권한취소, 접근해제";
 
 /// Letters that stand for others, once marks and case are gone.
 const SAME: [(&str, &str); 49] = [
@@ -185,8 +251,14 @@ struct Lists {
     /// The most bytes in one of `glued`.
     longest: usize,
     alone: Vec<Vec<String>>,
+    /// `ALONE` and `HARMLESS_MARKED` with their marks.
+    marked: Vec<String>,
+    marked_harmless: Vec<Vec<String>>,
+    now: Vec<Vec<String>>,
     harmless: Vec<Vec<String>>,
     anywhere: Vec<String>,
+    mostly: Vec<String>,
+    harmless_anywhere: Vec<String>,
 }
 
 static LISTS: LazyLock<Lists> = LazyLock::new(|| {
@@ -203,6 +275,8 @@ static LISTS: LazyLock<Lists> = LazyLock::new(|| {
             })
             .collect()
     };
+    let texts =
+        |list: &str| -> Vec<String> { entries(list).map(|entry| letters(&fold(entry))).collect() };
     let words: Vec<_> = WORDS.iter().flat_map(|list| phrases(list)).collect();
     let glued: HashSet<_> = words
         .iter()
@@ -213,10 +287,16 @@ static LISTS: LazyLock<Lists> = LazyLock::new(|| {
         longest: glued.iter().map(String::len).max().unwrap_or(0),
         glued,
         alone: phrases(ALONE),
-        harmless: phrases(HARMLESS),
-        anywhere: entries(ANYWHERE)
-            .map(|entry| letters(&fold(entry)))
+        marked: marked_words(ALONE),
+        marked_harmless: entries(HARMLESS_MARKED).map(marked_words).collect(),
+        now: phrases(NOW),
+        harmless: phrases(HARMLESS)
+            .into_iter()
+            .chain(entries(HARMLESS).map(|entry| joined_words(&fold(entry))))
             .collect(),
+        anywhere: texts(ANYWHERE),
+        mostly: texts(MOSTLY),
+        harmless_anywhere: texts(HARMLESS_ANYWHERE),
     }
 });
 
@@ -247,15 +327,34 @@ fn holds_word(name: &str) -> bool {
     if lists.anywhere.iter().any(|word| all.contains(word)) {
         return true;
     }
+    let mut rest: String = all.chars().filter(|c| !c.is_numeric()).collect();
+    for phrase in &lists.harmless_anywhere {
+        rest = rest.replace(phrase.as_str(), " ");
+    }
+    if lists.mostly.iter().any(|word| rest.contains(word)) {
+        return true;
+    }
+    let mut marked = marked_words(name);
+    for phrase in &lists.marked_harmless {
+        cut(&mut marked, phrase);
+    }
+    if marked.iter().any(|word| lists.marked.contains(word)) {
+        return true;
+    }
     let mut words = words_of(&folded);
     // "B-uy" and "Bu.y" are one word to whoever reads them.
-    let mut joined: Vec<String> = folded
-        .split_whitespace()
-        .map(letters)
-        .filter(|word| !word.is_empty())
-        .collect();
+    let mut joined = joined_words(&folded);
     // Whole names first, so that nothing is taken from them.
-    if lists.alone.contains(&words) || lists.alone.contains(&joined) {
+    let is_alone = |name: &[String]| {
+        let is_one = |word: &[String]| lists.alone.iter().any(|alone| alone == word);
+        let is_now = |word: &[String]| lists.now.iter().any(|now| now == word);
+        is_one(name)
+            || name.windows(2).any(|pair| {
+                let (first, second) = pair.split_at(1);
+                is_one(first) && is_now(second) || is_now(first) && is_one(second)
+            })
+    };
+    if is_alone(&words) || is_alone(&joined) {
         return true;
     }
     for phrase in &lists.harmless {
@@ -332,6 +431,60 @@ fn cut(name: &mut Vec<String>, phrase: &[String]) {
     }
 }
 
+/// Letters of `ALONE` with marks, taken apart. The marks are in the order of their numbers.
+const APART: [(char, &str); 13] = [
+    ('ử', "u\u{309}\u{31b}"),
+    ('ư', "u\u{31b}"),
+    ('ủ', "u\u{309}"),
+    ('ă', "a\u{306}"),
+    ('ạ', "a\u{323}"),
+    ('ặ', "a\u{306}\u{323}"),
+    ('ộ', "o\u{302}\u{323}"),
+    ('ọ', "o\u{323}"),
+    ('ô', "o\u{302}"),
+    ('ö', "o\u{308}"),
+    ('ę', "e\u{328}"),
+    ('ć', "c\u{301}"),
+    ('ñ', "n\u{303}"),
+];
+
+/// The words of a name in small letters with their marks, the same whether a mark is a part of its
+/// letter or follows it.
+fn marked_words(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut marks: Vec<char> = Vec::new();
+    let small = name
+        .chars()
+        .map(plain)
+        .filter(|c| !is_unseen(*c))
+        .flat_map(char::to_lowercase);
+    for c in small {
+        let apart = APART.iter().find(|(whole, _)| *whole == c);
+        let one = c.to_string();
+        for c in apart.map_or(one.as_str(), |(_, parts)| parts).chars() {
+            if is_mark(c) {
+                marks.push(c);
+                continue;
+            }
+            marks.sort_unstable();
+            if let Some(word) = words.last_mut() {
+                word.extend(marks.drain(..));
+            }
+            if !is_letter(c) {
+                words.push(String::new());
+            } else if let Some(word) = words.last_mut() {
+                word.push(c);
+            }
+        }
+    }
+    marks.sort_unstable();
+    if let Some(word) = words.last_mut() {
+        word.extend(marks);
+    }
+    words.retain(|word| !word.is_empty());
+    words
+}
+
 /// Stands between two words that are written as one, as in `BuyNow`.
 const SEAM: char = '\u{1f}';
 
@@ -391,6 +544,15 @@ fn words_of(folded: &str) -> Vec<String> {
         })
         // A price or a count doesn't change what a name says.
         .filter(|word| !word.chars().all(char::is_numeric))
+        .collect()
+}
+
+/// The words of a folded text if only spaces end one.
+fn joined_words(folded: &str) -> Vec<String> {
+    folded
+        .split_whitespace()
+        .map(letters)
+        .filter(|word| !word.is_empty())
         .collect()
 }
 
@@ -558,6 +720,17 @@ fn is_unseen(c: char) -> bool {
     ) || (c.is_control() && !c.is_whitespace())
 }
 
+/// Whether a name has one letter and no digit: "x" is as much an icon as "×".
+pub(crate) fn is_one_letter(name: &str) -> bool {
+    let mut letters = name
+        .chars()
+        .filter_map(visible)
+        .filter(|c| is_letter(*c) && !is_mark(*c));
+    letters
+        .next()
+        .is_some_and(|c| c.is_alphabetic() && letters.next().is_none())
+}
+
 /// Whether a name says nothing: it is empty, or only symbols and icons.
 pub(crate) fn is_nameless(name: &str) -> bool {
     !name
@@ -566,21 +739,45 @@ pub(crate) fn is_nameless(name: &str) -> bool {
         .any(|c| is_letter(c) && !is_mark(c))
 }
 
-/// `text` with at most three marks on each letter, as more can cover the lines around it.
+/// `text` with at most three marks on each letter, as more can cover the lines around it, and at
+/// most six together with the vowels and other signs that Hindi, Khmer and the like add to one.
 pub(crate) fn unpiled(text: &str) -> String {
-    const MOST: usize = 3;
+    const MOST_MARKS: usize = 3;
+    const MOST: usize = 6;
     // A mark at the start would go on whatever stands before the text.
-    let mut marks = MOST;
+    let (mut marks, mut all) = (MOST_MARKS, 0);
     text.chars()
         .filter(|c| {
             if is_mark(*c) || is_other_mark(*c) {
+                if marks == MOST_MARKS || all == MOST {
+                    return false;
+                }
                 marks += 1;
-                return marks <= MOST;
+                all += 1;
+                return true;
             }
-            marks = if c.is_whitespace() { MOST } else { 0 };
+            if is_sign(*c) {
+                all += 1;
+                return all <= MOST;
+            }
+            marks = if c.is_whitespace() { MOST_MARKS } else { 0 };
+            all = 0;
             true
         })
         .collect()
+}
+
+/// Signs that belong to the letter before them and are a part of ordinary words.
+fn is_sign(c: char) -> bool {
+    let code = u32::from(c);
+    // The Indian scripts, which have theirs in the same places.
+    if (0x900..0xe00).contains(&code) {
+        return matches!(code % 0x80, 0..=3 | 0x3c | 0x3e..=0x4f | 0x51..=0x57 | 0x62 | 0x63)
+            || matches!(code, 0xa70 | 0xa71 | 0xafa..=0xaff | 0xdca..=0xddf | 0xdf2 | 0xdf3);
+    }
+    matches!(code, 0x102b..=0x103e | 0x1056..=0x1059 | 0x1062..=0x106d | 0x1082..=0x108d | 0x17b4..=0x17d3)
+        // The standard library writes out the marks of every script that take no room.
+        || (!c.is_ascii() && !c.is_whitespace() && c.escape_debug().next() == Some('\\'))
 }
 
 /// Marks above and below letters that [`fold`] leaves, as some of them change what a word says.
@@ -617,7 +814,7 @@ mod tests {
             assert!(is_consequential(word), "{word}");
             assert!(is_consequential(&word.to_uppercase()), "{word}");
         }
-        for word in entries(ANYWHERE) {
+        for word in entries(ANYWHERE).chain(entries(MOSTLY)) {
             assert!(is_consequential(&format!("今{word}中")), "{word}");
         }
     }
@@ -823,6 +1020,26 @@ mod tests {
             "withdraw",
             "apply",
             "approve",
+            "consent",
+            "opt in",
+            "enroll",
+            "enrol",
+            "rsvp",
+            "discard",
+            "deactivate",
+            "terminate",
+            "close account",
+            "close my account",
+            "enable access",
+            "donation",
+            "make a reservation",
+            "complete your booking",
+            "authorise",
+            "check out",
+            "empty trash",
+            "refund",
+            "sell now",
+            "revoke access",
             "give access",
             "permit",
             "payment",
@@ -945,8 +1162,117 @@ mod tests {
         ] {
             assert!(is_nameless(name), "{name:?}");
         }
-        for name in ["2", "x", "购", "अ", "Ⓐ", "🗑 Bin"] {
+        for name in ["2", "12", "x", "购", "अ", "Ⓐ", "🗑 Bin"] {
             assert!(!is_nameless(name), "{name:?}");
+        }
+        for name in [
+            "x", "X", " x ", "ⓧ", "Ⅹ", "ー", "一", "ㅡ", "ᐅ", "〇", "é", "e\u{301}", "✕ x",
+        ] {
+            assert!(is_one_letter(name), "{name:?}");
+        }
+        for name in ["", "×", "2", "12", "x2", "OK", "हाँ", "是的", "A–Z"] {
+            assert!(!is_one_letter(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn longer_names_that_send_ask() {
+        let missed: Vec<&str> = LONGER
+            .split('|')
+            .map(str::trim)
+            .filter(|name| !is_consequential(name))
+            .collect();
+        assert_eq!(missed, [""; 0]);
+    }
+
+    const LONGER: &str = "지금 게시|글 게시|Pubblica recensione|Geschiedenis wissen|Chat wissen|\
+        Gegevens wissen|Перевести на карту|Перевести другу|Bieden op dit kavel|Gửi tiền|Gửi email|\
+        Gửi phản hồi|GỬI TIỀN|Gu\u{31b}\u{309}i tiền|Buche jetzt|Buche deinen Flug|Régler maintenant|\
+        Régler ma facture|Puja ahora|Puja por este artículo|Dona ahora|Dona 5 euros|Retire fondos|\
+        Doe agora|Aceite os termos|Płacę teraz|Đăng ngay|Đăng video|Đặt tour|Đặt xe|Pesan hotel|\
+        Create a new free account|Create your own free account|Create your free Amazon account|\
+        Mit PayPal zahlen|Rechnung zahlen|Terima pesanan|Publica tu anuncio|Publique su anuncio|\
+        Remover foto|Inscription gratuite|Registrar cuenta|تسجيل عضوية|Donner 10 €|\
+        Auf diesen Artikel bieten|Auf Kommentar antworten|Antwoord op bericht|Bied op dit item|\
+        Deel via WhatsApp|Hotel boeken|Boek een kamer|Saldo opnemen|Candidati per questo ruolo|\
+        Iscrizione newsletter|Подписка на рассылку|Nộp bài|Bình luận về bài viết|Tambah komentar|\
+        Lamar pekerjaan|Hủy bài đăng|Đã đăng ký|Kamer boeken en ophalen|Tawar harga|Online booking|Make a booking|اكتب تعليق|قدم طلبك|इसे शेयर करो|\
+        टिकट बुक करो|जवाब भेजें|评论一下|加入我们|コメントを残す|友達にシェア|댓글 남기기|요금제 해지";
+
+    /// Emptying the trash, giving money back, selling, and taking access away, by language.
+    #[test]
+    fn four_more_meanings_ask() {
+        for list in [
+            "Empty trash, Refund, Sell now, Revoke access",
+            "Vaciar papelera, Reembolsar, Vender ahora, Revocar acceso",
+            "Vider la corbeille, Rembourser, Vendre maintenant, Révoquer l'accès",
+            "Papierkorb leeren, Erstatten, Jetzt verkaufen, Zugriff entziehen",
+            "Esvaziar lixeira, Reembolsar, Vender agora, Revogar acesso",
+            "Svuota cestino, Rimborsa, Vendi ora, Revoca accesso",
+            "Prullenbak legen, Terugbetalen, Nu verkopen, Toegang intrekken",
+            "Opróżnij kosz, Zwrot pieniędzy, Sprzedaj teraz, Cofnij dostęp",
+            "Очистить корзину, Вернуть деньги, Продать сейчас, Отозвать доступ",
+            "Очистити кошик, Повернути кошти, Продати зараз, Відкликати доступ",
+            "Çöp kutusunu boşalt, Para iadesi, Hemen sat, Erişimi kaldır",
+            "Dọn sạch thùng rác, Hoàn tiền, Bán ngay, Thu hồi quyền truy cập",
+            "Kosongkan sampah, Pengembalian dana, Jual sekarang, Cabut akses",
+            "إفراغ سلة المهملات, استرداد المبلغ, بيع الآن, إبطال الوصول",
+            "ट्रैश खाली करें, रिफंड, अभी बेचें, एक्सेस निरस्त करें",
+            "清空回收站, 退款, 立即出售, 撤销访问权限",
+            "清空垃圾桶, 退款, 立即賣出, 撤銷存取權",
+            "ゴミ箱を空にする, 返金, 今すぐ売る, アクセスを無効にする",
+            "휴지통 비우기, 환불, 지금 판매하기, 권한 해제",
+        ] {
+            assert_eq!(entries(list).count(), 4, "{list}");
+            let missed: Vec<_> = entries(list)
+                .filter(|name| !is_consequential(name))
+                .collect();
+            assert_eq!(missed, [""; 0]);
+        }
+        for name in ["报名", "立即报名", "線上報名"] {
+            assert!(is_consequential(name), "{name}");
+        }
+    }
+
+    /// The harmless side of words that ask in other names.
+    #[test]
+    fn known_harmless_phrases_do_not_ask() {
+        let asking: Vec<&str> = "Đang tải|Định dạng|Đã gửi|Đặt lại|Bài đăng|GUI toolkit|Datum|\
+            Gut zu wissen|Wissen für alle|Перевести страницу|Перевести на английский|Bieden wij ook|\
+            Vraag en antwoord|Alle Antworten|Was wir bieten|Pesan masuk|Vida pública|Santé publique|\
+            Domain registrar|Background remover|تسجيل الخروج|كرة القدم|Durga Puja|Blitz und Donner|\
+            Booking.com|Refund policy|Xem bình luận|सवाल जवाब|查看评论|加入收藏|市場シェア|게시물 보기|\
+            건강해지는 습관"
+            .split('|')
+            .map(str::trim)
+            .filter(|name| is_consequential(name))
+            .collect();
+        assert_eq!(asking, [""; 0]);
+    }
+
+    #[test]
+    fn marks_can_not_pile_up() {
+        let marks = |text: &str| text.chars().filter(|c| *c != 'e' && *c != 'क').count();
+        for sign in [
+            '\u{301}', '\u{93e}', '\u{902}', '\u{9be}', '\u{17b6}', '\u{7eb}', '\u{102d}',
+        ] {
+            let piled = format!("e{}", sign.to_string().repeat(40));
+            assert!(marks(&unpiled(&piled)) <= 6, "{sign:?}");
+            let mixed = format!("क{}", format!("\u{301}\u{302}\u{303}{sign}").repeat(25));
+            assert!(marks(&unpiled(&mixed)) <= 6, "{sign:?}");
+        }
+        for text in [
+            "हिन्दी में ख़रीदें, क्षत्रियों, स्त्रियाँ, ज़्यादातर",
+            "বাংলা ভাষায় শ্রীকৃষ্ণের স্ত্রী, চাঁদ, সৌন্দর্য",
+            "ភាសាខ្មែរ ស្ត្រី ខ្ញុំ ព្រះរាជាណាចក្រកម្ពុជា ប៉ុន្តែ",
+            "ภาษาไทย น้ำ ที่ ผู้ ปั๊ม เพื่อ",
+            "اَلْعَرَبِيَّةُ مُحَمَّدٌ ٱللَّهُ",
+            "Tiếng Việt: đặt, gửi, ngữ nghĩa",
+            "Tie\u{302}\u{301}ng Vie\u{323}\u{302}t",
+            "မြန်မာဘာသာ မြွှေး ကျွန်ုပ် လျှော့",
+            "தமிழ் கௌரவம், తెలుగు స్త్రీ, ಕನ್ನಡ, മലയാളം, ગુજરાતી, ਪੰਜਾਬੀ, සිංහල",
+        ] {
+            assert_eq!(unpiled(text), text);
         }
     }
 

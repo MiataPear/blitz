@@ -3,7 +3,7 @@
 use blitz_core::page::{Item, ItemKind, PageAction, PageKey, Seen, Submits, plain_words};
 
 use crate::sites::{Site, site};
-use crate::words::{is_consequential, is_nameless, unpiled, visible};
+use crate::words::{is_consequential, is_nameless, is_one_letter, unpiled, visible};
 
 /// The longest name of an item on a card, in characters.
 const MAX_NAME: usize = 120;
@@ -107,10 +107,18 @@ pub fn on_item(seen: &Seen, action: &PageAction, agent_says: bool, known: &[Site
 fn is_unknown(item: &Item) -> bool {
     let could_do_anything = match item.kind {
         ItemKind::Button | ItemKind::Other | ItemKind::Checkbox | ItemKind::Radio => true,
-        ItemKind::Link => item.destination.as_deref().is_none_or(is_script),
+        // The engine gives `href="#"` as the page's own address and a "#". Such links are buttons.
+        ItemKind::Link => item
+            .destination
+            .as_deref()
+            .is_none_or(|to| is_script(to) || to.contains('#')),
         ItemKind::Field | ItemKind::Area | ItemKind::Dropdown => false,
     };
-    could_do_anything && item.submits != Submits::Search && is_nameless(&item.name)
+    // The boxes of a quiz are called "A" and "B".
+    let is_box = matches!(item.kind, ItemKind::Checkbox | ItemKind::Radio);
+    could_do_anything
+        && item.submits != Submits::Search
+        && (is_nameless(&item.name) || !is_box && is_one_letter(&item.name))
 }
 
 /// Judge going to an address. One that is empty, unreadable or misleading is refused.
@@ -378,6 +386,30 @@ mod tests {
     }
 
     #[test]
+    fn one_letter_is_no_name_for_a_button() {
+        for name in ["x", "ー", "一", "ᐅ"] {
+            let ask = Verdict::Ask(Reason::Unnamed);
+            for kind in [Button, Other, Link] {
+                assert_eq!(judge(&item(kind, name, Submits::No), &Click), ask, "{name}");
+            }
+            assert_eq!(judge(&link(name, "https://example.com/list#"), &Click), ask);
+            for seen in [
+                item(Radio, name, Submits::No),
+                item(Checkbox, name, Submits::No),
+                item(Button, name, Submits::Search),
+                link(name, "https://example.com/x"),
+            ] {
+                assert_eq!(judge(&seen, &Click), Verdict::Allow);
+            }
+        }
+        assert_eq!(
+            judge(&item(Button, "2", Submits::No), &Click),
+            Verdict::Allow
+        );
+        assert_eq!(judge(&item(Button, "买", Submits::No), &Click), words("买"));
+    }
+
+    #[test]
     fn nameless_items_ask() {
         for name in ["", " ", "\u{200b}", "➤", "\u{f1f8}"] {
             let ask = Verdict::Ask(Reason::Unnamed);
@@ -393,6 +425,11 @@ mod tests {
                 assert_eq!(judge(&search, &Click), Verdict::Allow);
             }
             assert_eq!(judge(&link(name, "javascript:go()"), &Click), ask);
+            // A link made into a button: `page.js` gives the address of the page with a "#".
+            for to in ["https://example.com/list#", "https://example.com/list#row"] {
+                assert_eq!(judge(&link(name, to), &Click), ask);
+                assert_eq!(judge(&link("Top", to), &Click), Verdict::Allow);
+            }
             // Here it is known what happens.
             assert_eq!(
                 judge(&link(name, "https://example.com/a"), &Click),

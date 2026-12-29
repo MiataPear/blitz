@@ -1156,6 +1156,8 @@ mod tests {
             ),
             ("click", r#"{"item": 1, "item": 1}"#),
             ("click", r#"{"item": 1, "\u0069tem": 2}"#),
+            // With its backslash ignored, the quote would hide or show the wrong colons.
+            ("type", r#"{"item": 1, "text": "\"", "item": 2}"#),
             (
                 "fill_form",
                 r#"{"fields": [{"item": 1, "text": "a", "text": "b"}]}"#,
@@ -1167,6 +1169,8 @@ mod tests {
         assert!(plan(agents).expect_err("twice").contains("twice"));
         // Colons and quotes in texts are only text.
         let text = r#"{"item": 1, "text": "a: \"b\": \\"}"#;
+        assert!(parse("type", text).is_ok());
+        let text = r#"{"item": 1, "text": "\": a"}"#;
         assert!(parse("type", text).is_ok());
     }
 
