@@ -12,6 +12,12 @@
 )]
 
 pub mod access;
+pub mod agent;
+pub mod butterfly;
+pub mod chat;
+pub mod clock;
+pub mod cursor;
+pub mod expenses;
 pub mod field;
 pub mod geometry;
 pub mod icons;
@@ -22,10 +28,23 @@ pub mod scene;
 pub mod state;
 pub mod text;
 pub mod theme;
+pub mod voice;
 
 pub use access::{access_tree, target_for_node};
+pub use agent::{
+    Agent, AgentCommand, AgentEvent, Approval, CursorStyle, StepState, Task, TaskFile, TaskStatus,
+};
 pub use blitz_runtime::blitz_config::SearchEngine;
-pub use model::{NEW_TAB_URL, Protection, UiModel, WindowControlsStyle};
+pub use chat::{ChatCommand, ChatEvent, ConnectForm, ConnectRequest, ConnectStatus, ModelInfo};
+pub use cursor::{PageCursor, TRAVEL};
+pub use expenses::{EXPENSES_URL, ExpensesPage};
+pub use model::{
+    DownloadItem, DownloadState, NEW_TAB_URL, PageError, Protection, UiModel, WindowControlsStyle,
+};
 pub use paint::Artwork;
-pub use scene::{MIN_WINDOW, Target};
-pub use state::{Key, Modifiers, PopoverKind, Ui, UiCommand, UiState, WindowCommand};
+pub use scene::{ContextMenu, FieldAction, MIN_WINDOW, Target};
+pub use state::{
+    AiNotice, AiQuote, AiStatus, Key, Message, Modifiers, PopoverKind, Ui, UiCommand, UiState,
+    WindowCommand,
+};
+pub use voice::{Attachment, VoiceCommand, VoiceInput, VoicePhase};

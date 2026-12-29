@@ -96,6 +96,7 @@ pub struct BlitzConfig {
     pub performance: PerformanceConfig,
     pub security: SecurityConfig,
     pub ui: UiConfig,
+    pub assistant: AssistantConfig,
 }
 
 impl Default for BlitzConfig {
@@ -106,6 +107,7 @@ impl Default for BlitzConfig {
             performance: PerformanceConfig::default(),
             security: SecurityConfig::default(),
             ui: UiConfig::default(),
+            assistant: AssistantConfig::default(),
         }
     }
 }
@@ -228,6 +230,17 @@ impl Default for UiConfig {
     }
 }
 
+/// The model Bolt chats with. Its key is never kept here, only in the system's own store.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssistantConfig {
+    /// Base address of an OpenAI-compatible endpoint. Empty when nothing is connected.
+    pub address: String,
+    pub model: String,
+    /// Whether a key is stored for this address.
+    pub has_key: bool,
+}
+
 impl BlitzConfig {
     /// Parse a [`BlitzConfig`] from a TOML string and validate its constraints.
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
@@ -341,6 +354,7 @@ max_live_tabs = 4
         assert_eq!(cfg.performance.max_live_tabs, 4);
         assert!(cfg.performance.lazy_load_tabs);
         assert!(cfg.security.enable_multiprocess);
+        assert!(cfg.assistant.address.is_empty());
     }
 
     #[test]

@@ -1,16 +1,26 @@
 //! Interface state and input handling. Input goes in, [`UiCommand`]s for the app come out.
 
+mod chat;
+mod context;
+
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_config::SearchEngine;
 use blitz_runtime::blitz_core::TabId;
 
+use crate::agent::{AgentCommand, AgentEvent, StepState, Task, TaskStatus};
+use crate::butterfly::{self, Mood};
+use crate::chat::{ChatCommand, ConnectForm, ConnectStatus};
+use crate::cursor::PageCursor;
 use crate::field::{Motion, TextField};
-use crate::model::{BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, SHORTCUTS, UiModel, tab_title};
-use crate::motion::{self, Easing, Transition};
-use crate::scene::{PROMPT_TEXT, RowAction, SUGGESTIONS, Scene, Target};
+use crate::geometry::Rect;
+use crate::model::{BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, SHORTCUTS, UiModel, site_icon, tab_title};
+use crate::motion::{self, Easing, RollingCounter, TabFlight, Transition};
+use crate::scene::{ContextMenu, PROMPT_TEXT, RowAction, Scene, Target, ai_chips, can_list_chats};
 use crate::text::TextEngine;
+use crate::voice::{Attachment, VoiceCommand, VoiceInput, VoicePhase};
 
 /// Wallpaper frame interval. The motion is slow, so 30 fps is smooth and halves the GPU work.
 const WALLPAPER_FRAME: Duration = Duration::from_millis(33);
@@ -26,8 +36,13 @@ pub enum PopoverKind {
     History,
     SearchEngines,
     Folder(usize),
+    MoreBookmarks,
     EditStartPage,
     TabPicker,
+    /// The model menu on Bolt's name.
+    Assistant,
+    /// A right-click menu.
+    Context(ContextMenu),
 }
 
 /// Window operations the app performs on the UI's behalf.
@@ -45,8 +60,22 @@ pub enum UiCommand {
     Browser(BrowserCommand),
     Window(WindowCommand),
     Copy(String),
+    /// Pass the clipboard's text to [`Ui::text_input`], or to [`Ui::paste_and_go`].
+    Paste {
+        go: bool,
+    },
     ShowBookmarksBar(bool),
     SetSearchEngine(SearchEngine),
+    CancelDownload(u64),
+    OpenDownload(u64),
+    RetryDownload(u64),
+    /// Something for whoever runs Bolt's agents.
+    Agent(AgentCommand),
+    /// Something for whoever talks to Bolt's model.
+    Chat(ChatCommand),
+    Voice(VoiceCommand),
+    /// Open the system file picker and pass the result to [`Ui::attach`].
+    PickFiles,
 }
 
 /// Keys the interface understands. Text arrives separately through [`Ui::text_input`].
@@ -60,9 +89,15 @@ pub enum Key {
     Delete,
     Left,
     Right,
+    Up,
+    Down,
     Home,
     End,
+    PageUp,
+    PageDown,
     F5,
+    /// The Menu key, or Shift+F10.
+    ContextMenu,
     /// A letter or digit pressed together with the shortcut modifier, in lower case.
     Char(char),
 }
@@ -78,11 +113,72 @@ pub struct Modifiers {
     pub ctrl: bool,
 }
 
-/// One entry in the AI conversation.
+/// Current state of Bolt generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiStatus {
+    #[default]
+    Idle,
+    /// Reading the shared tabs.
+    Reading,
+    /// Sent, but nothing has come back yet.
+    Waiting,
+    Writing,
+    Stopped,
+}
+
+impl AiStatus {
+    /// Whether an answer is on its way, so Send means Stop.
+    #[must_use]
+    pub const fn is_answering(self) -> bool {
+        matches!(self, Self::Reading) || self.is_composing()
+    }
+
+    /// Whether the model is thinking or writing, which the butterfly shows.
+    #[must_use]
+    pub const fn is_composing(self) -> bool {
+        matches!(self, Self::Waiting | Self::Writing)
+    }
+}
+
+/// Inline quote card attached to an AI answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiQuote {
+    pub quote: String,
+    pub tab_id: Option<TabId>,
+    pub tab_title: String,
+    pub url: String,
+}
+
+/// One entry in the AI conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Message {
     pub from_user: bool,
     pub text: String,
+    /// Names of files sent with it.
+    pub attachments: Vec<String>,
+    pub quote: Option<AiQuote>,
+    pub follow_up: Option<String>,
+    pub show_actions: bool,
+}
+
+/// Recoverable notice card shown inside the Bolt panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiNotice {
+    TabClosed {
+        title: String,
+        url: String,
+    },
+    SignedOut {
+        tab_id: TabId,
+        title: String,
+    },
+    ConnectionLost,
+    /// The model did not answer.
+    Failed {
+        title: String,
+        detail: String,
+        needs_edit: bool,
+    },
 }
 
 /// Interface state that layout depends on.
@@ -90,6 +186,7 @@ pub struct Message {
 #[allow(clippy::struct_excessive_bools)] // Independent switches, each visible in the interface.
 pub struct UiState {
     pub ai_open: bool,
+    pub ai_status: AiStatus,
     pub blocking_paused: bool,
     pub motion_paused: bool,
     pub reduced_motion: bool,
@@ -97,16 +194,44 @@ pub struct UiState {
     pub minimal_shortcuts: bool,
     pub shared_tabs: Vec<TabId>,
     pub conversation: Vec<Message>,
+    pub ai_notices: Vec<AiNotice>,
+    /// Tasks in the order they were given. Only the last can be active.
+    pub tasks: Vec<Task>,
+    /// A task has been given before, so Bolt no longer needs an introduction.
+    pub had_task: bool,
+    /// Scroll position from the top, or `None` to follow the newest entry.
+    pub ai_scroll: Option<f32>,
+    /// The saved chats are shown in place of the conversation.
+    pub chats_open: bool,
+    pub chats_scroll: f32,
+    /// The saved chat that asks whether to delete it.
+    pub deleting_chat: Option<i64>,
+    pub voice: Option<VoiceInput>,
+    pub attachments: Vec<Attachment>,
+    /// First visible row of attachments.
+    pub attachment_row: usize,
+    /// One-off message above the chat bar.
+    pub composer_note: Option<String>,
     pub address: TextField,
     pub search: TextField,
     pub prompt: TextField,
+    pub connect: ConnectForm,
+    pub selected_suggestion: usize,
+    pub suggestions_dismissed: bool,
+    pub(crate) address_active: bool,
+    pub(crate) search_active: bool,
     pub(crate) popover: Option<PopoverKind>,
+    /// What the right-click menu opens next to: the pointer, or the focused control.
+    pub(crate) menu_anchor: Rect,
+    /// The clipboard has text. The app checks when a text field's menu opens.
+    pub can_paste: bool,
 }
 
 impl Default for UiState {
     fn default() -> Self {
         Self {
             ai_open: false,
+            ai_status: AiStatus::Idle,
             blocking_paused: false,
             motion_paused: false,
             reduced_motion: false,
@@ -114,22 +239,165 @@ impl Default for UiState {
             minimal_shortcuts: false,
             shared_tabs: Vec::new(),
             conversation: Vec::new(),
+            ai_notices: Vec::new(),
+            tasks: Vec::new(),
+            had_task: false,
+            ai_scroll: None,
+            chats_open: false,
+            chats_scroll: 0.0,
+            deleting_chat: None,
+            voice: None,
+            attachments: Vec::new(),
+            attachment_row: 0,
+            composer_note: None,
             address: TextField::default(),
             search: TextField::default(),
             prompt: TextField::default(),
+            connect: ConnectForm::default(),
+            selected_suggestion: 0,
+            suggestions_dismissed: false,
+            address_active: false,
+            search_active: false,
             popover: None,
+            menu_anchor: Rect::default(),
+            can_paste: true,
         }
     }
 }
 
 impl UiState {
+    pub(crate) const fn field(&self, target: Target) -> &TextField {
+        match target {
+            Target::Address => &self.address,
+            Target::Search => &self.search,
+            Target::ConnectAddress => &self.connect.address,
+            Target::ConnectKey => &self.connect.key,
+            Target::ConnectModel => &self.connect.model,
+            _ => &self.prompt,
+        }
+    }
+
     #[must_use]
     pub const fn open_popover(&self) -> Option<PopoverKind> {
         self.popover
     }
+
+    #[must_use]
+    pub const fn address_focused(&self) -> bool {
+        self.address_active
+    }
+
+    #[must_use]
+    pub const fn search_focused(&self) -> bool {
+        self.search_active
+    }
+
+    /// The task agents are working on or that is paused, if any.
+    #[must_use]
+    pub fn active_task(&self) -> Option<&Task> {
+        self.tasks.last().filter(|task| task.is_active())
+    }
+
+    fn active_task_mut(&mut self) -> Option<&mut Task> {
+        self.tasks.last_mut().filter(|task| task.is_active())
+    }
+
+    /// Whether there is anything to show in place of the start view.
+    #[must_use]
+    pub fn has_conversation(&self) -> bool {
+        !(self.conversation.is_empty() && self.ai_notices.is_empty() && self.tasks.is_empty())
+    }
+
+    /// Whether the saved chats are on screen instead of the conversation.
+    #[must_use]
+    pub fn shows_chats(&self, model: &UiModel) -> bool {
+        self.chats_open && can_list_chats(model) && !self.connect.is_shown(model)
+    }
+
+    /// What Bolt's butterfly expresses right now.
+    #[must_use]
+    pub fn mood(&self, connected: bool) -> Mood {
+        if !connected {
+            return Mood::Resting;
+        }
+        if let Some(voice) = &self.voice
+            && voice.phase == VoicePhase::Listening
+        {
+            return Mood::Listening(voice.level(0));
+        }
+        if self.ai_status.is_composing() {
+            return Mood::Working;
+        }
+        match self.active_task().map(Task::status) {
+            Some(TaskStatus::Working) => Mood::Working,
+            Some(TaskStatus::NeedsApproval) => Mood::Asking,
+            Some(TaskStatus::Paused) => Mood::Folded,
+            Some(TaskStatus::Finished) | None => Mood::Ready,
+        }
+    }
+
+    /// Short status for screen readers, spoken whenever it changes.
+    #[must_use]
+    pub fn announcement(&self) -> Option<String> {
+        if !self.ai_open {
+            return None;
+        }
+        if let Some(note) = &self.composer_note {
+            return Some(note.clone());
+        }
+        if let Some(voice) = &self.voice {
+            let text = match voice.phase {
+                VoicePhase::Listening => "Listening",
+                VoicePhase::Transcribing => "Turning speech into text",
+            };
+            return Some(text.to_string());
+        }
+        match &self.connect.status {
+            ConnectStatus::Idle => {}
+            ConnectStatus::Checking => return Some("Checking the connection".to_string()),
+            ConnectStatus::Failed(why) => return Some(why.clone()),
+        }
+        let Some(task) = self.tasks.last() else {
+            return self.chat_announcement();
+        };
+        if let Some(approval) = task.approval() {
+            return Some(format!(
+                "Bolt needs your OK. {} {}",
+                approval.title, approval.detail
+            ));
+        }
+        if let Some(result) = &task.result {
+            return Some(result.clone());
+        }
+        if task.status() == TaskStatus::Paused {
+            return Some("Task paused".to_string());
+        }
+        let step = task.steps.iter().find(|s| s.state == StepState::Running);
+        Some(step.map_or_else(
+            || "Bolt is working".to_string(),
+            |step| format!("Bolt is working: {}", step.label),
+        ))
+    }
+
+    fn chat_announcement(&self) -> Option<String> {
+        if let Some(AiNotice::Failed { title, detail, .. }) = self.ai_notices.last() {
+            return Some(format!("{title}. {detail}"));
+        }
+        match self.ai_status {
+            AiStatus::Waiting => Some("Bolt is thinking".to_string()),
+            AiStatus::Writing => Some("Bolt is answering".to_string()),
+            // Spoken once it is complete, not word by word.
+            AiStatus::Idle => self
+                .conversation
+                .last()
+                .filter(|message| !message.from_user)
+                .map(|message| message.text.clone()),
+            AiStatus::Reading | AiStatus::Stopped => None,
+        }
+    }
 }
 
-/// The Blitz chrome: state, layout, and input. Painting lives in `paint.rs`.
+/// The Blitz chrome: state, layout, and input. Painting lives in `paint/`.
 #[derive(Debug)]
 pub struct Ui {
     pub state: UiState,
@@ -140,6 +408,8 @@ pub struct Ui {
     pub(crate) focus: Option<Target>,
     /// Focus came from the keyboard, so it needs a visible outline.
     pub(crate) focus_visible: bool,
+    popover_trigger: Option<Target>,
+    menu_focus: context::MenuFocus,
     pub(crate) press: Transition,
     pub(crate) popover_motion: Transition,
     /// The last popover's layout, kept while it animates out.
@@ -147,12 +417,30 @@ pub struct Ui {
     pub(crate) ai_motion: Transition,
     pub(crate) switch_motion: Transition,
     pub(crate) reload_motion: Transition,
+    pub(crate) ads_counter: RollingCounter,
+    pub(crate) trackers_counter: RollingCounter,
+    pub(crate) tab_flight: Option<TabFlight>,
+    pub(crate) ai_suggestion_stagger: Option<Instant>,
+    pub(crate) copied_until: Option<(usize, Instant)>,
+    tooltip_target: Option<Target>,
+    tooltip_since: Option<Instant>,
+    tooltip_warm_until: Option<Instant>,
     pub(crate) wallpaper_time: f32,
     wallpaper_tick: Option<Instant>,
+    pub(crate) voice_motion: Transition,
+    /// Agents' cursors, at most one each.
+    pub(crate) cursors: Vec<PageCursor>,
+    pub(crate) bolt_time: f32,
+    /// What spinners measure their turn from.
+    pub(crate) started: Instant,
+    /// Drawn wing width, easing towards the current mood's. `None` until first drawn.
+    pub(crate) bolt_wings: Option<f32>,
+    bolt_tick: Option<Instant>,
     pub(crate) caret_since: Instant,
     pub(crate) window_focused: bool,
     selecting: bool,
     pointer: (f32, f32),
+    last_shared_metadata: Vec<(TabId, String, String)>,
 }
 
 impl Default for Ui {
@@ -172,18 +460,35 @@ impl Ui {
             pressed: None,
             focus: None,
             focus_visible: false,
+            popover_trigger: None,
+            menu_focus: context::MenuFocus::default(),
             press: Transition::at(1.0),
             popover_motion: Transition::at(0.0),
             closing: None,
             ai_motion: Transition::at(0.0),
             switch_motion: Transition::at(1.0),
             reload_motion: Transition::at(0.0),
+            ads_counter: RollingCounter::default(),
+            trackers_counter: RollingCounter::default(),
+            tab_flight: None,
+            ai_suggestion_stagger: None,
+            copied_until: None,
+            tooltip_target: None,
+            tooltip_since: None,
+            tooltip_warm_until: None,
             wallpaper_time: 0.0,
             wallpaper_tick: None,
+            voice_motion: Transition::at(0.0),
+            cursors: Vec::new(),
+            bolt_time: 0.0,
+            started: Instant::now(),
+            bolt_wings: None,
+            bolt_tick: None,
             caret_since: Instant::now(),
             window_focused: true,
             selecting: false,
             pointer: (-1.0, -1.0),
+            last_shared_metadata: Vec::new(),
         }
     }
 
@@ -210,14 +515,89 @@ impl Ui {
 
     /// Recompute the layout. Call after the model, state, or window size changes.
     pub fn layout(&mut self, width: f32, height: f32, model: &UiModel) {
-        self.state.shared_tabs.retain(|id| model.tab(*id).is_some());
+        let gone = self.context_menu().is_some_and(|menu| !menu.applies(model));
+        if gone || self.scene.size != (width, height) {
+            self.close_context_menu(Instant::now());
+        }
+        self.state.address_active = self.editing() == Some(Target::Address);
+        self.state.search_active = self.editing() == Some(Target::Search);
+
+        // Emit a notice if a shared tab was closed while a conversation is active.
+        let mut closed_notices = Vec::new();
+        self.state.shared_tabs.retain(|id| {
+            if model.tab(*id).is_some() {
+                true
+            } else {
+                if model.agents_ready
+                    && !self.state.conversation.is_empty()
+                    && let Some((_, title, url)) = self
+                        .last_shared_metadata
+                        .iter()
+                        .find(|(tid, _, _)| tid == id)
+                {
+                    closed_notices.push(AiNotice::TabClosed {
+                        title: title.clone(),
+                        url: url.clone(),
+                    });
+                }
+                false
+            }
+        });
+        for notice in closed_notices {
+            if !self.state.ai_notices.contains(&notice) {
+                self.state.ai_notices.push(notice);
+            }
+        }
+        self.last_shared_metadata = self
+            .state
+            .shared_tabs
+            .iter()
+            .filter_map(|id| {
+                let tab = model.tab(*id)?;
+                Some((*id, tab_title(tab).to_string(), tab.url.clone()))
+            })
+            .collect();
+
+        let now = Instant::now();
+        self.ads_counter.set(
+            model.protection.ads_blocked,
+            !self.state.reduced_motion,
+            now,
+        );
+        self.trackers_counter.set(
+            model.protection.trackers_blocked,
+            !self.state.reduced_motion,
+            now,
+        );
+
         self.scene = Scene::build(width, height, model, &self.state, &mut self.text);
+        if let Some(ContextMenu::Field(field)) = self.context_menu()
+            && self
+                .scene
+                .region(field)
+                .is_none_or(|region| !region.enabled)
+        {
+            self.close_context_menu(now);
+            self.scene = Scene::build(width, height, model, &self.state, &mut self.text);
+        }
+        self.focus_first_row();
+        if let Some(ai) = &self.scene.ai {
+            // Back at the end: follow new entries again.
+            if ai.chats.is_none() && self.state.ai_scroll.is_some() && ai.scroll >= ai.max_scroll {
+                self.state.ai_scroll = None;
+            }
+            let last_row = ai.attachment_rows.saturating_sub(ATTACHMENT_ROWS);
+            self.state.attachment_row = self.state.attachment_row.min(last_row);
+        }
         // Focus must not linger on something that is no longer there.
         if self.focus.is_some_and(|t| self.scene.region(t).is_none()) {
             self.focus = None;
+            self.state.address_active = false;
+            self.state.search_active = false;
         }
         let (x, y) = self.pointer;
         self.hovered = self.hit(x, y);
+        self.update_tooltip(model, now);
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Target> {
@@ -227,9 +607,17 @@ impl Ui {
             .and_then(|region| region.target)
     }
 
-    fn duration(&self, normal: Duration) -> Duration {
+    fn motion_duration(&self, normal: Duration) -> Duration {
         if self.state.reduced_motion {
             Duration::ZERO
+        } else {
+            normal
+        }
+    }
+
+    fn fade_duration(&self, normal: Duration) -> Duration {
+        if self.state.reduced_motion {
+            motion::ENTER
         } else {
             normal
         }
@@ -258,6 +646,132 @@ impl Ui {
         }
     }
 
+    /// The mood of a butterfly that is on screen.
+    fn visible_mood(&self) -> Option<Mood> {
+        let ai = self.scene.ai.as_ref()?;
+        ai.butterfly?;
+        Some(self.state.mood(ai.connected))
+    }
+
+    /// Advance the butterfly and ease its wings, so changing mood does not make it jump.
+    pub(crate) fn advance_butterfly(&mut self, now: Instant) {
+        let Some(mood) = self.visible_mood() else {
+            self.bolt_tick = None;
+            self.bolt_wings = None;
+            return;
+        };
+        if self.state.reduced_motion {
+            self.bolt_wings = Some(mood.still_wings());
+            return;
+        }
+        if self.butterfly_awake() {
+            if let Some(last) = self.bolt_tick {
+                let step = now.saturating_duration_since(last).as_secs_f32();
+                self.bolt_time += step.min(0.2);
+            }
+            self.bolt_tick = Some(now);
+        } else {
+            self.bolt_tick = None;
+        }
+        let target = mood.wings(self.bolt_time);
+        self.bolt_wings = Some(match self.bolt_wings {
+            Some(wings) if (target - wings).abs() > 0.01 => wings + (target - wings) * 0.5,
+            _ => target,
+        });
+    }
+
+    /// It rests in the background, except while an answer is coming: then it is the only sign
+    /// of progress.
+    const fn butterfly_awake(&self) -> bool {
+        self.window_focused || self.state.ai_status.is_composing()
+    }
+
+    fn butterfly_moving(&self) -> bool {
+        let Some(mood) = self.visible_mood() else {
+            return false;
+        };
+        let settled = self
+            .bolt_wings
+            .is_none_or(|wings| (wings - mood.wings(self.bolt_time)).abs() <= 0.01);
+        self.butterfly_awake() && !self.state.reduced_motion && (mood.moves() || !settled)
+    }
+
+    pub(crate) fn is_tooltip_visible(&self, target: Target, now: Instant) -> bool {
+        if self.tooltip_target != Some(target) || self.state.popover.is_some() {
+            return false;
+        }
+        let Some(since) = self.tooltip_since else {
+            return false;
+        };
+        if self.tooltip_warm_until.is_some_and(|until| now <= until) {
+            return true;
+        }
+        now.saturating_duration_since(since) >= motion::TOOLTIP_DELAY
+    }
+
+    fn update_tooltip(&mut self, model: &UiModel, now: Instant) {
+        let candidate = self.hovered.filter(|t| {
+            matches!(
+                t,
+                Target::Back
+                    | Target::Forward
+                    | Target::Reload
+                    | Target::Star
+                    | Target::Shield
+                    | Target::Ai
+                    | Target::Downloads
+                    | Target::Menu
+                    | Target::NewTab
+                    | Target::AiDockedTab(_)
+            )
+        });
+        if candidate != self.tooltip_target {
+            if let Some(prev) = self.tooltip_target
+                && self.is_tooltip_visible(prev, now)
+            {
+                self.tooltip_warm_until = Some(now + motion::TOOLTIP_GRACE);
+            }
+            self.tooltip_target = candidate;
+            self.tooltip_since = candidate.map(|_| now);
+        }
+        self.scene.tooltip = candidate
+            .filter(|&t| self.is_tooltip_visible(t, now))
+            .and_then(|t| {
+                self.scene
+                    .build_tooltip(t, model, &self.state, &mut self.text)
+            });
+    }
+
+    /// Force-show a tooltip for testing or capture scenes.
+    pub fn show_tooltip_now(&mut self, target: Target, model: &UiModel, now: Instant) {
+        self.tooltip_target = Some(target);
+        self.tooltip_since = now.checked_sub(motion::TOOLTIP_DELAY);
+        self.scene.tooltip = self
+            .scene
+            .build_tooltip(target, model, &self.state, &mut self.text);
+    }
+
+    /// Refresh transient timers (copied badge, tooltip delay) at `now`.
+    pub fn tick(&mut self, model: &UiModel, now: Instant) {
+        if self.copied_until.is_some_and(|(_, until)| now >= until) {
+            self.copied_until = None;
+        }
+        if self
+            .tab_flight
+            .as_ref()
+            .is_some_and(|flight| !flight.is_active(now))
+        {
+            self.tab_flight = None;
+        }
+        if self
+            .ai_suggestion_stagger
+            .is_some_and(|start| now.saturating_duration_since(start) >= motion::STAGGER_MAX)
+        {
+            self.ai_suggestion_stagger = None;
+        }
+        self.update_tooltip(model, now);
+    }
+
     /// When the next frame is needed, or `None` if the interface is at rest.
     #[must_use]
     pub fn next_frame(&self, now: Instant) -> Option<Instant> {
@@ -267,23 +781,66 @@ impl Ui {
             &self.ai_motion,
             &self.switch_motion,
             &self.reload_motion,
+            &self.voice_motion,
         ];
-        if transitions.iter().any(|t| t.is_active(now)) || self.closing.is_some() {
+        let spinner_active = !self.state.reduced_motion
+            && (self.scene.tabs.iter().any(|t| t.loading)
+                || self.scene.ai.is_some()
+                    && (self.state.ai_status == AiStatus::Reading
+                        || self.state.connect.is_checking()));
+        if transitions.iter().any(|t| t.is_active(now))
+            || self.closing.is_some()
+            || self.ads_counter.is_active(now)
+            || self.trackers_counter.is_active(now)
+            || self.tab_flight.as_ref().is_some_and(|f| f.is_active(now))
+            || self
+                .ai_suggestion_stagger
+                .is_some_and(|s| now.saturating_duration_since(s) < motion::STAGGER_MAX)
+            || spinner_active
+            || self.cursors_move(now)
+        {
             return Some(now);
         }
-        let wallpaper = self.wallpaper_playing().then(|| now + WALLPAPER_FRAME);
-        let caret = self
-            .focused_field()
-            .filter(|_| self.window_focused)
-            .map(|_| {
-                let elapsed = now.saturating_duration_since(self.caret_since).as_millis();
-                let blinks = elapsed / CARET_BLINK.as_millis() + 1;
-                self.caret_since + CARET_BLINK * u32::try_from(blinks).unwrap_or(1)
-            });
-        match (wallpaper, caret) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+
+        let mut next: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            next = Some(next.map_or(t, |cur| cur.min(t)));
+        };
+
+        if self.wallpaper_playing() {
+            consider(now + WALLPAPER_FRAME);
         }
+        if self.butterfly_moving() {
+            consider(now + butterfly::FRAME);
+        }
+        if let Some(voice) = &self.state.voice {
+            // The timer keeps counting while another window has focus; the waveform rests.
+            consider(if self.window_focused {
+                now + VOICE_FRAME
+            } else {
+                now + Duration::from_secs(1)
+            });
+            if voice.phase == VoicePhase::Transcribing && !self.state.reduced_motion {
+                consider(now + VOICE_FRAME);
+            }
+        }
+        if self.focused_field().is_some() && self.window_focused {
+            let elapsed = now.saturating_duration_since(self.caret_since).as_millis();
+            let blinks = elapsed / CARET_BLINK.as_millis() + 1;
+            consider(self.caret_since + CARET_BLINK * u32::try_from(blinks).unwrap_or(1));
+        }
+        if let Some((_, until)) = self.copied_until
+            && now < until
+        {
+            consider(until);
+        }
+        if let (Some(target), Some(since)) = (self.tooltip_target, self.tooltip_since)
+            && !self.is_tooltip_visible(target, now)
+            && self.state.popover.is_none()
+        {
+            consider(since + motion::TOOLTIP_DELAY);
+        }
+        next
     }
 
     pub(crate) fn caret_visible(&self, now: Instant) -> bool {
@@ -297,6 +854,7 @@ impl Ui {
         self.caret_since = now;
         if !focused {
             self.release(now);
+            self.close_context_menu(now);
         }
     }
 
@@ -316,12 +874,38 @@ impl Ui {
         let hovered = self.hit(x, y);
         let changed = hovered != self.hovered;
         self.hovered = hovered;
+        if changed {
+            if let Some(prev) = self.tooltip_target
+                && self.is_tooltip_visible(prev, now)
+            {
+                self.tooltip_warm_until = Some(now + motion::TOOLTIP_GRACE);
+            }
+            self.tooltip_target = hovered.filter(|t| {
+                matches!(
+                    t,
+                    Target::Back
+                        | Target::Forward
+                        | Target::Reload
+                        | Target::Star
+                        | Target::Shield
+                        | Target::Ai
+                        | Target::Downloads
+                        | Target::Menu
+                        | Target::NewTab
+                        | Target::AiDockedTab(_)
+                )
+            });
+            self.tooltip_since = self.tooltip_target.map(|_| now);
+        }
         changed
     }
 
     pub fn pointer_left(&mut self) {
         self.pointer = (-1.0, -1.0);
         self.hovered = None;
+        self.tooltip_target = None;
+        self.tooltip_since = None;
+        self.scene.tooltip = None;
     }
 
     /// Whether the pointer is over editable text.
@@ -359,15 +943,16 @@ impl Ui {
                 return Vec::new();
             }
             let byte = self.byte_under_pointer(field);
-            let field = self.field_mut(field);
+            let field_mut = self.field_mut(field);
             match clicks {
-                1 => field.place(byte, shift),
-                2 => {
-                    field.place(byte, false);
-                    field.go(Motion::WordLeft, false);
-                    field.go(Motion::WordRight, true);
+                1 => field_mut.place(byte, shift),
+                // Words would give away the shape of a hidden key.
+                2 if field != Target::ConnectKey => {
+                    field_mut.place(byte, false);
+                    field_mut.go(Motion::WordLeft, false);
+                    field_mut.go(Motion::WordRight, true);
                 }
-                _ => field.select_all(),
+                _ => field_mut.select_all(),
             }
             self.selecting = clicks == 1;
             return Vec::new();
@@ -387,7 +972,7 @@ impl Ui {
 
         if let Some(target) = target {
             self.pressed = Some(target);
-            let press = self.duration(motion::PRESS);
+            let press = self.motion_duration(motion::PRESS);
             self.press.go(motion::PRESS_SCALE, press, Easing::Out, now);
             // Tabs switch on press, which feels faster than waiting for the release.
             if let Target::Tab(_) = target {
@@ -413,6 +998,7 @@ impl Ui {
     /// Middle click closes a tab, or opens a link in a background tab.
     pub fn middle_click(&mut self, model: &UiModel) -> Vec<UiCommand> {
         let open = |url: &str| open_tab(url, None, false);
+        self.close_context_menu(Instant::now());
         let command = match self.hovered {
             Some(Target::Tab(id) | Target::CloseTab(id)) => Some(BrowserCommand::CloseTab(id)),
             Some(Target::Shortcut(i)) => SHORTCUTS.get(i).map(|s| open(s.url)),
@@ -429,7 +1015,7 @@ impl Ui {
     fn release(&mut self, now: Instant) {
         self.selecting = false;
         if self.pressed.is_some() {
-            let press = self.duration(motion::PRESS);
+            let press = self.motion_duration(motion::PRESS);
             self.press.go(1.0, press, Easing::Out, now);
         }
         self.pressed = None;
@@ -447,15 +1033,23 @@ impl Ui {
         match target {
             Target::Address => &mut self.state.address,
             Target::Search => &mut self.state.search,
+            Target::ConnectAddress => &mut self.state.connect.address,
+            Target::ConnectKey => &mut self.state.connect.key,
+            Target::ConnectModel => &mut self.state.connect.model,
             _ => &mut self.state.prompt,
         }
     }
 
     pub(crate) const fn field(&self, target: Target) -> &TextField {
-        match target {
-            Target::Address => &self.state.address,
-            Target::Search => &self.state.search,
-            _ => &self.state.prompt,
+        self.state.field(target)
+    }
+
+    /// A field as people and screen readers may see it: keys are dots.
+    pub(crate) fn shown_field(&self, target: Target) -> TextField {
+        if target == Target::ConnectKey {
+            self.field(target).masked()
+        } else {
+            self.field(target).clone()
         }
     }
 
@@ -469,14 +1063,36 @@ impl Ui {
                 .unwrap_or_default();
             self.state.address.set(url);
             self.state.address.select_all();
+            self.state.suggestions_dismissed = false;
+            self.state.selected_suggestion = 0;
+        }
+        if target == Target::Search {
+            self.state.suggestions_dismissed = false;
+        }
+        if let Target::AiRemoveAttachment(index) = target {
+            self.reveal_attachment(index);
         }
         self.focus = Some(target);
+        self.state.address_active = target == Target::Address;
+        self.state.search_active = target == Target::Search;
         self.focus_visible = visible;
         self.caret_since = now;
     }
 
+    /// Scroll the attachments so the one at `index` shows.
+    fn reveal_attachment(&mut self, index: usize) {
+        let chips = self.scene.ai.as_ref().map(|ai| &ai.attachments);
+        if let Some(chip) = chips.and_then(|chips| chips.get(index)) {
+            let first = self.state.attachment_row;
+            self.state.attachment_row =
+                first.clamp((chip.row + 1).saturating_sub(ATTACHMENT_ROWS), chip.row);
+        }
+    }
+
     fn blur(&mut self) {
         self.focus = None;
+        self.state.address_active = false;
+        self.state.search_active = false;
         self.focus_visible = false;
     }
 
@@ -501,16 +1117,21 @@ impl Ui {
             return range.start + line.byte_at(x - area.x);
         }
         let (left, room, style) = self.scene.field_text(target);
-        let field = self.field(target);
+        let field = self.shown_field(target);
         let (text, caret) = (field.text().to_string(), field.caret());
         let line = self.text.line(&text, style);
         let scroll = Self::scroll_for(line.caret_x(caret), room);
-        line.byte_at(x - left + scroll)
+        let byte = line.byte_at(x - left + scroll);
+        if target == Target::ConnectKey {
+            self.field(target).unmasked(byte)
+        } else {
+            byte
+        }
     }
 
     /// Insert typed or pasted text. On the new tab page, typing with nothing focused searches.
     pub fn text_input(&mut self, text: &str, model: &UiModel, now: Instant) {
-        if text.chars().all(char::is_control) {
+        if text.chars().all(char::is_control) || self.context_menu().is_some() {
             return;
         }
         if self.focus.is_none() && self.state.popover.is_none() && self.scene.start.is_some() {
@@ -519,16 +1140,27 @@ impl Ui {
         let Some(target) = self.focused_field() else {
             return;
         };
+        if target == Target::Prompt && !model.ai_connected
+            || target.is_connect_field() && self.state.connect.is_checking()
+        {
+            return;
+        }
         let field = self.field_mut(target);
         if field.text().len() + text.len() <= MAX_PROMPT_BYTES {
             field.insert(text);
+        }
+        if matches!(target, Target::Address | Target::Search) {
+            self.state.suggestions_dismissed = false;
+            self.state.selected_suggestion = 0;
         }
         self.caret_since = now;
     }
 
     /// Show in-progress IME composition.
     pub fn preedit(&mut self, text: &str, now: Instant) {
-        if let Some(target) = self.focused_field() {
+        if let Some(target) = self.focused_field()
+            && self.context_menu().is_none()
+        {
             self.field_mut(target).set_preedit(text);
             self.caret_since = now;
         }
@@ -544,24 +1176,55 @@ impl Ui {
         model: &UiModel,
         now: Instant,
     ) -> Vec<UiCommand> {
+        if key == Key::ContextMenu {
+            self.context_menu_key(now);
+            return Vec::new();
+        }
         if let Some(commands) = self.shortcut(key, mods, model, now) {
+            self.close_context_menu(now);
             return commands;
         }
-        if let Some(target) = self.focused_field()
+        if self.context_menu().is_none()
+            && let Some(target) = self.focused_field()
             && let Some(commands) = self.edit(target, key, mods, model, now)
         {
             return commands;
         }
         match key {
+            Key::PageUp | Key::PageDown => {
+                if let Some(ai) = &self.scene.ai {
+                    let page = ai.conversation.h * 0.85;
+                    self.scroll_conversation(if key == Key::PageDown { page } else { -page });
+                }
+                Vec::new()
+            }
             Key::Tab => {
                 self.move_focus(mods.shift, model, now);
                 Vec::new()
             }
+            Key::Up | Key::Down => {
+                self.move_arrow(key == Key::Down, model, now);
+                Vec::new()
+            }
             Key::Escape => {
                 if self.state.popover.is_some() {
+                    let trigger = self.popover_trigger;
                     self.close_popover(now);
-                } else {
+                    if let Some(t) = trigger {
+                        self.focus_on(t, true, model, now);
+                    }
+                } else if self.scene.suggestions.is_some() {
+                    self.state.suggestions_dismissed = true;
+                } else if self.state.voice.is_some() {
+                    return self.activate(Target::AiVoiceCancel, model, now);
+                } else if self.state.deleting_chat.is_some() {
+                    self.state.deleting_chat = None;
+                } else if self.state.shows_chats(model) {
+                    self.state.chats_open = false;
+                } else if self.focus.is_some() {
                     self.blur();
+                } else if self.state.ai_open {
+                    return self.set_ai_open(false, now);
                 }
                 Vec::new()
             }
@@ -570,6 +1233,50 @@ impl Ui {
                 _ => Vec::new(),
             },
             _ => Vec::new(),
+        }
+    }
+
+    fn move_arrow(&mut self, down: bool, model: &UiModel, now: Instant) {
+        if self.move_in_chats(down, model, now) {
+            return;
+        }
+        if self.state.popover.is_some() {
+            let rows = self
+                .scene
+                .popover
+                .iter()
+                .flat_map(|p| p.rows.iter().enumerate());
+            let rows: Vec<usize> = rows.filter(|(_, r)| r.enabled).map(|(i, _)| i).collect();
+            let count = rows.len();
+            if count == 0 {
+                return;
+            }
+            let current = match self.focus {
+                Some(Target::Row(i)) => rows.iter().position(|row| *row == i),
+                _ => None,
+            };
+            let next = match (current, down) {
+                (None, true) => 0,
+                (None, false) => count - 1,
+                (Some(i), true) => (i + 1).min(count - 1),
+                (Some(i), false) => i.saturating_sub(1),
+            };
+            self.focus_on(Target::Row(rows[next]), true, model, now);
+        } else if let Some(ai) = &self.scene.ai
+            && !ai.check_rows.is_empty()
+        {
+            let ids: Vec<TabId> = ai.check_rows.iter().map(|r| r.tab_id).collect();
+            let current = match self.focus {
+                Some(Target::AiTabCheck(id)) => ids.iter().position(|t| *t == id),
+                _ => None,
+            };
+            let next = match (current, down) {
+                (None, true) => 0,
+                (None, false) => ids.len() - 1,
+                (Some(i), true) => (i + 1).min(ids.len() - 1),
+                (Some(i), false) => i.saturating_sub(1),
+            };
+            self.focus_on(Target::AiTabCheck(ids[next]), true, model, now);
         }
     }
 
@@ -619,7 +1326,13 @@ impl Ui {
                 ('d', false) => Some(self.activate(Target::Star, model, now)),
                 ('i', false) => Some(self.activate(Target::Ai, model, now)),
                 ('h', true) => Some(self.go_start_page(model, now)),
+                ('j', false) => {
+                    self.popover_trigger = Some(Target::Downloads);
+                    self.open_popover(PopoverKind::Downloads, now);
+                    Some(Vec::new())
+                }
                 ('h' | 'y', false) => {
+                    self.popover_trigger = Some(Target::Menu);
                     self.open_popover(PopoverKind::History, now);
                     Some(Vec::new())
                 }
@@ -649,40 +1362,94 @@ impl Ui {
         model: &UiModel,
         now: Instant,
     ) -> Option<Vec<UiCommand>> {
+        if target.is_connect_field() && self.state.connect.is_checking() {
+            return None;
+        }
+        if target == Target::ConnectKey && matches!(key, Key::Char('c' | 'x')) {
+            return Some(Vec::new()); // Keys can be replaced, but not copied back out.
+        }
         self.caret_since = now;
-        let word = if cfg!(target_os = "macos") {
-            mods.alt
-        } else {
-            mods.primary
-        };
-        let field = self.field_mut(target);
+        let word = target != Target::ConnectKey;
+        let word = word
+            && if cfg!(target_os = "macos") {
+                mods.alt
+            } else {
+                mods.primary
+            };
         let mut commands = Vec::new();
         match key {
-            Key::Left if word => field.go(Motion::WordLeft, mods.shift),
-            Key::Right if word => field.go(Motion::WordRight, mods.shift),
-            Key::Left => field.go(Motion::Left, mods.shift),
-            Key::Right => field.go(Motion::Right, mods.shift),
-            Key::Home => field.go(Motion::Start, mods.shift),
-            Key::End => field.go(Motion::End, mods.shift),
-            Key::Backspace if word => field.delete(Motion::WordLeft),
-            Key::Backspace => field.delete(Motion::Left),
-            Key::Delete if word => field.delete(Motion::WordRight),
-            Key::Delete => field.delete(Motion::Right),
-            Key::Char('a') if mods.primary => field.select_all(),
+            Key::Up | Key::Down if matches!(target, Target::Address | Target::Search) => {
+                if let Some(suggestions) = &self.scene.suggestions
+                    && !suggestions.rows.is_empty()
+                {
+                    let len = suggestions.rows.len();
+                    if key == Key::Down {
+                        self.state.selected_suggestion =
+                            (self.state.selected_suggestion + 1).min(len - 1);
+                    } else {
+                        self.state.selected_suggestion =
+                            self.state.selected_suggestion.saturating_sub(1);
+                    }
+                    return Some(Vec::new());
+                }
+                return None;
+            }
+            Key::Escape if matches!(target, Target::Address | Target::Search) => {
+                if self.scene.suggestions.is_some() {
+                    self.state.suggestions_dismissed = true;
+                } else {
+                    self.blur();
+                }
+                return Some(Vec::new());
+            }
+            Key::Left if word => self.field_mut(target).go(Motion::WordLeft, mods.shift),
+            Key::Right if word => self.field_mut(target).go(Motion::WordRight, mods.shift),
+            Key::Left => self.field_mut(target).go(Motion::Left, mods.shift),
+            Key::Right => self.field_mut(target).go(Motion::Right, mods.shift),
+            Key::Home => self.field_mut(target).go(Motion::Start, mods.shift),
+            Key::End => self.field_mut(target).go(Motion::End, mods.shift),
+            Key::Backspace if word => {
+                self.field_mut(target).delete(Motion::WordLeft);
+                self.state.selected_suggestion = 0;
+            }
+            Key::Backspace => {
+                self.field_mut(target).delete(Motion::Left);
+                self.state.selected_suggestion = 0;
+            }
+            Key::Delete if word => {
+                self.field_mut(target).delete(Motion::WordRight);
+                self.state.selected_suggestion = 0;
+            }
+            Key::Delete => {
+                self.field_mut(target).delete(Motion::Right);
+                self.state.selected_suggestion = 0;
+            }
+            Key::Char('a') if mods.primary => self.field_mut(target).select_all(),
             Key::Char(c @ ('c' | 'x')) if mods.primary => {
-                let selected = field.selected_text().to_string();
+                let selected = self.field(target).selected_text().to_string();
                 if !selected.is_empty() {
                     if c == 'x' {
-                        field.delete(Motion::Left);
+                        self.field_mut(target).delete(Motion::Left);
                     }
                     commands.push(UiCommand::Copy(selected));
                 }
             }
-            Key::Enter if target == Target::Prompt => self.send_prompt(),
+            Key::Enter if target.is_connect_field() => commands = self.connect(model),
+            Key::Enter if target == Target::Prompt => {
+                commands = self.send_prompt(model);
+            }
             Key::Enter => {
-                let input = field.text().trim().to_string();
-                if !input.is_empty() {
-                    commands = self.navigate(input, model);
+                if let Some(suggestions) = &self.scene.suggestions
+                    && !self.state.suggestions_dismissed
+                    && let Some(row) = suggestions.rows.get(self.state.selected_suggestion)
+                {
+                    let action = row.action.clone();
+                    commands = self.run_row(action, model, now);
+                } else {
+                    let input = self.field(target).text().trim().to_string();
+                    if !input.is_empty() {
+                        commands = self.navigate(input, model);
+                    }
                 }
             }
             _ => return None,
@@ -728,6 +1495,9 @@ impl Ui {
                 .into_iter()
                 .collect()
         };
+        if !matches!(target, Target::AiDeleteChat(_)) {
+            self.state.deleting_chat = None;
+        }
         match target {
             Target::Tab(id) => {
                 self.leave_page(now);
@@ -743,15 +1513,20 @@ impl Ui {
             Target::CloseWindow => vec![UiCommand::Window(WindowCommand::Close)],
             Target::Back => on_active(BrowserCommand::GoBack),
             Target::Forward => on_active(BrowserCommand::GoForward),
-            Target::Reload => {
+            Target::Reload | Target::RetryPage => {
                 if !model.on_new_tab_page() {
                     self.reload_motion = Transition::at(0.0);
-                    let duration = self.duration(motion::MOVE);
+                    let duration = self.motion_duration(motion::MOVE);
                     self.reload_motion.go(1.0, duration, Easing::Out, now);
                 }
                 on_active(BrowserCommand::Reload)
             }
-            Target::Address | Target::Search | Target::Prompt => {
+            Target::Address
+            | Target::Search
+            | Target::Prompt
+            | Target::ConnectAddress
+            | Target::ConnectKey
+            | Target::ConnectModel => {
                 self.focus_on(target, false, model, now);
                 Vec::new()
             }
@@ -767,18 +1542,110 @@ impl Ui {
                 })
                 .into_iter()
                 .collect(),
-            Target::Shield => self.toggle_popover(PopoverKind::Shield, now),
-            Target::Downloads => self.toggle_popover(PopoverKind::Downloads, now),
-            Target::Menu => self.toggle_popover(PopoverKind::Menu, now),
-            Target::Folder(index) => self.toggle_popover(PopoverKind::Folder(index), now),
-            Target::EditStartPage => self.toggle_popover(PopoverKind::EditStartPage, now),
-            Target::AddTab => self.toggle_popover(PopoverKind::TabPicker, now),
+            Target::Shield => self.toggle_popover(PopoverKind::Shield, target, now),
+            Target::Downloads => self.toggle_popover(PopoverKind::Downloads, target, now),
+            Target::Menu => self.toggle_popover(PopoverKind::Menu, target, now),
+            Target::Folder(index) => self.toggle_popover(PopoverKind::Folder(index), target, now),
+            Target::MoreBookmarks => self.toggle_popover(PopoverKind::MoreBookmarks, target, now),
+            Target::EditStartPage => self.toggle_popover(PopoverKind::EditStartPage, target, now),
+            Target::AddTab => self.toggle_popover(PopoverKind::TabPicker, target, now),
             Target::ClosePopover => {
+                let trigger = self.popover_trigger;
                 self.close_popover(now);
+                if self.focus_visible
+                    && let Some(t) = trigger
+                {
+                    self.focus_on(t, true, model, now);
+                }
                 Vec::new()
             }
-            Target::Ai | Target::CloseAi => {
-                self.set_ai_open(!self.state.ai_open, now);
+            Target::Ai | Target::CloseAi => self.set_ai_open(!self.state.ai_open, now),
+            Target::AiMenu => self.toggle_model_menu(model, now),
+            Target::Connect => self.connect(model),
+            Target::ConnectCancel => self.cancel_connect(),
+            Target::AiPause => self.toggle_pause(),
+            Target::AiStop => {
+                let Some(task) = self.state.active_task_mut() else {
+                    return Vec::new();
+                };
+                task.finish("You stopped this task. Nothing was submitted.".to_string());
+                vec![UiCommand::Agent(AgentCommand::Stop)]
+            }
+            Target::AiApprove => {
+                let approved = self.state.active_task_mut().is_some_and(Task::approve);
+                approved
+                    .then_some(UiCommand::Agent(AgentCommand::Approve))
+                    .into_iter()
+                    .collect()
+            }
+            Target::AiDecline => {
+                let Some(task) = self.state.active_task_mut() else {
+                    return Vec::new();
+                };
+                task.set_paused(true);
+                vec![UiCommand::Agent(AgentCommand::Decline)]
+            }
+            Target::AiTaskFile(task, file) => self
+                .state
+                .tasks
+                .get(task)
+                .and_then(|task| task.files.get(file))
+                .map(|file| UiCommand::Agent(AgentCommand::OpenFile(file.name.clone())))
+                .into_iter()
+                .collect(),
+            Target::AiAttach => {
+                self.state.composer_note = None;
+                vec![UiCommand::PickFiles]
+            }
+            Target::AiRemoveAttachment(index) => {
+                if index < self.state.attachments.len() {
+                    self.state.attachments.remove(index);
+                }
+                Vec::new()
+            }
+            Target::AiMic => self.start_voice(now),
+            Target::AiVoiceCancel => {
+                self.close_voice(now);
+                vec![UiCommand::Voice(VoiceCommand::Cancel)]
+            }
+            Target::AiChats => {
+                self.toggle_chats();
+                Vec::new()
+            }
+            Target::AiChat(index) => self.choose_chat(index, model),
+            Target::AiDeleteChat(index) => {
+                self.ask_to_delete(index, model);
+                Vec::new()
+            }
+            Target::AiConfirmDelete(index) => self.delete_chat(index, model),
+            Target::AiNewChat => {
+                // Shared tabs stay shared.
+                self.clear_chat();
+                if model.agents_ready {
+                    return Vec::new();
+                }
+                vec![UiCommand::Chat(ChatCommand::New)]
+            }
+            Target::AiTabCheck(id) => {
+                self.toggle_shared_tab(id, model, now);
+                Vec::new()
+            }
+            Target::AiRemoveTab(id) => {
+                self.state.shared_tabs.retain(|t| *t != id);
+                Vec::new()
+            }
+            Target::AiDockedTab(index) => {
+                let open_picker = self.state.shared_tabs.is_empty()
+                    || self.state.shared_tabs.len() >= 3
+                    || self
+                        .scene
+                        .ai
+                        .as_ref()
+                        .and_then(|ai| ai.docked_tabs.get(index))
+                        .is_some_and(|d| d.overflow);
+                if open_picker {
+                    return self.toggle_popover(PopoverKind::TabPicker, target, now);
+                }
                 Vec::new()
             }
             Target::Bookmark(index) => match model.bar_bookmarks().nth(index) {
@@ -789,6 +1656,18 @@ impl Ui {
                 Some(shortcut) => self.navigate(shortcut.url.to_string(), model),
                 None => Vec::new(),
             },
+            Target::SuggestionRow(index) => {
+                let action = self
+                    .scene
+                    .suggestions
+                    .as_ref()
+                    .and_then(|s| s.rows.get(index))
+                    .map(|r| r.action.clone());
+                match action {
+                    Some(action) => self.run_row(action, model, now),
+                    None => Vec::new(),
+                }
+            }
             Target::ToggleMotion => {
                 self.state.motion_paused = !self.state.motion_paused;
                 Vec::new()
@@ -796,7 +1675,7 @@ impl Ui {
             Target::ToggleBlocking => {
                 self.state.blocking_paused = !self.state.blocking_paused;
                 let on = if self.state.blocking_paused { 0.0 } else { 1.0 };
-                let duration = self.duration(motion::MOVE);
+                let duration = self.motion_duration(motion::MOVE);
                 self.switch_motion.go(on, duration, Easing::InOut, now);
                 vec![UiCommand::Browser(BrowserCommand::SetBlockingPaused(
                     self.state.blocking_paused,
@@ -806,27 +1685,147 @@ impl Ui {
                 Some(action) => self.run_row(action, model, now),
                 None => Vec::new(),
             },
-            Target::Suggestion(index) => {
+            Target::DownloadAction(index) => {
+                let action = self
+                    .scene
+                    .popover
+                    .as_ref()
+                    .and_then(|p| p.downloads.get(index))
+                    .map(|d| d.action.clone());
+                match action {
+                    Some(action) => self.run_row(action, model, now),
+                    None => Vec::new(),
+                }
+            }
+            Target::AiSuggestion(index) => {
                 self.use_suggestion(index, model, now);
                 Vec::new()
             }
-            Target::Send => {
-                self.send_prompt();
+            Target::AiQuote(index) => {
+                if let Some(tab_id) = self
+                    .state
+                    .conversation
+                    .get(index)
+                    .and_then(|m| m.quote.as_ref())
+                    .and_then(|q| q.tab_id)
+                {
+                    return browser(BrowserCommand::ActivateTab(tab_id));
+                }
                 Vec::new()
+            }
+            Target::AiCopy(index) => {
+                if let Some(msg) = self.state.conversation.get(index) {
+                    let mut text = msg.text.clone();
+                    if let Some(q) = &msg.quote {
+                        text.push_str("\n\n");
+                        text.push_str(&q.quote);
+                    }
+                    if let Some(f) = &msg.follow_up {
+                        text.push_str("\n\n");
+                        text.push_str(f);
+                    }
+                    self.copied_until = Some((index, now + motion::COPIED_FEEDBACK));
+                    return vec![UiCommand::Copy(text)];
+                }
+                Vec::new()
+            }
+            Target::AiRetry(_) if !model.agents_ready => self.retry_chat(),
+            Target::AiRetry(index) => {
+                if self.state.conversation.get(index).is_some() {
+                    self.state.ai_status = AiStatus::Idle;
+                }
+                Vec::new()
+            }
+            Target::AiNoticeAction(notice_idx, action_idx) => {
+                match self.state.ai_notices.get(notice_idx).cloned() {
+                    Some(AiNotice::TabClosed { title, url }) => {
+                        self.state.ai_notices.remove(notice_idx);
+                        browser(open_tab(&url, Some(&title), true))
+                    }
+                    Some(AiNotice::SignedOut { tab_id, .. }) => {
+                        if action_idx == 0 {
+                            browser(BrowserCommand::ActivateTab(tab_id))
+                        } else {
+                            self.state.ai_notices.remove(notice_idx);
+                            Vec::new()
+                        }
+                    }
+                    Some(AiNotice::Failed { needs_edit, .. }) => {
+                        if needs_edit && action_idx == 0 {
+                            self.edit_connection(model, now);
+                            return Vec::new();
+                        }
+                        self.retry_chat()
+                    }
+                    Some(AiNotice::ConnectionLost) => {
+                        self.state.ai_notices.remove(notice_idx);
+                        Vec::new()
+                    }
+                    None => Vec::new(),
+                }
+            }
+            Target::Send => {
+                if let Some(voice) = &mut self.state.voice {
+                    if voice.phase == VoicePhase::Transcribing {
+                        return Vec::new();
+                    }
+                    voice.phase = VoicePhase::Transcribing;
+                    return vec![UiCommand::Voice(VoiceCommand::Finish)];
+                }
+                if self.state.ai_status.is_answering() {
+                    self.state.ai_status = AiStatus::Stopped;
+                    if model.agents_ready {
+                        return Vec::new();
+                    }
+                    return vec![UiCommand::Chat(ChatCommand::Stop)];
+                }
+                self.send_prompt(model)
+            }
+        }
+    }
+
+    fn toggle_shared_tab(&mut self, id: TabId, model: &UiModel, now: Instant) {
+        let was_empty = self.state.shared_tabs.is_empty();
+        if let Some(at) = self.state.shared_tabs.iter().position(|t| *t == id) {
+            self.state.shared_tabs.remove(at);
+        } else {
+            self.state.shared_tabs.push(id);
+            if !self.state.reduced_motion
+                && let Some(ai) = &self.scene.ai
+                && let Some(row) = ai.check_rows.iter().find(|r| r.tab_id == id)
+                && let Some(tab) = model.tab(id)
+            {
+                let end = ai.docked_tabs.first().map_or(ai.docked_strip, |d| d.rect);
+                self.tab_flight = Some(TabFlight {
+                    start: row.rect,
+                    end,
+                    icon: site_icon(&tab.url),
+                    title: tab_title(tab).to_string(),
+                    started: now,
+                });
+            }
+            if was_empty && !self.state.reduced_motion {
+                self.ai_suggestion_stagger = Some(now);
             }
         }
     }
 
     fn row_action(&self, index: usize) -> Option<RowAction> {
         let popover = self.scene.popover.as_ref()?;
-        popover.rows.get(index).map(|row| row.action.clone())
+        let row = popover.rows.get(index).filter(|row| row.enabled)?;
+        Some(row.action.clone())
     }
 
     fn run_row(&mut self, action: RowAction, model: &UiModel, now: Instant) -> Vec<UiCommand> {
+        // Switches keep the menu open, so people can see them change.
+        if action != RowAction::ToggleBookmarksBar {
+            self.close_context_menu(now);
+        }
         match action {
             RowAction::NewTab => return self.activate(Target::NewTab, model, now),
             RowAction::StartPage => return self.go_start_page(model, now),
             RowAction::ShowHistory => self.open_popover(PopoverKind::History, now),
+            RowAction::ShowDownloads => self.open_popover(PopoverKind::Downloads, now),
             RowAction::ShowSearchEngines => self.open_popover(PopoverKind::SearchEngines, now),
             RowAction::SetSearchEngine(engine) => {
                 return vec![UiCommand::SetSearchEngine(engine)];
@@ -846,13 +1845,28 @@ impl Ui {
                 self.close_popover(now);
                 return self.navigate(url, model);
             }
-            RowAction::ShareTab(id) => {
-                if let Some(at) = self.state.shared_tabs.iter().position(|t| *t == id) {
-                    self.state.shared_tabs.remove(at);
-                } else {
-                    self.state.shared_tabs.push(id);
-                }
+            RowAction::SwitchTab(id) => {
+                self.leave_page(now);
+                return vec![UiCommand::Browser(BrowserCommand::ActivateTab(id))];
             }
+            RowAction::ShareTab(id) => self.toggle_shared_tab(id, model, now),
+            RowAction::CancelDownload(id) => return vec![UiCommand::CancelDownload(id)],
+            RowAction::OpenDownload(id) => return vec![UiCommand::OpenDownload(id)],
+            RowAction::RetryDownload(id) => return vec![UiCommand::RetryDownload(id)],
+            RowAction::UseModel(name) => {
+                self.close_popover(now);
+                return vec![UiCommand::Chat(ChatCommand::UseModel(name))];
+            }
+            RowAction::EditConnection => self.edit_connection(model, now),
+            RowAction::Disconnect => return self.disconnect(model, now),
+            RowAction::Run(commands) => return self.run_all(commands, now),
+            RowAction::Copy(text) => return vec![UiCommand::Copy(text)],
+            RowAction::ShareWithBolt(id) => return self.share_with_bolt(id, model, now),
+            RowAction::Edit(field, action) => {
+                return self.edit_from_menu(field, action, model, now);
+            }
+            RowAction::EditStartPage => return self.activate(Target::EditStartPage, model, now),
+            RowAction::ToggleMotion => return self.activate(Target::ToggleMotion, model, now),
         }
         Vec::new()
     }
@@ -865,6 +1879,8 @@ impl Ui {
     fn navigate(&mut self, input: String, model: &UiModel) -> Vec<UiCommand> {
         self.blur();
         self.state.search.clear();
+        self.state.suggestions_dismissed = false;
+        self.state.selected_suggestion = 0;
         let command = match model.active_tab {
             Some(tab_id) => BrowserCommand::Navigate { tab_id, input },
             None => open_tab(&input, None, true),
@@ -877,12 +1893,20 @@ impl Ui {
         self.close_popover(now);
         self.blur();
         self.state.search.clear();
+        self.state.suggestions_dismissed = false;
+        self.state.selected_suggestion = 0;
     }
 
-    fn toggle_popover(&mut self, kind: PopoverKind, now: Instant) -> Vec<UiCommand> {
+    fn toggle_popover(
+        &mut self,
+        kind: PopoverKind,
+        trigger: Target,
+        now: Instant,
+    ) -> Vec<UiCommand> {
         if self.state.popover == Some(kind) {
             self.close_popover(now);
         } else {
+            self.popover_trigger = Some(trigger);
             self.open_popover(kind, now);
         }
         Vec::new()
@@ -890,72 +1914,357 @@ impl Ui {
 
     /// Open a popover, replacing any other one.
     pub fn open_popover(&mut self, kind: PopoverKind, now: Instant) {
+        self.leave_context_menu();
         self.closing = None;
+        self.tooltip_target = None;
+        self.scene.tooltip = None;
         self.state.popover = Some(kind);
         self.popover_motion = Transition::at(0.0);
-        let duration = self.duration(motion::ENTER);
+        let duration = self.fade_duration(motion::ENTER);
         self.popover_motion.go(1.0, duration, Easing::Out, now);
     }
 
     fn close_popover(&mut self, now: Instant) {
+        self.leave_context_menu();
         if self.state.popover.take().is_some() {
-            let duration = self.duration(motion::EXIT);
+            let duration = self.fade_duration(motion::EXIT);
             self.closing = self.scene.popover.take().filter(|_| !duration.is_zero());
             self.popover_motion.go(0.0, duration, Easing::Out, now);
         }
     }
 
-    /// Show or hide the AI panel.
-    pub fn set_ai_open(&mut self, open: bool, now: Instant) {
+    /// Show or hide the AI panel. Closing it stops sharing every tab.
+    ///
+    /// Agents never work unseen: closing pauses an active task, which then keeps its tabs. It
+    /// also closes the microphone and stops an answer being written.
+    pub fn set_ai_open(&mut self, open: bool, now: Instant) -> Vec<UiCommand> {
+        let mut commands = Vec::new();
         self.state.ai_open = open;
-        if self.state.popover == Some(PopoverKind::TabPicker) {
-            self.close_popover(now);
+        if !open {
+            if self.state.voice.is_some() {
+                self.close_voice(now);
+                self.voice_motion = Transition::at(0.0);
+                commands.push(UiCommand::Voice(VoiceCommand::Cancel));
+            }
+            self.state.composer_note = None;
+            commands.extend(self.close_chat());
+            match self.state.active_task_mut() {
+                Some(task) if task.status() != TaskStatus::Paused => {
+                    task.set_paused(true);
+                    commands.push(UiCommand::Agent(AgentCommand::Pause));
+                }
+                Some(_) => {}
+                None => self.state.shared_tabs.clear(),
+            }
+            self.state.ai_status = AiStatus::Idle;
+            self.tab_flight = None;
+            if matches!(
+                self.state.popover,
+                Some(PopoverKind::TabPicker | PopoverKind::Assistant)
+            ) {
+                self.close_popover(now);
+            }
         }
         // The page resizes at once; only the panel's own content eases in.
         self.ai_motion = Transition::at(0.0);
-        let duration = self.duration(motion::ENTER);
-        self.ai_motion.go(1.0, duration, Easing::Out, now);
+        let duration = self.fade_duration(motion::MOVE);
+        self.ai_motion.go(1.0, duration, Easing::InOut, now);
+        commands
     }
 
+    fn toggle_pause(&mut self) -> Vec<UiCommand> {
+        let Some(task) = self.state.active_task_mut() else {
+            return Vec::new();
+        };
+        let pause = task.status() != TaskStatus::Paused;
+        task.set_paused(pause);
+        vec![UiCommand::Agent(if pause {
+            AgentCommand::Pause
+        } else {
+            AgentCommand::Resume
+        })]
+    }
+
+    /// Show progress from whoever runs the agents.
+    pub fn agent_event(&mut self, event: AgentEvent, now: Instant) {
+        if let AgentEvent::Said(text) = event {
+            self.state.conversation.push(Message {
+                text,
+                ..Message::default()
+            });
+        } else if let AgentEvent::Point {
+            agent,
+            tab,
+            element,
+            click,
+        } = event
+        {
+            self.point(agent, tab, element, click, now);
+        } else if let Some(task) = self.state.active_task_mut() {
+            task.apply(event);
+        }
+        self.sync_cursors(now);
+    }
+
+    /// Send an agent's cursor to an element, from wherever it is now.
+    fn point(&mut self, agent: usize, tab: TabId, element: String, click: bool, now: Instant) {
+        let known = self
+            .state
+            .active_task()
+            .is_some_and(|task| agent < task.agents.len());
+        if !known || !self.state.shared_tabs.contains(&tab) {
+            return;
+        }
+        let page = self.scene.page;
+        let old = self.cursors.iter().position(|c| c.agent == agent);
+        let old = old.map(|at| self.cursors.remove(at));
+        let from = if self.scene.page_element(tab, &element).is_none() {
+            None // Its page is not on screen, so there is nothing to see it cross.
+        } else if let Some(old) = old.filter(|old| old.tab == tab) {
+            self.scene.page_element(tab, &old.element).map(|rect| {
+                let tip = PageCursor::tip(rect);
+                let to = (tip.0 - page.x, tip.1 - page.y);
+                old.position(to, self.state.reduced_motion, now)
+            })
+        } else {
+            // New cursors come from Bolt's side of the page.
+            let visible = self.scene.visible_page();
+            Some((visible.w + 20.0, visible.h * 0.5))
+        };
+        self.cursors
+            .push(PageCursor::new(agent, tab, element, click, from, now));
+    }
+
+    /// Keep cursors in step with their task: frozen while it is paused, gone once it is over or
+    /// their tab is no longer shared.
+    pub(crate) fn sync_cursors(&mut self, now: Instant) {
+        let status = self.state.active_task().map(Task::status);
+        for cursor in &mut self.cursors {
+            if status.is_none() || !self.state.shared_tabs.contains(&cursor.tab) {
+                cursor.leave(now);
+            }
+            cursor.hold(status == Some(TaskStatus::Paused), now);
+        }
+        self.cursors.retain(|cursor| !cursor.is_gone(now));
+    }
+
+    fn cursors_move(&self, now: Instant) -> bool {
+        self.cursors.iter().any(|cursor| {
+            cursor.moves(now)
+                && self
+                    .scene
+                    .page_element(cursor.tab, &cursor.element)
+                    .is_some()
+        })
+    }
+
+    /// The agents' cursors.
+    #[must_use]
+    pub fn cursors(&self) -> &[PageCursor] {
+        &self.cursors
+    }
+
+    /// Show a one-off message above the chat bar.
+    pub fn show_note(&mut self, note: impl Into<String>) {
+        self.state.composer_note = Some(note.into());
+    }
+
+    // --- Attachments and voice -----------------------------------------------------------------
+
+    /// Add picked files to the next message, skipping ones already there.
+    pub fn attach(&mut self, paths: Vec<PathBuf>) {
+        for path in paths {
+            if !self.state.attachments.iter().any(|a| a.path == path) {
+                self.state.attachments.push(Attachment::new(path));
+                // Clamped to the last row by the next layout.
+                self.state.attachment_row = usize::MAX;
+            }
+        }
+    }
+
+    fn start_voice(&mut self, now: Instant) -> Vec<UiCommand> {
+        if self.state.voice.is_some() {
+            return Vec::new();
+        }
+        self.state.composer_note = None;
+        self.state.voice = Some(VoiceInput::new(now));
+        let duration = self.motion_duration(motion::VOICE_MORPH);
+        self.voice_motion.go(1.0, duration, Easing::Out, now);
+        // Enter and Space finish the recording.
+        self.focus = Some(Target::Send);
+        vec![UiCommand::Voice(VoiceCommand::Start)]
+    }
+
+    fn close_voice(&mut self, now: Instant) {
+        self.state.voice = None;
+        let duration = self.motion_duration(motion::VOICE_MORPH);
+        self.voice_motion.go(0.0, duration, Easing::Out, now);
+        // The message box is usable again once the next layout enables it.
+        self.focus = Some(Target::Prompt);
+        self.caret_since = now;
+    }
+
+    /// Show how loud the microphone is, in `0.0..=1.0`.
+    pub fn voice_level(&mut self, level: f32) {
+        if let Some(voice) = &mut self.state.voice
+            && voice.phase == VoicePhase::Listening
+        {
+            voice.push_level(level);
+        }
+    }
+
+    /// The recording ended by itself and is being turned into text.
+    pub const fn voice_transcribing(&mut self) {
+        if let Some(voice) = &mut self.state.voice {
+            voice.phase = VoicePhase::Transcribing;
+        }
+    }
+
+    /// Add recognized speech after any text already typed. It is never sent by itself.
+    pub fn voice_text(&mut self, text: &str, now: Instant) {
+        if self.state.voice.is_none() {
+            return;
+        }
+        self.close_voice(now);
+        let text = text.trim();
+        if text.is_empty() {
+            self.show_note(
+                "Bolt didn’t hear anything. Try again a little closer to the microphone.",
+            );
+            return;
+        }
+        let prompt = &mut self.state.prompt;
+        prompt.go(Motion::End, false);
+        let gap = if prompt.text().is_empty() || prompt.text().ends_with(' ') {
+            ""
+        } else {
+            " "
+        };
+        let mut room = MAX_PROMPT_BYTES.saturating_sub(prompt.text().len() + gap.len());
+        room = room.min(text.len());
+        while !text.is_char_boundary(room) {
+            room -= 1;
+        }
+        prompt.insert(&format!("{gap}{}", &text[..room]));
+    }
+
+    /// Recording could not start or was interrupted; say why.
+    pub fn voice_failed(&mut self, reason: &str, now: Instant) {
+        if self.state.voice.is_some() {
+            self.close_voice(now);
+            self.show_note(reason);
+        }
+    }
+
+    // --- Scrolling -----------------------------------------------------------------------------
+
+    /// Scroll whatever is under the pointer by `delta` pixels, positive towards the end.
+    /// Returns `true` when something moved.
+    pub fn scroll(&mut self, delta: f32) -> bool {
+        let closed = self.close_context_menu(Instant::now());
+        self.scroll_under_pointer(delta) || closed
+    }
+
+    fn scroll_under_pointer(&mut self, delta: f32) -> bool {
+        let (x, y) = self.pointer;
+        let Some(ai) = &self.scene.ai else {
+            return false;
+        };
+        if self.state.popover.is_some() || !ai.rect.contains(x, y) {
+            return false;
+        }
+        if ai.composer.contains(x, y) {
+            let before = self.state.attachment_row;
+            let last = ai.attachment_rows.saturating_sub(ATTACHMENT_ROWS);
+            self.state.attachment_row = if delta > 0.0 {
+                (before + 1).min(last)
+            } else {
+                before.saturating_sub(1)
+            };
+            return self.state.attachment_row != before;
+        }
+        self.scroll_conversation(delta)
+    }
+
+    fn scroll_conversation(&mut self, delta: f32) -> bool {
+        let Some(ai) = &self.scene.ai else {
+            return false;
+        };
+        let to = (ai.scroll + delta).clamp(0.0, ai.max_scroll);
+        if (to - ai.scroll).abs() < 0.5 {
+            return false;
+        }
+        if ai.chats.is_some() {
+            self.state.chats_scroll = to;
+        } else {
+            self.state.ai_scroll = Some(to);
+        }
+        true
+    }
+
+    /// Choosing a suggestion fills the message box without sending or adding tabs.
     fn use_suggestion(&mut self, index: usize, model: &UiModel, now: Instant) {
-        let Some(suggestion) = SUGGESTIONS.get(index) else {
+        let chips = ai_chips(self.state.shared_tabs.len());
+        let Some(suggestion) = chips.get(index) else {
             return;
         };
         self.state.prompt.set(*suggestion);
-        if self.state.shared_tabs.is_empty()
-            && let Some(tab) = model.active().filter(|tab| tab.url != NEW_TAB_URL)
-        {
-            self.state.shared_tabs.push(tab.id);
-        }
         self.focus_on(Target::Prompt, false, model, now);
-        if self.state.shared_tabs.len() < 2 && index == 1 || self.state.shared_tabs.is_empty() {
-            self.open_popover(PopoverKind::TabPicker, now);
-        }
     }
 
-    fn send_prompt(&mut self) {
+    /// Send the message box: it steers the active task, or starts a new one.
+    fn send_prompt(&mut self, model: &UiModel) -> Vec<UiCommand> {
+        let steering = self.state.active_task().is_some();
+        let needs_tabs = model.agents_ready && self.state.shared_tabs.is_empty() && !steering;
+        if !model.ai_connected || needs_tabs || self.state.ai_status.is_answering() {
+            return Vec::new();
+        }
         let text = self.state.prompt.text().trim().to_string();
         if text.is_empty() {
-            return;
+            return Vec::new();
         }
         self.state.prompt.clear();
+        self.state.composer_note = None;
+        self.state.ai_scroll = None;
+        self.state.ai_status = AiStatus::Idle;
+        let attachments = std::mem::take(&mut self.state.attachments);
         self.state.conversation.push(Message {
             from_user: true,
-            text,
+            text: text.clone(),
+            attachments: attachments.iter().map(|a| a.name.clone()).collect(),
+            ..Message::default()
         });
-        // There is no model behind the panel yet, so say so instead of inventing an answer.
-        self.state.conversation.push(Message {
-            from_user: false,
-            text: "Blitz AI isn’t connected to a model yet, so I can’t answer. \
-                   Nothing you typed or shared left this device."
-                .to_string(),
-        });
+        if !model.agents_ready {
+            self.state.had_task = true;
+            self.start_waiting();
+            let tabs = self.state.shared_tabs.clone();
+            return vec![UiCommand::Chat(ChatCommand::Ask { text, tabs })];
+        }
+        let command = if steering {
+            AgentCommand::Steer { text, attachments }
+        } else {
+            self.state.had_task = true;
+            self.state
+                .tasks
+                .push(Task::new(self.state.conversation.len()));
+            AgentCommand::Start {
+                text,
+                tabs: self.state.shared_tabs.clone(),
+                attachments,
+            }
+        };
+        vec![UiCommand::Agent(command)]
     }
 }
 
 /// Line height of the prompt field.
-pub(crate) const PROMPT_LINE: f32 = 20.0;
-const PROMPT_VISIBLE_LINES: usize = 3;
+pub(crate) const PROMPT_LINE: f32 = 21.0;
+const PROMPT_VISIBLE_LINES: usize = 5;
+
+/// Rows of attachments shown at once.
+const ATTACHMENT_ROWS: usize = 2;
+/// Waveform redraw interval.
+const VOICE_FRAME: Duration = Duration::from_millis(50);
 
 /// First line to draw so the caret's line is visible.
 pub(crate) const fn first_visible_line(caret_line: usize) -> usize {
@@ -977,15 +2286,17 @@ const fn opens_popover(target: Target) -> bool {
             | Target::Downloads
             | Target::Menu
             | Target::Folder(_)
+            | Target::MoreBookmarks
             | Target::EditStartPage
             | Target::AddTab
+            | Target::AiMenu
     )
 }
 
 const fn in_popover(target: Target) -> bool {
     matches!(
         target,
-        Target::ClosePopover | Target::ToggleBlocking | Target::Row(_)
+        Target::ClosePopover | Target::ToggleBlocking | Target::Row(_) | Target::DownloadAction(_)
     )
 }
 

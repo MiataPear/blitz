@@ -1,0 +1,17 @@
+[package]
+name = "blitz-voice"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# This crate's own code is MPL-2.0. It links tinyasr, so builds containing it follow GPL-3.0-or-later.
+license = "MPL-2.0 AND GPL-3.0-or-later"
+description = "Voice input for Blitz: records the microphone and turns speech into text on this PC."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+cpal.workspace = true
+flate2.workspace = true
+tinyasr.workspace = true

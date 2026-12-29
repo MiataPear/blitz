@@ -4,6 +4,9 @@ use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Stands in for each character of a hidden field.
+const DOT: &str = "•";
+
 /// Caret movements supported by [`TextField`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Motion {
@@ -38,6 +41,26 @@ impl TextField {
     #[must_use]
     pub fn preedit(&self) -> &str {
         &self.preedit
+    }
+
+    /// The same field with every character shown as a dot, for keys and passwords.
+    #[must_use]
+    pub fn masked(&self) -> Self {
+        let dots = |text: &str| DOT.repeat(text.graphemes(true).count());
+        let at = |byte: usize| self.text[..byte].graphemes(true).count() * DOT.len();
+        Self {
+            text: dots(&self.text),
+            caret: at(self.caret),
+            anchor: at(self.anchor),
+            preedit: dots(&self.preedit),
+        }
+    }
+
+    /// The byte that a byte in [`Self::masked`] stands for.
+    #[must_use]
+    pub fn unmasked(&self, byte: usize) -> usize {
+        let mut starts = self.text.grapheme_indices(true).map(|(at, _)| at);
+        starts.nth(byte / DOT.len()).unwrap_or(self.text.len())
     }
 
     /// Text as displayed, with any IME composition inserted at the caret.
