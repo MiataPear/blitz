@@ -79,7 +79,7 @@ who shares one must follow GPL-3.0 for it. Release builds leave it out. Linux ne
 `libasound2-dev` to build it. Speech takes about 55 MB of memory while in use, and is unloaded
 after a minute. A panic inside tinyasr would close the browser, because release builds abort.
 
-Scenes: `new-tab`, `narrow`, `tab-hover`, `moon-hover`, `bookmarked`, `typing-address`, `typing-search`, `menu`, `history`,
+Scenes: `new-tab`, `narrow`, `narrow-hover`, `tab-hover`, `moon-hover`, `bookmarked`, `typing-address`, `typing-search`, `menu`, `history`,
 `downloads-empty`, `downloads`, `folder`, `more-bookmarks`, `edit`, `shield`, `shield-paused`,
 `ai-disconnected`, `ai`, `ai-one-tab`, `ai-two-tabs`, `ai-reading`, `ai-answer`, `ai-error`,
 `expenses`, `bolt-moving`, `bolt-working`, `bolt-approval`, `bolt-paused`, `bolt-finished`, `bolt-listening`,
@@ -125,13 +125,19 @@ or `#`.
 ## Tabs and the bookmark star
 
 - Every tab has the same width, selected or not, so selecting one never moves the others.
-- When tabs get narrow, the selected one shows its close button in place of its icon.
+- Tabs show their close button, except sleeping ones and tabs too narrow for a title. Those fade it
+  in when the pointer is anywhere on the tab, or when the keyboard reaches it. The selected tab
+  always shows its own.
+- When tabs get too narrow for both, the selected one shows its close button in place of its icon.
+  The others show it beside their icon, so clicking the icon still selects the tab.
 - The lines on both sides of a tab fade out while the pointer is on it, as its highlight fades in.
-- A sleeping tab shows a moon where others have their close button. Pointing at the moon, or
-  reaching it with the keyboard, turns it into that button.
+- A sleeping tab shows a moon where its close button goes, and the moon turns into that button.
 - A new tab slides out from behind the one before it, and a closed tab slides back and fades while
   the rest close the gap. Both take 260 ms, with the keyboard too. Clicks already use the final
   layout.
+- Clicking a close button keeps the other tabs at the same size, so the next close button slides
+  under the pointer and several tabs can be closed without moving the mouse. The tabs take up the
+  free room when the pointer leaves the title bar, or when a tab opens.
 - The slide counts frames that were shown, not time since the click. The first frame of the new tab
   page takes about 100 ms to draw, and would otherwise use up most of the movement.
 - The star fills when a page is bookmarked, and empties when that is undone.

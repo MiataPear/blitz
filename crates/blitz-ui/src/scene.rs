@@ -57,13 +57,13 @@ pub const READING_LINE: f32 = 21.0;
 /// Smallest window the layout supports.
 pub const MIN_WINDOW: (f32, f32) = (820.0, 600.0);
 
-const TAB_WIDTH: f32 = 197.0;
+pub(crate) const TAB_WIDTH: f32 = 197.0;
 const TAB_MIN_WIDTH: f32 = 48.0;
 /// Narrower tabs show no title.
 const TAB_NARROW_THRESHOLD: f32 = 90.0;
 /// Narrower tabs have no room for both the site icon and the close button.
 const TAB_ICON_AND_CLOSE_WIDTH: f32 = 72.0;
-const TAB_GAP: f32 = 4.0;
+pub(crate) const TAB_GAP: f32 = 4.0;
 const WINDOW_BUTTONS_WIDTH: f32 = 138.0;
 /// Empty strip kept free so the window can always be dragged.
 const DRAG_STRIP: f32 = 44.0;
@@ -269,7 +269,8 @@ pub struct Region {
 pub struct TabItem {
     pub id: TabId,
     pub rect: Rect,
-    pub close: Option<Rect>,
+    /// Where the close button is, whether or not it shows right now.
+    pub close: Rect,
     pub title: String,
     pub icon: Icon,
     /// Where the icon starts inside the tab, or `None` when the close button takes its place.
@@ -619,8 +620,9 @@ impl Scene {
             .position(|t| Some(t.id) == model.active_tab);
 
         // Every tab is equally wide, so selecting one moves nothing.
+        let held = state.tab_hold.as_ref().map(|hold| hold.fit(count, left));
         let ideal = (room - TAB_GAP * (count - 1.0)) / count;
-        let width = ideal.clamp(TAB_MIN_WIDTH, TAB_WIDTH);
+        let width = held.map_or(ideal.clamp(TAB_MIN_WIDTH, TAB_WIDTH), |(width, _)| width);
         let step = width + TAB_GAP;
         let narrow = width < TAB_NARROW_THRESHOLD;
         let icon_and_close = width >= TAB_ICON_AND_CLOSE_WIDTH;
@@ -634,7 +636,8 @@ impl Scene {
             let start = index as f32 * step;
             state.tab_scroll.min(start).max(start + width - room)
         });
-        self.tab_scroll = scroll.min(count * step - TAB_GAP - room).max(0.0);
+        let scroll = scroll.min(count * step - TAB_GAP - room).max(0.0);
+        self.tab_scroll = held.map_or(scroll, |(_, scroll)| scroll);
 
         let mut x = left - self.tab_scroll;
         for (index, tab) in model.tabs.iter().enumerate() {
@@ -649,13 +652,16 @@ impl Scene {
             } else {
                 (!selected).then_some((width - 16.0) / 2.0)
             };
-            let close_x = if icon_and_close {
-                width - 38.0
+            let (close_x, close_width) = if icon_and_close {
+                (width - 38.0, 36.0)
+            } else if selected {
+                // Centered, and clickable up to the right edge, where other tabs have theirs.
+                ((width - 36.0) / 2.0, f32::midpoint(width, 36.0))
             } else {
-                (width - 36.0) / 2.0
+                // Beside the icon, so that clicking the icon still selects the tab.
+                (width / 2.0 + 8.0, width / 2.0 - 8.0)
             };
-            // On a sleeping tab the moon stands here, and turns into the close button when pointed at.
-            let close = (selected || !narrow).then(|| rect.child(close_x, 0.0, 36.0, 41.0));
+            let close = rect.child(close_x, 0.0, close_width, 41.0);
             let title = if narrow {
                 String::new()
             } else {
@@ -686,10 +692,8 @@ impl Scene {
             });
             self.add(Target::Tab(tab.id), rect, Role::Tab, a11y_label);
             self.set_last(true, Some(selected));
-            if let Some(close) = close {
-                let label = format!("Close {}", tab_title(tab));
-                self.add(Target::CloseTab(tab.id), close, Role::Button, label);
-            }
+            let label = format!("Close {}", tab_title(tab));
+            self.add(Target::CloseTab(tab.id), close, Role::Button, label);
             x += step;
         }
 
@@ -2003,7 +2007,20 @@ mod tests {
             assert!(tab.narrow && tab.title.is_empty());
             // The selected tab swaps its icon for the close button.
             assert_eq!(tab.icon_x.is_none(), tab.selected);
-            assert_eq!(tab.close.is_some(), tab.selected);
+            // The rest have scrolled out of reach.
+            if tab.rect.right() > scene.new_tab.x {
+                continue;
+            }
+            // On the others it is beside the icon, which still selects the tab.
+            let hit = |x| scene.hit(x, tab.rect.y + 20.0).and_then(|r| r.target);
+            let middle = tab.rect.center().0;
+            if tab.selected {
+                assert_eq!(hit(middle), Some(Target::CloseTab(tab.id)));
+            } else {
+                assert_eq!(hit(middle - 7.0), Some(Target::Tab(tab.id)));
+                assert_eq!(hit(middle + 7.0), Some(Target::Tab(tab.id)));
+                assert_eq!(hit(tab.close.center().0), Some(Target::CloseTab(tab.id)));
+            }
         }
     }
 

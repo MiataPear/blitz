@@ -113,7 +113,7 @@ impl Capture {
                 activate: index == 0,
             });
         }
-        if self.scene == "narrow" {
+        if self.scene.starts_with("narrow") {
             for (title, url) in EXTRA_TABS {
                 backend.dispatch(BrowserCommand::OpenTab {
                     url: url.to_string(),
@@ -222,7 +222,7 @@ impl Capture {
             }
             "search-engines" => ui.open_popover(PopoverKind::SearchEngines, past),
             "expenses" | "bookmarked" => {}
-            "tab-hover" => {
+            "tab-hover" | "narrow-hover" => {
                 let tab = ui.scene().region(Target::Tab(model.tabs[3].id));
                 let (x, y) = tab.map_or((0.0, 0.0), |tab| tab.rect.center());
                 ui.pointer_moved(x, y, past);
@@ -230,7 +230,7 @@ impl Capture {
             // The moon of a sleeping tab, turned into its close button.
             "moon-hover" => {
                 let asleep = ui.scene().tabs.iter().find(|tab| tab.sleeping);
-                let close = asleep.and_then(|tab| tab.close);
+                let close = asleep.map(|tab| tab.close);
                 let (x, y) = close.map_or((0.0, 0.0), |close| close.center());
                 ui.pointer_moved(x, y, past);
             }

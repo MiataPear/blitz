@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use blitz_runtime::blitz_core::TabId;
 
 use crate::geometry::Rect;
+use crate::model::UiModel;
 use crate::motion::{self, Easing, Transition};
-use crate::scene::{Scene, TabItem, Target};
+use crate::scene::{Scene, TAB_GAP, TAB_WIDTH, TabItem, Target};
 use crate::state::Ui;
 
 /// How far a selected tab's shoulder reaches over the tab before it.
@@ -15,6 +16,33 @@ const SHOULDER_OVERLAP: f32 = 6.0;
 
 /// The most a single frame moves the slide along, so a slow frame pauses it instead of skipping it.
 const LONGEST_STEP: Duration = Duration::from_millis(34);
+
+/// Keeps the tabs the size they were when the mouse closed one, until it leaves the title bar.
+/// The next tab then lands where the closed one was, with its close button under the pointer.
+#[derive(Debug, Clone)]
+pub(crate) struct TabHold {
+    /// The tabs that are left. With any others, the hold is over.
+    tabs: Vec<TabId>,
+    width: f32,
+    scroll: f32,
+    /// Where the closed tab ended, if it was the last one. The new last tab must end there too.
+    end: Option<f32>,
+}
+
+impl TabHold {
+    /// Width and scroll for `count` tabs starting at `left`.
+    pub(crate) fn fit(&self, count: f32, left: f32) -> (f32, f32) {
+        let Some(end) = self.end else {
+            return (self.width, self.scroll);
+        };
+        let scroll = left + count * (self.width + TAB_GAP) - TAB_GAP - end;
+        if scroll >= 0.0 {
+            return (self.width, scroll);
+        }
+        let width = (end - left + TAB_GAP) / count - TAB_GAP;
+        (width.min(TAB_WIDTH), 0.0)
+    }
+}
 
 /// The tab strip on its way to the layout in [`Scene`]. Clicks already use the final layout.
 #[derive(Debug)]
@@ -71,10 +99,7 @@ impl HoverFade {
 /// `item` moved to `rect`, with its close button at the same distance from the right edge.
 fn moved(item: &TabItem, rect: Rect) -> TabItem {
     let mut moved = item.clone();
-    moved.close = item.close.map(|close| Rect {
-        x: rect.right() - (item.rect.right() - close.x),
-        ..close
-    });
+    moved.close.x = rect.right() - (item.rect.right() - item.close.x);
     moved.rect = rect;
     moved
 }
@@ -158,8 +183,34 @@ impl Ui {
         }
     }
 
-    /// Start sliding when the layout that replaced `before` has other tabs.
-    pub(crate) fn slide_tabs(&mut self, before: &Scene) {
+    /// Hold the tabs in place while the mouse closes `id`.
+    pub(crate) fn hold_tabs(&mut self, id: TabId) {
+        let tabs = &self.scene.tabs;
+        let Some(closed) = tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let last = tabs.last().is_some_and(|tab| tab.id == id);
+        self.state.tab_hold = Some(TabHold {
+            tabs: tabs.iter().map(|tab| tab.id).filter(|t| *t != id).collect(),
+            width: closed.rect.w,
+            scroll: self.scene.tab_scroll,
+            end: last.then(|| closed.rect.right()),
+        });
+    }
+
+    /// Stop holding the tabs once the pointer has left the title bar or something else changed them.
+    /// Returns `true` if they were held until now.
+    pub(crate) fn let_go_of_tabs(&mut self, size: (f32, f32), model: &UiModel) -> bool {
+        let (x, y) = self.pointer;
+        let stay = self.scene.size == size && self.scene.title_bar.contains(x, y);
+        let over =
+            |hold: &mut TabHold| !stay || !model.tabs.iter().map(|tab| &tab.id).eq(&hold.tabs);
+        self.state.tab_hold.take_if(over).is_some()
+    }
+
+    /// Start sliding when the layout that replaced `before` has other tabs, or when the tabs were
+    /// `let_go` and get their usual size back.
+    pub(crate) fn slide_tabs(&mut self, before: &Scene, let_go: bool) {
         let after = &self.scene.tabs;
         let has = |tabs: &[TabItem], id: TabId| tabs.iter().any(|tab| tab.id == id);
         let kept = before.tabs.iter().filter(|tab| has(after, tab.id)).count();
@@ -169,7 +220,10 @@ impl Ui {
             return;
         }
         if kept == before.tabs.len() && kept == after.len() {
-            return;
+            let mut pairs = before.tabs.iter().zip(after);
+            if !let_go || pairs.all(|(old, new)| old.rect == new.rect) {
+                return;
+            }
         }
 
         // Tabs that were still sliding continue from wherever they had got to.
@@ -256,14 +310,28 @@ impl Ui {
             .find(|fade| fade.target == target)
             .map_or(0.0, |fade| fade.amount.value(now))
     }
+
+    /// From 0 to 1: how much of a tab's close button shows. Sleeping tabs have a moon there and
+    /// narrow ones have no room to spare, so theirs comes up when the pointer is anywhere on the tab
+    /// or the keyboard gets to it.
+    pub(crate) fn close_amount(&self, tab: &TabItem, now: Instant) -> f32 {
+        let focused = self.focus_visible && self.focus == Some(Target::CloseTab(tab.id));
+        let always = tab.selected || !tab.sleeping && !tab.narrow;
+        if always || focused {
+            1.0
+        } else {
+            self.hover_amount(Target::Tab(tab.id), now)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{NEW_TAB_URL, UiModel};
-    use blitz_runtime::TabSnapshot;
+    use crate::model::NEW_TAB_URL;
+    use crate::state::{UiCommand, WindowCommand};
     use blitz_runtime::blitz_core::TabState;
+    use blitz_runtime::{BrowserCommand, TabSnapshot};
 
     const FRAME: Duration = Duration::from_millis(16);
 
@@ -427,6 +495,112 @@ mod tests {
         assert_at_rest(&ui);
     }
 
+    /// Click, and close the tab whose close button was hit, like the app does.
+    fn click_close(ui: &mut Ui, model: &mut UiModel, now: Instant) {
+        assert!(ui.pointer_down(1, false, model, now).is_empty());
+        let commands = ui.pointer_up(model, now);
+        let [UiCommand::Browser(BrowserCommand::CloseTab(id))] = commands.as_slice() else {
+            panic!("not on a close button: {commands:?}");
+        };
+        let index = model.tabs.iter().position(|tab| tab.id == *id);
+        let index = index.expect("still open");
+        model.tabs.remove(index);
+        if model.active_tab == Some(*id) {
+            let next = index.min(model.tabs.len() - 1);
+            model.active_tab = Some(model.tabs[next].id);
+        }
+        layout(ui, model);
+    }
+
+    #[test]
+    fn clicking_in_one_spot_closes_one_tab_after_another() {
+        // Tabs at full width, shrunken tabs, tiny tabs, and more tabs than fit.
+        for count in [6, 12, 20, 60] {
+            for (first, active) in [(1, 0), (1, 1), (1, 3), (count - 3, 0), (count - 1, 0)] {
+                let (mut ui, mut model) = open(count);
+                model.active_tab = Some(model.tabs[active].id);
+                ui.state.tab_scroll = 0.0;
+                layout(&mut ui, &model);
+                if first > count / 2 {
+                    // Bring the end of a long strip into view.
+                    model.active_tab = Some(model.tabs[count - 1].id);
+                    layout(&mut ui, &model);
+                }
+                let width = ui.scene.tabs[0].rect.w;
+                // Full-width tabs cannot grow to reach the pointer once the last one is gone.
+                let clicks = if width < TAB_WIDTH { 5 } else { count - first };
+                let mut now = Instant::now();
+                let (x, y) = ui.scene.tabs[first].close.center();
+                ui.pointer_moved(x, y, now);
+                for _ in 0..clicks {
+                    click_close(&mut ui, &mut model, now);
+                    // Faster than the slide.
+                    frames(&mut ui, &mut now, 5);
+                }
+                assert_eq!(model.tabs.len(), count - clicks);
+            }
+        }
+    }
+
+    #[test]
+    fn tabs_grow_again_when_the_pointer_leaves_the_title_bar() {
+        let (mut ui, mut model) = open(12);
+        let width = |ui: &Ui| ui.scene.tabs[0].rect.w;
+        let before = width(&ui);
+        let mut now = Instant::now();
+        let (x, y) = ui.scene.tabs[2].close.center();
+        ui.pointer_moved(x, y, now);
+        for _ in 0..3 {
+            click_close(&mut ui, &mut model, now);
+        }
+        frames(&mut ui, &mut now, 20);
+        assert_at_rest(&ui);
+        assert!((width(&ui) - before).abs() < 0.01);
+
+        // Moving along the tabs keeps them; leaving lets them slide to their usual size.
+        ui.pointer_moved(x + 300.0, y, now);
+        layout(&mut ui, &model);
+        assert!((width(&ui) - before).abs() < 0.01);
+        assert!(!ui.wants_layout());
+        ui.pointer_moved(x + 300.0, 500.0, now);
+        assert!(ui.wants_layout());
+        layout(&mut ui, &model);
+        assert!(!ui.wants_layout());
+        assert!(width(&ui) > before + 10.0);
+        assert!((shown(&ui).tabs[0].item.rect.w - before).abs() < 0.01);
+        frames(&mut ui, &mut now, 20);
+        assert_at_rest(&ui);
+
+        // So does a new tab.
+        let (x, y) = ui.scene.tabs[2].close.center();
+        ui.pointer_moved(x, y, now);
+        click_close(&mut ui, &mut model, now);
+        let held = width(&ui);
+        add_tab(&mut model);
+        add_tab(&mut model);
+        layout(&mut ui, &model);
+        assert!(ui.state.tab_hold.is_none() && width(&ui) < held);
+    }
+
+    #[test]
+    fn a_second_quick_click_after_the_last_tab_does_not_maximize() {
+        let (mut ui, mut model) = open(3);
+        let now = Instant::now();
+        let (x, y) = ui.scene.tabs[2].close.center();
+        ui.pointer_moved(x, y, now);
+        click_close(&mut ui, &mut model, now);
+        let toggle = |commands: Vec<UiCommand>| {
+            matches!(
+                commands[..],
+                [UiCommand::Window(WindowCommand::ToggleMaximize)]
+            )
+        };
+        assert!(!toggle(ui.pointer_down(2, false, &model, now)));
+        // A real double click there still does.
+        ui.pointer_down(1, false, &model, now);
+        assert!(toggle(ui.pointer_down(2, false, &model, now)));
+    }
+
     #[test]
     fn nothing_slides_with_reduced_motion() {
         let (mut ui, mut model) = open(3);
@@ -459,11 +633,54 @@ mod tests {
         assert!((0.1..0.9).contains(&amount(&ui, b.0, half)));
 
         // The close button belongs to its tab, so the tab stays highlighted.
-        let close = ui.scene.tabs[1].close.expect("close").center();
+        let close = ui.scene.tabs[1].close.center();
         let end = later + motion::HOVER;
         ui.pointer_moved(close.0, close.1, end);
         let end = end + motion::HOVER;
         assert!(amount(&ui, a.0, end) < 0.01 && amount(&ui, b.0, end) > 0.99);
         assert!(ui.hover_amount(Target::CloseTab(b.0), end) > 0.99);
+    }
+
+    #[test]
+    fn pointing_anywhere_on_a_tab_shows_its_close_button() {
+        // Sleeping tabs at full width, and tabs with only room for their icon.
+        for count in [4, 40] {
+            let (mut ui, mut model) = open(count);
+            if count == 4 {
+                let all = ui.scene.tabs.iter();
+                let mut amounts = all.map(|tab| ui.close_amount(tab, Instant::now()));
+                assert!(
+                    amounts.all(|amount| amount > 0.99),
+                    "awake tabs always have one"
+                );
+                for tab in &mut model.tabs[..count - 1] {
+                    tab.state = TabState::Hibernated;
+                    tab.url = "https://example.com".to_string();
+                }
+                layout(&mut ui, &model);
+            }
+            let mut now = Instant::now();
+            let shown = |ui: &Ui, now| -> Vec<bool> {
+                let tabs = ui.scene.tabs.iter();
+                tabs.map(|tab| ui.close_amount(tab, now) > 0.99).collect()
+            };
+            let only = |indices: &[usize]| -> Vec<bool> {
+                (0..count).map(|index| indices.contains(&index)).collect()
+            };
+            // The last tab is selected, and always has its close button.
+            let last = count - 1;
+            assert_eq!(shown(&ui, now), only(&[last]));
+
+            let index = count - 3;
+            let tab = ui.scene.tabs[index].clone();
+            for x in [tab.rect.x + 2.0, tab.rect.center().0, tab.close.center().0] {
+                ui.pointer_moved(x, tab.rect.y + 20.0, now);
+                now += motion::HOVER;
+                assert_eq!(shown(&ui, now), only(&[index, last]));
+            }
+            ui.pointer_moved(720.0, 600.0, now);
+            now += motion::HOVER;
+            assert_eq!(shown(&ui, now), only(&[last]));
+        }
     }
 }

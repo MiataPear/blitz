@@ -228,6 +228,8 @@ pub struct UiState {
     pub can_paste: bool,
     /// How far the tab strip has slid, so it only moves again when it has to.
     pub(crate) tab_scroll: f32,
+    /// Set while the mouse is closing tabs, so the next close button comes to the pointer.
+    pub(crate) tab_hold: Option<tabs::TabHold>,
 }
 
 impl Default for UiState {
@@ -265,6 +267,7 @@ impl Default for UiState {
             menu_anchor: Rect::default(),
             can_paste: true,
             tab_scroll: 0.0,
+            tab_hold: None,
         }
     }
 }
@@ -403,6 +406,7 @@ impl UiState {
 
 /// The Blitz chrome: state, layout, and input. Painting lives in `paint/`.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts about the focus, window and pointer.
 pub struct Ui {
     pub state: UiState,
     pub(crate) text: TextEngine,
@@ -449,6 +453,8 @@ pub struct Ui {
     pub(crate) window_focused: bool,
     selecting: bool,
     pointer: (f32, f32),
+    /// The last press was on a control, so the next one there does not make a double click.
+    pressed_control: bool,
     last_shared_metadata: Vec<(TabId, String, String)>,
 }
 
@@ -501,6 +507,7 @@ impl Ui {
             window_focused: true,
             selecting: false,
             pointer: (-1.0, -1.0),
+            pressed_control: false,
             last_shared_metadata: Vec::new(),
         }
     }
@@ -583,10 +590,11 @@ impl Ui {
             now,
         );
 
+        let let_go = self.let_go_of_tabs((width, height), model);
         let scene = Scene::build(width, height, model, &self.state, &mut self.text);
         let before = std::mem::replace(&mut self.scene, scene);
         self.state.tab_scroll = self.scene.tab_scroll;
-        self.slide_tabs(&before);
+        self.slide_tabs(&before, let_go);
         self.fill_star(model, now);
         if let Some(ContextMenu::Field(field)) = self.context_menu()
             && self
@@ -941,6 +949,14 @@ impl Ui {
         changed
     }
 
+    /// Whether the pointer has just let go of the tabs it was closing, so that they need a new
+    /// layout to get their usual size back.
+    #[must_use]
+    pub fn wants_layout(&self) -> bool {
+        let (x, y) = self.pointer;
+        self.state.tab_hold.is_some() && !self.scene.title_bar.contains(x, y)
+    }
+
     pub fn pointer_left(&mut self) {
         self.pointer = (-1.0, -1.0);
         self.hovered = None;
@@ -967,6 +983,7 @@ impl Ui {
         let (x, y) = self.pointer;
         let region = self.scene.hit(x, y).cloned();
         let target = region.as_ref().filter(|r| r.enabled).and_then(|r| r.target);
+        let after_control = std::mem::replace(&mut self.pressed_control, region.is_some());
 
         // A press outside an open popover closes it. Its own button toggles it in `activate`.
         let inside = self
@@ -1003,7 +1020,7 @@ impl Ui {
         if region.is_none() {
             self.blur();
             if self.scene.title_bar.contains(x, y) {
-                return vec![UiCommand::Window(if clicks == 2 {
+                return vec![UiCommand::Window(if clicks == 2 && !after_control {
                     WindowCommand::ToggleMaximize
                 } else {
                     WindowCommand::Drag
@@ -1032,7 +1049,12 @@ impl Ui {
         self.release(now);
         match pressed {
             Some(Target::Tab(_)) | None => Vec::new(),
-            Some(target) if self.hit(x, y) == Some(target) => self.activate(target, model, now),
+            Some(target) if self.hit(x, y) == Some(target) => {
+                if let Target::CloseTab(id) = target {
+                    self.hold_tabs(id);
+                }
+                self.activate(target, model, now)
+            }
             Some(_) => Vec::new(),
         }
     }
@@ -1042,7 +1064,10 @@ impl Ui {
         let open = |url: &str| open_tab(url, None, false);
         self.close_context_menu(Instant::now());
         let command = match self.hovered {
-            Some(Target::Tab(id) | Target::CloseTab(id)) => Some(BrowserCommand::CloseTab(id)),
+            Some(Target::Tab(id) | Target::CloseTab(id)) => {
+                self.hold_tabs(id);
+                Some(BrowserCommand::CloseTab(id))
+            }
             Some(Target::Shortcut(i)) => SHORTCUTS.get(i).map(|s| open(s.url)),
             Some(Target::Bookmark(i)) => model.bar_bookmarks().nth(i).map(|b| open(&b.url)),
             Some(Target::Row(i)) => match self.row_action(i) {

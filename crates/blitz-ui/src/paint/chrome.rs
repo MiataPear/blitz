@@ -80,9 +80,7 @@ impl<R: Renderer> Painter<'_, R> {
                 self.text(&tab.title, LABEL, color, x, y);
                 self.canvas.restore();
             }
-            if let Some(close) = tab.close {
-                self.tab_close(tab, close, view.opacity);
-            }
+            self.tab_close(tab, view.opacity);
             self.canvas.restore();
         }
         self.canvas.restore();
@@ -107,18 +105,19 @@ impl<R: Renderer> Painter<'_, R> {
         self.window_buttons();
     }
 
-    /// The close button. On a sleeping tab it is a moon until the pointer or keyboard gets to it.
-    fn tab_close(&mut self, tab: &TabItem, close: Rect, opacity: f32) {
-        let target = Target::CloseTab(tab.id);
-        let (cx, cy) = (close.x + 18.0, tab.rect.y + 20.5);
-        let pointed = self.ui.hover_amount(target, self.now);
+    /// The close button. On a sleeping tab a moon stands here until the button shows.
+    fn tab_close(&mut self, tab: &TabItem, opacity: f32) {
+        // Without an icon, the button stands in the middle of the tab.
+        let place = tab.icon_x.map_or(tab.rect, |_| tab.close);
+        let (cx, cy) = (place.center().0, tab.rect.y + 20.5);
+        let pointed = self.ui.hover_amount(Target::CloseTab(tab.id), self.now);
         if pointed > 0.0 {
-            let circle = Rect::centered(cx, cy, 22.0, 22.0);
-            self.rounded(circle, 9.0, with_alpha(theme::STROKE_ADDRESS, pointed));
+            let size = tab.close.w.min(22.0);
+            let circle = Rect::centered(cx, cy, size, size);
+            let color = with_alpha(theme::STROKE_ADDRESS, pointed);
+            self.rounded(circle, size * 0.41, color);
         }
-        let focused = self.ui.focus_visible && self.ui.focus == Some(target);
-        let awake = tab.narrow || !tab.sleeping || focused;
-        let cross = if awake { 1.0 } else { pointed };
+        let cross = self.ui.close_amount(tab, self.now);
         // The one arriving grows to full size while the one leaving shrinks.
         let size = |shown: f32| {
             if self.ui.state.reduced_motion {
@@ -128,7 +127,7 @@ impl<R: Renderer> Painter<'_, R> {
             }
         };
         let (moon_size, cross_size) = (size(1.0 - cross), size(cross));
-        if cross < 1.0 {
+        if cross < 1.0 && tab.sleeping && !tab.narrow {
             self.scaled((cx, cy), moon_size, |p| {
                 p.canvas.set_global_alpha(opacity * (1.0 - cross));
                 p.icon(Icon::Moon, Rect::centered(cx, cy - 0.5, 16.0, 16.0), None);
@@ -160,6 +159,14 @@ impl<R: Renderer> Painter<'_, R> {
 
         // Shared with Bolt's white sparkle badge.
         let badge = icon_rect.child(8.0, 7.0, 14.0, 14.0);
+        // On the smallest tabs the badges make room for the close button.
+        let covered = if tab.close.x < badge.right() {
+            self.ui.close_amount(tab, self.now)
+        } else {
+            0.0
+        };
+        self.canvas.save();
+        self.canvas.set_global_alpha(opacity * (1.0 - covered));
         if tab.shared_with_ai {
             let icon = if tab.selected {
                 Icon::SharedBadgeSelected
@@ -175,6 +182,7 @@ impl<R: Renderer> Painter<'_, R> {
             self.circle(cx, cy, 7.0, theme::SURFACE_TABS);
             self.icon(Icon::Moon, badge.child(1.5, 1.5, 11.0, 11.0), None);
         }
+        self.canvas.restore();
     }
 
     fn window_buttons(&mut self) {

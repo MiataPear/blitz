@@ -679,7 +679,27 @@ impl App {
         }
 
         self.update_cursor();
-        if changed && let Some(shell) = &self.shell {
+        if self.ui.wants_layout() {
+            self.refresh();
+        } else if changed && let Some(shell) = &self.shell {
+            shell.window.request_redraw();
+        }
+    }
+
+    fn pointer_left(&mut self) {
+        self.ui.pointer_left();
+        if self.pointer_in_page {
+            self.pointer_in_page = false;
+            #[cfg(feature = "servo-backend")]
+            self.backend.send_page_input(
+                blitz_runtime::blitz_engine::servo::InputEvent::MouseLeftViewport(
+                    blitz_runtime::blitz_engine::servo::MouseLeftViewportEvent::default(),
+                ),
+            );
+        }
+        if self.ui.wants_layout() {
+            self.refresh();
+        } else if let Some(shell) = &self.shell {
             shell.window.request_redraw();
         }
     }
@@ -1168,21 +1188,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position),
-            WindowEvent::CursorLeft { .. } => {
-                self.ui.pointer_left();
-                if self.pointer_in_page {
-                    self.pointer_in_page = false;
-                    #[cfg(feature = "servo-backend")]
-                    self.backend.send_page_input(
-                        blitz_runtime::blitz_engine::servo::InputEvent::MouseLeftViewport(
-                            blitz_runtime::blitz_engine::servo::MouseLeftViewportEvent::default(),
-                        ),
-                    );
-                }
-                if let Some(shell) = &self.shell {
-                    shell.window.request_redraw();
-                }
-            }
+            WindowEvent::CursorLeft { .. } => self.pointer_left(),
             WindowEvent::MouseWheel { delta, .. } => {
                 // Scrolling down reports a negative distance.
                 let distance = match delta {
