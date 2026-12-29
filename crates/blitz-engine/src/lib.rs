@@ -1,6 +1,7 @@
 //! Browser rendering engine abstraction isolating Blitz from Servo + SpiderMonkey internals.
 
 pub mod dns;
+pub mod page;
 pub mod servo_backend;
 
 use std::collections::HashMap;

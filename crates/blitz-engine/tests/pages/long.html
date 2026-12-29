@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Ten thousand links</title>
+  </head>
+  <body>
+    <script>
+      const links = [];
+      for (let i = 1; i <= 10000; i++) links.push(`<li><a href="/item/${i}">Item ${i}</a></li>`);
+      document.body.insertAdjacentHTML("beforeend", `<ul>${links.join("")}</ul>`);
+    </script>
+  </body>
+</html>

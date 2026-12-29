@@ -867,6 +867,7 @@ dependencies = [
  "dpi",
  "euclid",
  "rustls",
+ "serde_json",
  "servo",
  "thiserror 2.0.27",
  "url",

@@ -38,24 +38,30 @@ mod live {
     use std::fmt;
     use std::rc::Rc;
     use std::sync::Once;
+    use std::time::{Duration, Instant};
 
     use blitz_core::TabId;
+    use blitz_core::page::{PageAnswer, PageFailure, PageNews, PageRequest, RequestId};
     use euclid::Scale;
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
+    use serde_json::json;
     use servo::{
-        ClipboardDelegate, CreateNewWebViewRequest, Cursor, EventLoopWaker, InputEvent, LoadStatus,
-        OffscreenRenderingContext, Opts, Preferences, RenderingContext, Servo, ServoBuilder,
-        WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+        ClipboardDelegate, CreateNewWebViewRequest, Cursor, EventLoopWaker, InputEvent, JSValue,
+        JavaScriptEvaluationError, LoadStatus, OffscreenRenderingContext, Opts, Preferences,
+        RenderingContext, Servo, ServoBuilder, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
     };
     use url::Url;
 
     use crate::{
         DnsResolver, EngineConfig, EngineError, EngineEvent, IsolationMode, PageCursor,
-        ViewportRect, WebEngine,
+        ViewportRect, WebEngine, page,
     };
 
     /// The web's default canvas. Pages that set no background count on white behind their black text.
     const PAGE_CANVAS_RGBA: [f64; 4] = [1.0, 1.0, 1.0, 1.0];
+
+    /// How long a page can take over a request before it counts as not ready.
+    const PAGE_PATIENCE: Duration = Duration::from_secs(15);
 
     static RUSTLS_INIT: Once = Once::new();
 
@@ -64,6 +70,13 @@ mod live {
         RUSTLS_INIT.call_once(|| {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         });
+    }
+
+    /// A page request that has no answer yet.
+    struct Waiting {
+        tab: TabId,
+        request: RequestId,
+        since: Instant,
     }
 
     struct SharedState {
@@ -75,6 +88,8 @@ mod live {
         animating_views: RefCell<HashMap<WebViewId, bool>>,
         /// Opened by pages, and not in a tab yet. Dropping one closes it.
         unadopted: RefCell<VecDeque<WebView>>,
+        /// Servo drops a script's answer when its page goes away, so requests are kept here too.
+        waiting: RefCell<Vec<Waiting>>,
     }
 
     impl SharedState {
@@ -87,6 +102,7 @@ mod live {
                 active_cursor: Cell::new(PageCursor::Default),
                 animating_views: RefCell::new(HashMap::new()),
                 unadopted: RefCell::new(VecDeque::new()),
+                waiting: RefCell::new(Vec::new()),
             }
         }
 
@@ -96,6 +112,34 @@ mod live {
 
         fn push(&self, event: EngineEvent) {
             self.events.borrow_mut().push(event);
+        }
+
+        /// Answer a page request, unless it has been answered already.
+        fn answer(&self, request: RequestId, answer: PageAnswer) {
+            let mut waiting = self.waiting.borrow_mut();
+            let Some(at) = waiting.iter().position(|one| one.request == request) else {
+                return;
+            };
+            let Waiting { tab, .. } = waiting.remove(at);
+            self.push(EngineEvent::Page(PageNews::Answer {
+                tab,
+                request,
+                answer,
+            }));
+        }
+
+        /// Fail the page requests that `lost` picks.
+        fn give_up(&self, why: &PageFailure, lost: impl Fn(&Waiting) -> bool) {
+            let requests: Vec<RequestId> = self
+                .waiting
+                .borrow()
+                .iter()
+                .filter(|one| lost(one))
+                .map(|one| one.request)
+                .collect();
+            for request in requests {
+                self.answer(request, PageAnswer::Failed(why.clone()));
+            }
         }
     }
 
@@ -157,6 +201,11 @@ mod live {
 
         fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
             if let Some(tab_id) = self.shared.tab_for(&webview) {
+                if status == LoadStatus::Started {
+                    // A new page is in place, and the old one may never answer.
+                    self.shared
+                        .give_up(&PageFailure::NotReady, |one| one.tab == tab_id);
+                }
                 let loading = matches!(status, LoadStatus::Started | LoadStatus::HeadParsed);
                 self.shared
                     .push(EngineEvent::LoadStatusChanged { tab_id, loading });
@@ -216,7 +265,9 @@ mod live {
     pub struct ServoEngine {
         config: EngineConfig,
         servo: Servo,
-        rendering_context: Rc<OffscreenRenderingContext>,
+        rendering_context: Rc<dyn RenderingContext>,
+        /// The same context when it can be blitted into a window; `None` without a window.
+        offscreen: Option<Rc<OffscreenRenderingContext>>,
         delegate: Rc<BlitzWebViewDelegate>,
         clipboard_delegate: Option<Rc<dyn ClipboardDelegate>>,
         shared: Rc<SharedState>,
@@ -247,6 +298,30 @@ mod live {
             scale_factor: f32,
             on_frame_ready: Rc<dyn Fn()>,
         ) -> Self {
+            let context = Rc::clone(&rendering_context) as Rc<dyn RenderingContext>;
+            Self {
+                offscreen: Some(rendering_context),
+                ..Self::start(config, context, waker, scale_factor, on_frame_ready)
+            }
+        }
+
+        /// A [`ServoEngine`] without a window, for tests that need real pages.
+        #[must_use]
+        pub fn headless(
+            config: EngineConfig,
+            context: Rc<dyn RenderingContext>,
+            waker: Box<dyn EventLoopWaker>,
+        ) -> Self {
+            Self::start(config, context, waker, 1.0, Rc::new(|| {}))
+        }
+
+        fn start(
+            config: EngineConfig,
+            rendering_context: Rc<dyn RenderingContext>,
+            waker: Box<dyn EventLoopWaker>,
+            scale_factor: f32,
+            on_frame_ready: Rc<dyn Fn()>,
+        ) -> Self {
             ensure_crypto_provider();
             let _ = rendering_context.make_current();
 
@@ -268,6 +343,7 @@ mod live {
                 config,
                 servo,
                 rendering_context,
+                offscreen: None,
                 delegate,
                 clipboard_delegate: None,
                 shared,
@@ -310,8 +386,11 @@ mod live {
             if width <= 0 || height <= 0 {
                 return;
             }
-            if let Some(render_cb) = self.rendering_context.render_to_parent_callback() {
-                let gl = self.rendering_context.glow_gl_api();
+            let Some(offscreen) = &self.offscreen else {
+                return;
+            };
+            if let Some(render_cb) = offscreen.render_to_parent_callback() {
+                let gl = offscreen.glow_gl_api();
                 let rect = EuclidRect::new(Point2D::new(x, y), Size2D::new(width, height));
                 render_cb(&gl, rect);
             }
@@ -351,13 +430,11 @@ mod live {
                 self.resize_surface(vp);
             }
             if !self.views.contains_key(&tab_id) {
-                let mut builder = WebViewBuilder::new(
-                    &self.servo,
-                    Rc::clone(&self.rendering_context) as Rc<dyn RenderingContext>,
-                )
-                .url(url)
-                .hidpi_scale_factor(Scale::new(self.scale_factor))
-                .delegate(Rc::clone(&self.delegate) as Rc<dyn WebViewDelegate>);
+                let mut builder =
+                    WebViewBuilder::new(&self.servo, Rc::clone(&self.rendering_context))
+                        .url(url)
+                        .hidpi_scale_factor(Scale::new(self.scale_factor))
+                        .delegate(Rc::clone(&self.delegate) as Rc<dyn WebViewDelegate>);
                 if let Some(clipboard) = &self.clipboard_delegate {
                     builder = builder.clipboard_delegate(Rc::clone(clipboard));
                 }
@@ -492,6 +569,8 @@ mod live {
                     .remove(&webview.id());
                 drop(webview);
             }
+            self.shared
+                .give_up(&PageFailure::Asleep, |one| one.tab == tab_id);
         }
 
         fn stop(&mut self, tab_id: TabId) {
@@ -510,6 +589,39 @@ mod live {
                 .insert(webview.id(), tab_id);
             self.views.insert(tab_id, webview);
             let _ = self.resize(tab_id, viewport);
+        }
+
+        fn page_request(&mut self, tab: TabId, request: RequestId, what: PageRequest) {
+            self.shared.waiting.borrow_mut().push(Waiting {
+                tab,
+                request,
+                since: Instant::now(),
+            });
+            let Some(webview) = self.views.get(&tab) else {
+                self.shared
+                    .answer(request, PageAnswer::Failed(PageFailure::Asleep));
+                return;
+            };
+            let fresh = page::fresh_document();
+            let (call, argument) = match &what {
+                PageRequest::Read { from } => ("read", json!({ "fresh": fresh, "from": from })),
+                PageRequest::Find(text) => ("find", json!({ "fresh": fresh, "text": text })),
+                PageRequest::Locate(at) => (
+                    "locate",
+                    json!({ "document": at.document, "number": at.number }),
+                ),
+                PageRequest::Act { .. } | PageRequest::ScrollPage { .. } => {
+                    self.shared
+                        .answer(request, PageAnswer::Failed(PageFailure::Broken));
+                    return;
+                }
+            };
+            // Servo's evaluator is borrowed while this runs, so it must not evaluate anything.
+            let shared = Rc::clone(&self.shared);
+            webview.evaluate_javascript(page::script(call, &argument), move |result| {
+                let answer = page_answer(&what, result).unwrap_or_else(PageAnswer::Failed);
+                shared.answer(request, answer);
+            });
         }
 
         fn set_active_tab(&mut self, tab_id: Option<TabId>) {
@@ -547,6 +659,9 @@ mod live {
 
         fn spin_event_loop(&mut self) {
             self.servo.spin_event_loop();
+            self.shared.give_up(&PageFailure::NotReady, |one| {
+                one.since.elapsed() >= PAGE_PATIENCE
+            });
         }
 
         fn reclaim_memory(&mut self) {
@@ -574,6 +689,37 @@ mod live {
                     webview.set_focused(false);
                 }
             }
+        }
+    }
+
+    /// Check what the page script returned for `what`.
+    fn page_answer(
+        what: &PageRequest,
+        result: Result<JSValue, JavaScriptEvaluationError>,
+    ) -> Result<PageAnswer, PageFailure> {
+        let raw = match result {
+            Ok(JSValue::String(raw)) => raw,
+            Err(
+                JavaScriptEvaluationError::WebViewNotReady
+                | JavaScriptEvaluationError::DocumentNotFound
+                | JavaScriptEvaluationError::InternalError,
+            ) => return Err(PageFailure::NotReady),
+            _ => return Err(PageFailure::Broken),
+        };
+        let value = page::answer(&raw)?;
+        match what {
+            PageRequest::Read { .. } => page::reading(&value).map(PageAnswer::Read),
+            PageRequest::Find(_) => page::found(&value).map(PageAnswer::Found),
+            PageRequest::Locate(at) => {
+                let (seen, rect) = page::located(&value)?;
+                // A page could answer with another item than the one asked for.
+                if seen.item.at == *at {
+                    Ok(PageAnswer::Located { seen, rect })
+                } else {
+                    Err(PageFailure::Broken)
+                }
+            }
+            PageRequest::Act { .. } | PageRequest::ScrollPage { .. } => Err(PageFailure::Broken),
         }
     }
 

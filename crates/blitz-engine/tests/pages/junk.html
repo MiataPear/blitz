@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Junk</title>
+  </head>
+  <body>
+    <button>Fine</button>
+    <script>
+      const junk = {
+        stringify: () => JSON.stringify === junk.stringify && "[".repeat(100000),
+        registry: () =>
+          Object.defineProperty(window, Symbol.for("blitz.page"), {
+            value: { page: document, document: -1, last: "x", numbers: 3, items: [[1, 2]] },
+          }),
+      };
+      const which = new URLSearchParams(location.search).get("junk");
+      if (which === "stringify") JSON.stringify = junk.stringify;
+      if (which === "object") JSON.stringify = () => window;
+      if (which === "registry") junk.registry();
+      if (which === "map") Array.prototype.map = () => { throw "no"; };
+      if (which === "toJSON") Array.prototype.toJSON = Object.prototype.toJSON = () => "spoiled";
+    </script>
+  </body>
+</html>

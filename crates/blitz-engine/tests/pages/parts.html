@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Odd parts</title>
+  </head>
+  <body>
+    <p hidden>Hidden words <a href="/hidden">Hidden link</a></p>
+    <p style="visibility: hidden">Unseen words</p>
+    <details><summary>More</summary>Folded words</details>
+    <form>
+      <input name="id" aria-label="Clobbers id" />
+      <input name="firstChild" aria-label="Clobbers a child" value="plain" />
+      <input name="cardNumber" value="4111111111111111" />
+      <label>One-time PIN <input value="998877" /></label>
+      <input autocomplete="cc-exp" aria-label="Expiry" value="12/34" />
+      <div role="textbox" contenteditable aria-label="Passcode">open sesame</div>
+      <input name="shipping" value="fast" />
+    </form>
+    <form role="search"><input name="words" aria-label="Words" /><button>Go</button></form>
+    <form method="post"><input type="search" aria-label="Not a search" /></form>
+    <button><img alt="Close" src="data:," width="10" height="10" /></button>
+    <p>Two <b>part</b> phrase</p>
+    <div id="host"><span>Slotted words</span></div>
+    <iframe id="inner" srcdoc="<p>Framed words</p><button>Framed button</button>"></iframe>
+    <iframe id="other"></iframe>
+    <div style="height: 3000px"></div>
+    <a href="/end?a=1#b">Far down</a>
+    <script>
+      document
+        .getElementById("host")
+        .attachShadow({ mode: "open" }).innerHTML = "<button>Shadow button</button><slot></slot>";
+      document.getElementById("other").src = new URLSearchParams(location.search).get("other");
+    </script>
+  </body>
+</html>

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Send a parcel</title>
+  </head>
+  <body>
+    <h1>Where should it go?</h1>
+    <p>We only ship to three countries.</p>
+    <form method="post" action="/sent">
+      <label for="name">Name</label>
+      <input id="name" name="name" />
+      <label>Password <input type="password" name="password" value="hunter2" /></label>
+      <label for="country">Country</label>
+      <select id="country" name="country">
+        <option>France</option>
+        <option>Japan</option>
+        <option>Peru</option>
+      </select>
+      <button>Send</button>
+    </form>
+    <p>Parcels arrive within a week.</p>
+  </body>
+</html>

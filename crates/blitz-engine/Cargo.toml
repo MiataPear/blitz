@@ -19,6 +19,11 @@ blitz-core.workspace = true
 dpi = { workspace = true, optional = true }
 euclid = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+serde_json.workspace = true
 servo = { workspace = true, optional = true }
 thiserror.workspace = true
 url = { workspace = true, optional = true }
+
+[[test]]
+name = "servo_page"
+required-features = ["servo-backend"]
