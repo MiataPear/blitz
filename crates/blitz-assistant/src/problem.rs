@@ -13,6 +13,19 @@ const TOO_LONG: [&str; 4] = [
     "too long",
 ];
 
+/// How servers say that the model made a call they couldn't use.
+const BAD_CALL: [&str; 6] = [
+    "failed_generation",
+    "tool_use_failed",
+    "invalid tool call",
+    "failed to call a function",
+    "failed to parse tool call",
+    "tool call validation failed",
+];
+
+/// What the key is replaced with wherever a server repeats it.
+pub(crate) const MASK: &str = "•••";
+
 /// Why a request failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
@@ -150,12 +163,13 @@ impl Problem {
     }
 }
 
-/// Whether an error answer may mean that the server can't use tools.
+/// Whether an error answer may mean that the server can't use tools. One badly made call doesn't.
 pub(crate) fn refuses_tools(status: u16, body: &str) -> bool {
     let too_long = Problem::from_answer(status, body, None) == Problem::TooLong;
     let body = body.to_ascii_lowercase();
     matches!(status, 400 | 404 | 422 | 501)
         && !too_long
+        && !BAD_CALL.iter().any(|part| body.contains(part))
         && (body.contains("tool") || body.contains("function"))
 }
 
@@ -175,7 +189,7 @@ pub(crate) fn server_words(body: &str) -> Option<String> {
 pub(crate) fn tidy(words: &str, key: Option<&str>) -> String {
     let mut words = words.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some(key) = key {
-        words = words.replace(key, "•••");
+        words = words.replace(key, MASK);
     }
     if words.chars().count() > MAX_WORDS {
         words = words.chars().take(MAX_WORDS).collect::<String>() + "…";
@@ -222,6 +236,15 @@ mod tests {
         assert!(!refuses_tools(401, body));
         assert!(!refuses_tools(500, body));
         assert!(!refuses_tools(400, r#"{"error":"model not found"}"#));
+        // A call the model got wrong says nothing about what the server can do.
+        for body in [
+            r#"{"error":{"message":"Invalid tool call generated","failed_generation":"{"}}"#,
+            r#"{"error":{"message":"Failed to call a function.","code":"tool_use_failed"}}"#,
+            r#"{"error":"tool call validation failed: parameters did not match"}"#,
+            r#"{"error":"Invalid tool call generated"}"#,
+        ] {
+            assert!(!refuses_tools(400, body), "{body}");
+        }
         // A chat that is too long counts the tools too.
         let long = r#"{"error":"maximum context length is 8, you sent 9 in the functions"}"#;
         assert!(!refuses_tools(400, long));

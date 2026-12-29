@@ -147,7 +147,7 @@ impl Connection {
             answer => answer.map_err(|failed| failed.problem)?,
         };
         match answer {
-            Answer::Whole(body) => read_whole(&body, tools, on_text),
+            Answer::Whole(body) => read_whole(&body, self.key(), tools, on_text),
             Answer::Events(events) => read_events(events, self.key(), tools, on_text),
         }
     }
@@ -158,7 +158,7 @@ impl Connection {
         let hello = [json!({"role": "user", "content": "Hi"})];
         let answer = self.ask(agent, &hello, &[]);
         match answer.map_err(|failed| failed.problem)? {
-            Answer::Whole(body) => match read_whole(&body, false, &mut |_| {}) {
+            Answer::Whole(body) => match read_whole(&body, self.key(), false, &mut |_| {}) {
                 Ok(_) | Err(Problem::Empty) => Ok(()),
                 Err(problem) => Err(problem),
             },

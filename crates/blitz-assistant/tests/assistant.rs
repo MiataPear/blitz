@@ -1,7 +1,7 @@
 //! Talks to a stand-in server on this PC, so no key or model is needed.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -85,7 +85,10 @@ impl Request {
     /// Whether the other side hung up within a moment.
     fn hung_up(&mut self) -> bool {
         self.stream.set_read_timeout(Some(WAIT)).expect("timeout");
-        !matches!(self.stream.read(&mut [0; 16]), Ok(1..))
+        match self.stream.read(&mut [0; 16]) {
+            Ok(read) => read == 0,
+            Err(error) => !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        }
     }
 
     fn messages(&self) -> Vec<(String, String)> {
@@ -693,7 +696,8 @@ fn hanging_up_ends_only_that_line() {
     let mut chat = server.next();
     let (gone, kept) = (line(&mut bolt, "a"), line(&mut bolt, "b"));
     let [mut a, mut b] = server.about(["a", "b"]);
-    a.reply("too late");
+    a.start_events();
+    a.say("half an answer");
     bolt.assistant.hang_up(gone);
     assert!(a.hung_up());
     bolt.assistant.hang_up(gone);
@@ -983,4 +987,126 @@ fn closing_words_that_fail_keep_the_record_and_are_asked_for_again() {
         turn_texts(&bolt),
         ["Weigh the parcel", "✓ Weighed it\n\nDone."]
     );
+}
+
+#[test]
+fn the_key_never_shows_in_a_tool_call() {
+    let server = Server::start();
+    let mut bolt = Bolt::connected(&server, &Store::default());
+    let (front, back) = KEY.split_at(4);
+    let masked = |id: &str| ToolCall {
+        id: id.to_string(),
+        name: "•••".to_string(),
+        arguments: r#"{"q":"•••"}"#.to_string(),
+    };
+    let check = |event: Event, line: Line, id: &str| {
+        assert!(!format!("{event:?}").contains(KEY), "the key was printed");
+        let reply = Reply {
+            text: String::new(),
+            calls: vec![masked(id)],
+        };
+        assert_eq!(event, Event::Replied { line, reply });
+    };
+
+    let streamed = line(&mut bolt, "a");
+    let mut request = server.next();
+    request.start_events();
+    request.call(&[("one", KEY, &format!(r#"{{"q":"{front}"#))]);
+    let function = json!({"arguments": format!(r#"{back}"}}"#)});
+    let chunk =
+        json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": function}]}}]});
+    let _ = write!(request.stream, "data: {chunk}\n\n");
+    request.done();
+    check(bolt.event(), streamed, "one");
+
+    let whole = line(&mut bolt, "b");
+    let function = json!({"name": KEY, "arguments": format!(r#"{{"q":"{KEY}"}}"#)});
+    let call = json!({"id": KEY, "function": function});
+    let body = json!({"choices": [{"message": {"tool_calls": [call]}}]});
+    server
+        .next()
+        .answer("200 OK", "application/json", &body.to_string());
+    check(bolt.event(), whole, "•••");
+}
+
+#[test]
+fn a_badly_generated_call_leaves_tools_on() {
+    let server = Server::start();
+    let mut bolt = Bolt::connected(&server, &Store::default());
+    let failed = line(&mut bolt, "a");
+    let body = r#"{"error":{"message":"Failed to call a function.","code":"tool_use_failed","failed_generation":"<f>"}}"#;
+    server
+        .next()
+        .answer("400 Bad Request", "application/json", body);
+    // Were it asked again without tools, this would answer it.
+    if let Ok(mut again) = server.requests.recv_timeout(Duration::from_millis(300)) {
+        again.reply("without tools");
+    }
+    let problem = Problem::Refused("Failed to call a function.".to_string());
+    assert_eq!(
+        bolt.event(),
+        Event::LineFailed {
+            line: failed,
+            problem
+        }
+    );
+    line(&mut bolt, "b");
+    assert!(server.next().offers_tools());
+}
+
+#[test]
+fn broken_arguments_are_not_sent_back() {
+    let server = Server::start();
+    for broken in [r#"{"job":"#, "[1]", "7"] {
+        let mut bolt = Bolt::connected(&server, &Store::default());
+        bolt.assistant.offer(tools());
+        bolt.assistant.ask("Weigh the parcel", &[]);
+        let mut request = server.next();
+        request.start_events();
+        request.call(&[("s", "start_task", broken)]);
+        request.done();
+        // The caller still sees what the model wrote, to explain the mistake.
+        assert!(matches!(bolt.event(), Event::Called(call) if call.arguments == broken));
+        bolt.assistant.answer_call("Not JSON.", "");
+        let mut request = server.next();
+        let messages = request.body["messages"].as_array().unwrap();
+        assert_eq!(messages[2..], after_call("", "s", "{}", "Not JSON."));
+        request.reply("Sorry.");
+        assert_eq!(bolt.event(), text("Sorry."));
+        assert_eq!(bolt.event(), Event::Finished);
+    }
+}
+
+#[test]
+fn a_reply_without_a_task_calls_its_first_tool() {
+    let server = Server::start();
+    let mut bolt = Bolt::connected(&server, &Store::default());
+    bolt.assistant.offer(tools());
+    bolt.assistant.ask("Weigh the parcel", &[]);
+    let mut request = server.next();
+    request.start_events();
+    request.call(&[("a", "weigh", "{}"), ("b", "measure", "{}")]);
+    request.done();
+    assert!(matches!(bolt.event(), Event::Called(call) if call.id == "a"));
+}
+
+#[test]
+fn a_late_key_from_the_old_server_stays_forgotten() {
+    let (server, other, store) = (Server::start(), Server::start(), Store::default());
+    let details = Bolt::connected(&server, &store).assistant.details();
+    let mut bolt = Bolt::new(&store);
+    assert!(bolt.assistant.resume(&details.expect("connected")));
+    bolt.assistant.ask("Hi", &[]);
+    let _asked = server.next();
+    // The key has been read by now, but the news of it is slow.
+    let late = bolt.news.recv_timeout(WAIT).expect("news");
+
+    bolt.assistant.connect(&other.address, "small", None, false);
+    other.list(ONE_MODEL);
+    other.next().reply("Hi");
+    assert!(matches!(bolt.event(), Event::Connected { .. }));
+    assert_eq!(bolt.assistant.receive(late), None);
+    assert!(!bolt.assistant.details().expect("connected").has_key);
+    bolt.assistant.ask("Hi", &[]);
+    assert_eq!(other.next().authorization, None);
 }

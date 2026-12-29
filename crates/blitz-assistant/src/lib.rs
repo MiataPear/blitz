@@ -521,7 +521,10 @@ impl Assistant {
         let Some((call, said)) = exchange.waiting.take() else {
             return;
         };
-        let function = json!({"name": call.name, "arguments": call.arguments});
+        // Some servers parse what they are sent back, so a broken call would fail every request.
+        let object = serde_json::from_str::<Value>(&call.arguments).is_ok_and(|v| v.is_object());
+        let arguments = if object { &call.arguments } else { "{}" };
+        let function = json!({"name": call.name, "arguments": arguments});
         let calls = json!([{"id": call.id, "type": "function", "function": function}]);
         exchange
             .messages

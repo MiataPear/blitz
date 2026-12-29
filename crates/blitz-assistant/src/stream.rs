@@ -5,7 +5,7 @@ use std::io::{BufRead, Read};
 use serde_json::Value;
 
 use crate::ToolCall;
-use crate::problem::{Problem, server_words, tidy};
+use crate::problem::{MASK, Problem, server_words, tidy};
 
 /// Longest event accepted, and longest reply kept.
 const MAX_EVENT: u64 = 1024 * 1024;
@@ -78,12 +78,12 @@ pub(crate) fn read_events(
     on_text: &mut dyn FnMut(&str),
 ) -> Result<Vec<ToolCall>, Problem> {
     let mut reply = Written::default();
-    let mut finished = false;
+    let (mut finished, mut cut) = (false, false);
     while reply.whole.len() <= MAX_REPLY {
         let value = match next_event(&mut from, key)? {
             Event::Chunk(value) => value,
-            Event::Done => return reply.finish(on_text),
-            Event::End if finished => return reply.finish(on_text),
+            Event::Done => return reply.finish(cut, key, on_text),
+            Event::End if finished => return reply.finish(cut, key, on_text),
             Event::End => return Err(Problem::CutOff),
         };
         let choice = &value["choices"][0];
@@ -91,33 +91,32 @@ pub(crate) fn read_events(
             reply.push(text, on_text);
         }
         if tools {
-            reply.calls.add(&choice["delta"]["tool_calls"])?;
+            reply.calls.add(&choice["delta"]["tool_calls"], false)?;
         }
         finished |= choice["finish_reason"].is_string();
+        cut |= choice["finish_reason"] == "length";
     }
-    // Too long to go on reading, so a call may be only half here.
-    if reply.calls.0.is_empty() {
-        reply.finish(on_text)
-    } else {
-        Err(Problem::CutOff)
-    }
+    // Too long to go on reading.
+    reply.finish(true, key, on_text)
 }
 
 /// Read a reply from a server that answers in one piece.
 pub(crate) fn read_whole(
     body: &str,
+    key: Option<&str>,
     tools: bool,
     on_text: &mut dyn FnMut(&str),
 ) -> Result<Vec<ToolCall>, Problem> {
     let value: Value = serde_json::from_str(body).map_err(|_| Problem::WrongAddress)?;
-    let message = value["choices"][0].get("message");
+    let choice = &value["choices"][0];
+    let message = choice.get("message");
     let message = message.ok_or(Problem::WrongAddress)?;
     let mut reply = Written::default();
     reply.push(message["content"].as_str().unwrap_or_default(), on_text);
     if tools {
-        reply.calls.add(&message["tool_calls"])?;
+        reply.calls.add(&message["tool_calls"], true)?;
     }
-    reply.finish(on_text)
+    reply.finish(choice["finish_reason"] == "length", key, on_text)
 }
 
 /// The tool calls of a reply, as far as they have arrived.
@@ -133,12 +132,17 @@ struct Partial {
 }
 
 impl Calls {
-    /// Take in a `tool_calls` list: pieces of calls in a stream, or whole ones.
-    fn add(&mut self, pieces: &Value) -> Result<(), Problem> {
+    /// Take in a `tool_calls` list: pieces of calls in a stream, or with `whole`, a call each.
+    fn add(&mut self, pieces: &Value, whole: bool) -> Result<(), Problem> {
         for piece in pieces.as_array().into_iter().flatten() {
             let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
             let (id, name) = (text(&piece["id"]), text(&piece["function"]["name"]));
-            let arguments = piece["function"]["arguments"].as_str().unwrap_or_default();
+            // Some servers send the arguments as JSON rather than as text holding it.
+            let arguments = match &piece["function"]["arguments"] {
+                Value::String(text) => text.clone(),
+                Value::Null => String::new(),
+                value => value.to_string(),
+            };
             if id.len() > MAX_LABEL || name.len() > MAX_LABEL {
                 return Err(Problem::CutOff);
             }
@@ -146,7 +150,12 @@ impl Calls {
                 continue;
             }
             let index = piece["index"].as_u64();
-            let at = match self.belongs(index, &id, &name) {
+            let started = if whole {
+                None
+            } else {
+                self.belongs(index, &id, &name)
+            };
+            let at = match started {
                 Some(at) => at,
                 None if self.0.len() < MAX_CALLS => {
                     self.0.push(Partial {
@@ -168,50 +177,109 @@ impl Calls {
             if call.name.is_empty() {
                 call.name = name;
             }
-            call.arguments.push_str(arguments);
+            call.arguments.push_str(&arguments);
         }
         Ok(())
     }
 
-    /// The call a piece goes on with, or `None` if it starts another.
+    /// The call a streamed piece goes on with, or `None` if it starts another.
     fn belongs(&self, index: Option<u64>, id: &str, name: &str) -> Option<usize> {
-        // A different id means a different call, even where a server numbers them all alike.
-        let may_be = |call: &Partial| id.is_empty() || call.id.is_empty() || call.id == id;
-        if index.is_some() {
-            let at = self.0.iter().rposition(|call| call.index == index)?;
-            return may_be(&self.0[at]).then_some(at);
-        }
-        // Without numbers, a new id or name starts a call, and anything else goes on the last.
-        if !id.is_empty() {
-            return self.0.iter().position(|call| call.id == id);
-        }
-        let last = self.0.len().checked_sub(1)?;
-        (name.is_empty() || self.0[last].name.is_empty()).then_some(last)
+        let last = self.0.len().checked_sub(1);
+        let at = if index.is_some() {
+            self.0.iter().rposition(|call| call.index == index)?
+        } else if name.is_empty() {
+            let same = |call: &Partial| !id.is_empty() && call.id == id;
+            self.0.iter().rposition(same).or(last)?
+        } else {
+            // Without numbers, a name starts a call unless the last one still needs it.
+            last.filter(|&at| self.0[at].name.is_empty())?
+        };
+        // Some servers number all calls alike, so a name with a new id starts another too.
+        let held = &self.0[at].id;
+        let other = !name.is_empty() && !id.is_empty() && !held.is_empty() && held != id;
+        (!other).then_some(at)
     }
 
-    /// The finished calls, each with an id of its own.
-    fn finish(self) -> Vec<ToolCall> {
+    /// The finished calls, each with an id of its own and none holding the key.
+    fn finish(self, key: Option<&str>) -> Vec<ToolCall> {
+        let masked = |text: String| match key {
+            Some(key) => text.replace(key, MASK),
+            None => text,
+        };
         let mut calls: Vec<ToolCall> = Vec::new();
         for call in self.0.into_iter().filter(|call| !call.name.is_empty()) {
             let taken = |id: &str| calls.iter().any(|call| call.id == id);
-            let mut id = call.id;
+            let mut id = masked(call.id);
             let mut number = calls.len();
             while id.is_empty() || taken(&id) {
                 number += 1;
                 id = format!("call_{number}");
             }
-            let mut arguments = call.arguments;
+            let mut arguments = match key {
+                Some(key) => mask_arguments(call.arguments, key),
+                None => call.arguments,
+            };
             if arguments.is_empty() {
                 arguments.push_str("{}");
             }
             calls.push(ToolCall {
                 id,
-                name: call.name,
+                name: masked(call.name),
                 arguments,
             });
         }
         calls
     }
+}
+
+/// Take the key out of a call's arguments, which stay JSON if they were.
+fn mask_arguments(arguments: String, key: &str) -> String {
+    // The key as it looks inside a JSON string.
+    let quoted = Value::from(key).to_string();
+    let escaped = &quoted[1..quoted.len() - 1];
+    let holds = |text: &str| text.contains(key) || text.contains(escaped);
+    let Ok(mut value) = serde_json::from_str::<Value>(&arguments) else {
+        return arguments.replace(key, MASK).replace(escaped, MASK);
+    };
+    // Looking inside finds the key however it was escaped.
+    if !mask_strings(&mut value, key) && !holds(&arguments) {
+        return arguments;
+    }
+    let written = value.to_string();
+    if holds(&written) {
+        // It is part of the JSON itself, a number for instance.
+        "{}".to_string()
+    } else {
+        written
+    }
+}
+
+/// Mask the key in every string of `value`, names included. Returns whether it was there.
+fn mask_strings(value: &mut Value, key: &str) -> bool {
+    let mut found = false;
+    match value {
+        Value::String(text) if text.contains(key) => {
+            *text = text.replace(key, MASK);
+            found = true;
+        }
+        Value::Array(items) => {
+            for item in items {
+                found |= mask_strings(item, key);
+            }
+        }
+        Value::Object(fields) => {
+            for (mut name, mut field) in std::mem::take(fields) {
+                found |= mask_strings(&mut field, key);
+                if name.contains(key) {
+                    name = name.replace(key, MASK);
+                    found = true;
+                }
+                fields.insert(name, field);
+            }
+        }
+        _ => {}
+    }
+    found
 }
 
 /// The reply so far, and how much of it has been passed on.
@@ -229,10 +297,19 @@ impl Written {
         self.pass_on(start, on_text);
     }
 
-    fn finish(mut self, on_text: &mut dyn FnMut(&str)) -> Result<Vec<ToolCall>, Problem> {
+    /// End the reply. `cut` says that it stopped short, so a call may be only half here.
+    fn finish(
+        mut self,
+        cut: bool,
+        key: Option<&str>,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Vec<ToolCall>, Problem> {
         let start = self.answer_start(true);
         self.pass_on(start, on_text);
-        let calls = self.calls.finish();
+        if cut && !self.calls.0.is_empty() {
+            return Err(Problem::CutOff);
+        }
+        let calls = self.calls.finish(key);
         if self.sent == 0 && calls.is_empty() {
             return Err(Problem::Empty);
         }
@@ -398,6 +475,23 @@ mod tests {
         );
         assert_eq!(read_with_tools(&(full + &long(1))).1, Err(Problem::CutOff));
 
+        // The limit is on all calls together, and holds for whole replies too.
+        let sized =
+            |length: usize| json!({"function": {"name": "look", "arguments": "a".repeat(length)}});
+        let two = |length| json!([sized(32 * 1024), sized(length)]);
+        let split = calls(&json!([{"index": 0, "function": sized(32 * 1024)["function"]}]))
+            + &calls(&json!([{"index": 1, "function": sized(32 * 1024 + 1)["function"]}]));
+        assert_eq!(read_with_tools(&split).1, Err(Problem::CutOff));
+        let read_two = |calls: &Value| {
+            let read = read_whole(&whole(calls, "tool_calls"), None, true, &mut |_| {});
+            read.map(|calls| calls.len())
+        };
+        assert_eq!(read_two(&two(32 * 1024)), Ok(2));
+        assert_eq!(read_two(&two(32 * 1024 + 1)), Err(Problem::CutOff));
+        let calls_of = |count| Value::Array(vec![sized(1); count]);
+        assert_eq!(read_two(&calls_of(16)), Ok(16));
+        assert_eq!(read_two(&calls_of(17)), Err(Problem::CutOff));
+
         let name = "n".repeat(257);
         let named = calls(&json!([{"index": 0, "function": {"name": name}}]));
         assert_eq!(read_with_tools(&named).1, Err(Problem::CutOff));
@@ -409,6 +503,138 @@ mod tests {
     fn says(text: &str) -> String {
         let chunk = serde_json::json!({"choices": [{"delta": {"content": text}}]});
         format!("data: {chunk}\n\n")
+    }
+
+    /// A whole reply making these calls, and why the server says it ended.
+    fn whole(calls: &Value, finish: &str) -> String {
+        let message = json!({"content": null, "tool_calls": calls});
+        json!({"choices": [{"message": message, "finish_reason": finish}]}).to_string()
+    }
+
+    fn arguments(call: &ToolCall) -> Value {
+        serde_json::from_str(&call.arguments).expect("still JSON")
+    }
+
+    #[test]
+    fn the_key_is_masked_in_calls() {
+        let piece = |id: &str, name: &str, arguments: &str| {
+            let function = json!({"name": name, "arguments": arguments});
+            calls(&json!([{"index": 0, "id": id, "function": function}]))
+        };
+        // Split across pieces, and written with an escape.
+        let events = [
+            piece("sk-1", "go_sk-1", "{\"a\":\"s"),
+            piece("", "", "k-1\",\"b\":[\"sk\\u002d1\"],\"sk-1\":2}"),
+        ];
+        let found = read_with_tools(&(events.concat() + CALLED))
+            .1
+            .expect("calls");
+        assert_eq!(
+            (found[0].id.as_str(), found[0].name.as_str()),
+            ("•••", "go_•••")
+        );
+        assert_eq!(
+            arguments(&found[0]),
+            json!({"a": "•••", "b": ["•••"], "•••": 2})
+        );
+        // Broken arguments are masked as they are written.
+        let broken = piece("a", "go", "{sk-1") + CALLED;
+        let found = read_with_tools(&broken).1.expect("calls");
+        assert_eq!(found[0].arguments, "{•••");
+        // A key with characters that JSON escapes.
+        let key = "a\"b\\c";
+        for sent in [json!({"k": key}).to_string(), format!("{{{}", json!(key))] {
+            let events = piece("a", "go", &sent) + CALLED;
+            let found = read_events(events.as_bytes(), Some(key), true, &mut |_| {});
+            let found = found.expect("calls").remove(0).arguments;
+            assert!(
+                found.contains("•••") && !found.contains("a\\\"b"),
+                "{found}"
+            );
+        }
+        // A key that is not inside a string can't be masked in place.
+        let events = piece("a", "go", "{\"n\":1234}") + CALLED;
+        let found = read_events(events.as_bytes(), Some("1234"), true, &mut |_| {});
+        assert_eq!(found.expect("calls")[0].arguments, "{}");
+        // Arguments without the key stay as they were written.
+        let events = piece("a", "go", "{ \"z\": 1, \"a\": 2 }") + CALLED;
+        let found = read_with_tools(&events).1.expect("calls");
+        assert_eq!(found[0].arguments, "{ \"z\": 1, \"a\": 2 }");
+    }
+
+    #[test]
+    fn arguments_sent_as_objects_are_kept() {
+        let sent = json!([{"id": "a", "function": {"name": "look", "arguments": {"n": 1}}}]);
+        let kept = Ok(vec![call("a", "look", "{\"n\":1}")]);
+        assert_eq!(read_with_tools(&(calls(&sent) + CALLED)).1, kept);
+        assert_eq!(
+            read_whole(&whole(&sent, "tool_calls"), None, true, &mut |_| {}),
+            kept
+        );
+        let big = json!([{"function": {"name": "look",
+            "arguments": {"n": "a".repeat(64 * 1024)}}}]);
+        assert_eq!(read_with_tools(&calls(&big)).1, Err(Problem::CutOff));
+    }
+
+    #[test]
+    fn calls_sharing_an_id_stay_apart() {
+        let one = |arguments: &str| json!({"id": "a", "function": {"name": "look", "arguments": arguments}});
+        let two = json!([one("{\"n\":1}"), one("{\"n\":2}")]);
+        let apart = Ok(vec![
+            call("a", "look", "{\"n\":1}"),
+            call("call_2", "look", "{\"n\":2}"),
+        ]);
+        assert_eq!(
+            read_whole(&whole(&two, "tool_calls"), None, true, &mut |_| {}),
+            apart
+        );
+        let events = calls(&json!([one("{\"n\":1}")])) + &calls(&json!([one("{\"n\":2}")]));
+        assert_eq!(read_with_tools(&(events + CALLED)).1, apart);
+        // An id repeated without a name goes on with its call.
+        let events = [
+            calls(&json!([one("{\"n\":")])),
+            calls(&json!([{"id": "b", "function": {"name": "wait"}}])),
+            calls(&json!([{"id": "a", "function": {"arguments": "1}"}}])),
+        ];
+        assert_eq!(
+            read_with_tools(&(events.concat() + CALLED)).1,
+            Ok(vec![
+                call("a", "look", "{\"n\":1}"),
+                call("b", "wait", "{}")
+            ])
+        );
+    }
+
+    #[test]
+    fn only_a_name_starts_another_call() {
+        for index in [json!(0), Value::Null] {
+            let events = [
+                calls(&json!([{"index": index, "id": "a",
+                    "function": {"name": "look", "arguments": "{\"n\":"}}])),
+                calls(&json!([{"index": index, "id": "b", "function": {"arguments": "1}"}}])),
+            ];
+            assert_eq!(
+                read_with_tools(&(events.concat() + CALLED)).1,
+                Ok(vec![call("a", "look", "{\"n\":1}")])
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_cut_short_yields_no_call() {
+        let named = json!([{"index": 0, "id": "a", "function": {"name": "look"}}]);
+        let length = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
+        for end in ["", "data: [DONE]\n"] {
+            let events = says("Hm") + &calls(&named) + length + end;
+            assert_eq!(read_with_tools(&events).1, Err(Problem::CutOff));
+        }
+        let body = whole(&named, "length");
+        assert_eq!(
+            read_whole(&body, None, true, &mut |_| {}),
+            Err(Problem::CutOff)
+        );
+        // Text that was cut short is still an answer.
+        assert_eq!(read(&(says("Half") + length)).1, Ok(()));
     }
 
     #[test]
@@ -460,10 +686,10 @@ mod tests {
     fn one_piece_answers_work_too() {
         let mut text = String::new();
         let body = r#"{"choices":[{"message":{"content":"Hi"}}]}"#;
-        let result = read_whole(body, true, &mut |part| text += part);
+        let result = read_whole(body, None, true, &mut |part| text += part);
         assert_eq!(result, Ok(Vec::new()));
         assert_eq!(text, "Hi");
-        let result = read_whole("{}", true, &mut |_| {});
+        let result = read_whole("{}", None, true, &mut |_| {});
         assert_eq!(result, Err(Problem::WrongAddress));
     }
 
@@ -474,7 +700,7 @@ mod tests {
             {"function": {"name": "wait", "arguments": "{}"}},
         ]}}]});
         assert_eq!(
-            read_whole(&body.to_string(), true, &mut |_| {}),
+            read_whole(&body.to_string(), None, true, &mut |_| {}),
             Ok(vec![
                 call("a", "look", "{\"n\":1}"),
                 call("call_2", "wait", "{}")
