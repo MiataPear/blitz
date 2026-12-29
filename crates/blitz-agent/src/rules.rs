@@ -3,7 +3,7 @@
 use blitz_core::page::{Item, ItemKind, PageAction, PageKey, Seen, Submits, plain_words};
 
 use crate::sites::{Site, site};
-use crate::words::{is_consequential, visible};
+use crate::words::{is_consequential, is_nameless, unpiled, visible};
 
 /// The longest name of an item on a card, in characters.
 const MAX_NAME: usize = 120;
@@ -34,6 +34,8 @@ pub enum Reason {
     Held,
     /// The page shows an "Are you sure?" pop-up with these words.
     PageAsks(String),
+    /// It has no name, or one of symbols, so nobody can tell what it does.
+    Unnamed,
     /// The agent has used up its replies.
     MoreReplies,
 }
@@ -53,9 +55,12 @@ enum Effect {
 /// only add a question.
 ///
 /// The first of these that applies is given: refusals, [`Reason::NewSite`], [`Reason::Submits`],
-/// [`Reason::Words`], [`Reason::SendsMessage`], [`Reason::AgentSaid`]. After an OK for a new
-/// site, add it to `known` and judge again, as the other reasons still count. After an OK for any
-/// other, act: the card has shown what the item is called and what its form holds.
+/// [`Reason::Words`], [`Reason::SendsMessage`], [`Reason::AgentSaid`], [`Reason::Unnamed`]. After an
+/// OK for a new site, add it to `known` and judge again, as the other reasons still count. After an
+/// OK for any other, act: the card has shown what the item is called and what its form holds.
+///
+/// That OK is not for where a form or a script then goes, which an [`Item`] doesn't say. It can be a
+/// new site, so a load that is held after the act needs [`on_address`] of its own.
 #[must_use]
 pub fn on_item(seen: &Seen, action: &PageAction, agent_says: bool, known: &[Site]) -> Verdict {
     let item = &seen.item;
@@ -75,17 +80,14 @@ pub fn on_item(seen: &Seen, action: &PageAction, agent_says: bool, known: &[Site
         if submits(item, action) {
             return Verdict::Ask(Reason::Submits);
         }
-        let option = match action {
-            PageAction::Choose(option) => Some(option),
-            _ => None,
+        // What a dropdown is called says nothing about the option.
+        let words = match action {
+            PageAction::Choose(option) => option,
+            _ => &item.name,
         };
-        if let Some(words) = option
-            .into_iter()
-            .chain([&item.name])
-            .find(|words| is_consequential(words))
-            // In a message box, that Enter sends it says more than what the box is called.
-            .filter(|_| effect == Effect::Uses || item.submits == Submits::Search)
-        {
+        // In a message box, that Enter sends it says more than what the box is called.
+        let counts = effect == Effect::Uses || item.submits == Submits::Search;
+        if counts && is_consequential(words) {
             return Verdict::Ask(Reason::Words(shown(words, MAX_NAME)));
         }
         if effect == Effect::Enters && item.submits == Submits::No {
@@ -95,7 +97,20 @@ pub fn on_item(seen: &Seen, action: &PageAction, agent_says: bool, known: &[Site
     if agent_says {
         return Verdict::Ask(Reason::AgentSaid);
     }
+    if effect == Effect::Uses && is_unknown(item) {
+        return Verdict::Ask(Reason::Unnamed);
+    }
     Verdict::Allow
+}
+
+/// Whether nothing says what using an item does.
+fn is_unknown(item: &Item) -> bool {
+    let could_do_anything = match item.kind {
+        ItemKind::Button | ItemKind::Other | ItemKind::Checkbox | ItemKind::Radio => true,
+        ItemKind::Link => item.destination.as_deref().is_none_or(is_script),
+        ItemKind::Field | ItemKind::Area | ItemKind::Dropdown => false,
+    };
+    could_do_anything && item.submits != Submits::Search && is_nameless(&item.name)
 }
 
 /// Judge going to an address. One that is empty, unreadable or misleading is refused.
@@ -112,10 +127,7 @@ pub fn on_address(url: &str, known: &[Site]) -> Verdict {
 
 /// Judge where a link leads. One that runs the page's own script is like a button.
 fn on_link(destination: &str, known: &[Site]) -> Verdict {
-    let is_script = destination
-        .split_once(':')
-        .is_some_and(|(scheme, _)| scheme.trim().eq_ignore_ascii_case("javascript"));
-    if is_script {
+    if is_script(destination) {
         return Verdict::Allow;
     }
     match on_address(destination, known) {
@@ -125,6 +137,13 @@ fn on_link(destination: &str, known: &[Site]) -> Verdict {
         ),
         other => other,
     }
+}
+
+fn is_script(destination: &str) -> bool {
+    const SCRIPT: &str = "javascript:";
+    destination
+        .get(..SCRIPT.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(SCRIPT))
 }
 
 fn refusal(item: &Item, action: &PageAction) -> Option<&'static str> {
@@ -147,6 +166,17 @@ fn refusal(item: &Item, action: &PageAction) -> Option<&'static str> {
         }
         PageAction::Type { .. } if !matches!(item.kind, ItemKind::Field | ItemKind::Area) => {
             Some("This isn't a field, so you can't type into it.")
+        }
+        // Apps take it as "delete this".
+        PageAction::Press(PageKey::Backspace)
+            if !matches!(item.kind, ItemKind::Field | ItemKind::Area) =>
+        {
+            Some("Backspace only works in a field.")
+        }
+        PageAction::Press(PageKey::Enter)
+            if matches!(item.kind, ItemKind::Checkbox | ItemKind::Radio) =>
+        {
+            Some("Enter doesn't work on this. Use click to switch it.")
         }
         // They pick another option, which nobody has looked at.
         PageAction::Press(PageKey::Up | PageKey::Down | PageKey::Left | PageKey::Right)
@@ -176,20 +206,19 @@ fn submits(item: &Item, action: &PageAction) -> bool {
     match item.kind {
         // Here `submits` is about Enter.
         ItemKind::Field | ItemKind::Area => is_enter && item.submits == Submits::Form,
-        // Enter can send the form these are in, and the page script doesn't say whether it does.
-        ItemKind::Checkbox | ItemKind::Radio => is_enter || item.submits == Submits::Form,
         _ => item.submits == Submits::Form,
     }
 }
 
 /// A page's or model's words as one line for a card: cut at `most` characters, and without anything
-/// that can't be seen or could rearrange what is around it.
+/// that can't be seen, or could rearrange or cover what is around it. Can be empty.
 #[must_use]
 pub fn shown(text: &str, most: usize) -> String {
     let seen: String = plain_words(text, usize::MAX)
         .chars()
         .filter_map(visible)
         .collect();
+    let seen = unpiled(&seen);
     let line = seen.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= most {
         return line;
@@ -270,8 +299,11 @@ mod tests {
     #[test]
     fn submitting_a_form_asks() {
         for kind in [Button, Link, Checkbox, Radio, Other] {
-            let seen = item(kind, "Next", Submits::Form);
+            let seen = item(kind.clone(), "Next", Submits::Form);
             for action in [Click, Press(PageKey::Enter), Press(PageKey::Space)] {
+                if matches!(kind, Checkbox | Radio) && action == Press(PageKey::Enter) {
+                    continue;
+                }
                 assert_eq!(
                     judge(&seen, &action),
                     Verdict::Ask(Reason::Submits),
@@ -295,13 +327,85 @@ mod tests {
             judge(&dropdown, &Choose("M".into())),
             Verdict::Ask(Reason::Submits)
         );
-        // Enter in a checkbox sends its form too, and the page script doesn't say so.
+    }
+
+    #[test]
+    fn enter_does_not_switch_a_box() {
         for kind in [Checkbox, Radio] {
-            let seen = item(kind, "Blue", Submits::No);
+            for submits in [Submits::No, Submits::Form] {
+                let seen = item(kind.clone(), "I accept the terms", submits);
+                let Verdict::Refuse(why) = judge(&seen, &Press(PageKey::Enter)) else {
+                    panic!("Enter was not refused");
+                };
+                assert!(why.contains("click"));
+            }
+        }
+    }
+
+    #[test]
+    fn backspace_only_works_in_a_field() {
+        for kind in [Field, Area] {
+            let seen = item(kind, "Name", Submits::Form);
+            assert_eq!(judge(&seen, &Press(PageKey::Backspace)), Verdict::Allow);
+        }
+        for kind in [Link, Button, Checkbox, Radio, Dropdown, Other] {
+            let seen = item(kind, "Meeting at 10", Submits::No);
+            assert!(matches!(
+                judge(&seen, &Press(PageKey::Backspace)),
+                Verdict::Refuse(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn the_first_reason_that_applies_is_given() {
+        // Everything applies to this one, and each step takes away the first reason.
+        let mut seen = link("Buy now", "https://evil.org/");
+        seen.item.submits = Submits::Form;
+        let evil = site("https://evil.org").expect("a site");
+        let known = [known(), vec![evil.clone()]].concat();
+        assert_eq!(
+            on_item(&seen, &Click, true, &[]),
+            Verdict::Ask(Reason::NewSite(evil))
+        );
+        let ask = |seen: &Seen, says| on_item(seen, &Click, says, &known);
+        assert_eq!(ask(&seen, true), Verdict::Ask(Reason::Submits));
+        seen.item.submits = Submits::No;
+        assert_eq!(ask(&seen, true), words("Buy now"));
+        let nameless = item(Button, "➤", Submits::No);
+        assert_eq!(ask(&nameless, true), Verdict::Ask(Reason::AgentSaid));
+        assert_eq!(ask(&nameless, false), Verdict::Ask(Reason::Unnamed));
+    }
+
+    #[test]
+    fn nameless_items_ask() {
+        for name in ["", " ", "\u{200b}", "➤", "\u{f1f8}"] {
+            let ask = Verdict::Ask(Reason::Unnamed);
+            for kind in [Button, Checkbox, Radio, Other, Link] {
+                let seen = item(kind.clone(), name, Submits::No);
+                assert_eq!(judge(&seen, &Click), ask, "{kind:?} {name:?}");
+                assert_eq!(judge(&seen, &Press(PageKey::Space)), ask);
+                assert_eq!(judge(&seen, &Press(PageKey::Tab)), Verdict::Allow);
+                let form = item(kind.clone(), name, Submits::Form);
+                assert_eq!(judge(&form, &Click), Verdict::Ask(Reason::Submits));
+                // A magnifier.
+                let search = item(kind, name, Submits::Search);
+                assert_eq!(judge(&search, &Click), Verdict::Allow);
+            }
+            assert_eq!(judge(&link(name, "javascript:go()"), &Click), ask);
+            // Here it is known what happens.
             assert_eq!(
-                judge(&seen, &Press(PageKey::Enter)),
-                Verdict::Ask(Reason::Submits)
+                judge(&link(name, "https://example.com/a"), &Click),
+                Verdict::Allow
             );
+            for kind in [Field, Area] {
+                assert_eq!(
+                    judge(&item(kind, name, Submits::No), &Click),
+                    Verdict::Allow
+                );
+            }
+            let dropdown = item(Dropdown, name, Submits::No);
+            assert_eq!(judge(&dropdown, &Choose("—".into())), Verdict::Allow);
         }
     }
 
@@ -351,16 +455,18 @@ mod tests {
             words("Delete all")
         );
         assert_eq!(judge(&bulk, &Choose("Mark as read".into())), Verdict::Allow);
-        let share = item(Dropdown, "Share with", Submits::No);
+        // Its own name doesn't count, or every choice of a "Sort order" would ask.
+        let order = item(Dropdown, "Sort order", Submits::No);
+        assert_eq!(judge(&order, &Choose("Newest".into())), Verdict::Allow);
         assert_eq!(
-            judge(&share, &Choose("Everyone".into())),
-            words("Share with")
+            on_item(&order, &Choose("Newest".into()), true, &known()),
+            Verdict::Ask(Reason::AgentSaid)
         );
     }
 
     #[test]
     fn harmless_words_do_not() {
-        for name in ["Border", "Payload docs", "Next page", ""] {
+        for name in ["Border", "Payload docs", "Next page"] {
             for kind in [Button, Link, Checkbox, Radio, Other] {
                 assert_eq!(
                     judge(&item(kind, name, Submits::No), &Click),
@@ -466,6 +572,8 @@ mod tests {
             "data:text/html,x",
             "blob:https://example.com/1",
             "ms-settings:",
+            "javascript :go()",
+            "javascript\u{a0}:go()",
             "https://example.com@evil.org",
             "https://",
             "",
@@ -537,7 +645,6 @@ mod tests {
             for key in [
                 PageKey::Tab,
                 PageKey::Escape,
-                PageKey::Backspace,
                 PageKey::PageUp,
                 PageKey::PageDown,
                 PageKey::Home,
@@ -584,6 +691,13 @@ mod tests {
         );
         assert_eq!(shown(&"é ".repeat(100), 10), "é é é é é…");
         assert_eq!(shown("exactly", 7), "exactly");
+        let piled = format!("\u{301}\u{302}e{}x", "\u{301}".repeat(100));
+        assert_eq!(shown(&piled, 100), "e\u{301}\u{301}\u{301}x");
+        assert_eq!(shown("a\u{e000}b\u{f0000}c\u{1d159}d", 100), "abcd");
+        assert_eq!(
+            shown("ก\u{e49}\u{e49}\u{e49}\u{e49}", 9),
+            "ก\u{e49}\u{e49}\u{e49}"
+        );
         let long = item(Button, &"buy ".repeat(5_000), Submits::No);
         let Verdict::Ask(Reason::Words(text)) = judge(&long, &Click) else {
             panic!("it buys");

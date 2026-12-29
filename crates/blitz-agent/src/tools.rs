@@ -79,6 +79,7 @@ pub enum Tool {
     Choose {
         item: u32,
         option: String,
+        consequential: bool,
     },
     PressKey {
         item: u32,
@@ -288,13 +289,15 @@ fn acting() -> Vec<Value> {
             &json!({
                 "item": number(ITEM),
                 "option": text(MAX_SOUGHT, "The option's text, as read_page gives it."),
+                "consequential": flag(CONSEQUENTIAL),
             }),
             &["item", "option"],
         ),
         tool(
             "press_key",
             "Press a key on an item. Enter in a field can send its form or message, so the user is \
-             often asked first. Keys don't work on dropdowns: use choose. An answer such as \
+             often asked first. Backspace only works in fields, Enter doesn't work on checkboxes and \
+             radio buttons, and no key works on dropdowns: use click and choose. An answer such as \
              “changed” doesn't prove that nothing happened: read the page before you try again.",
             &json!({
                 "item": number(ITEM),
@@ -486,6 +489,9 @@ fn find(fields: Fields) -> Result<Tool, String> {
 fn wait_for(fields: Fields) -> Result<Tool, String> {
     fields.none_but(&["text", "gone"])?;
     let text = fields.words("text", MAX_SOUGHT)?;
+    if text.is_none() && fields.get("text").is_some() {
+        return Err("`text` holds nothing that can be seen".to_string());
+    }
     let gone = fields.flag("gone")?.unwrap_or(false);
     if gone && text.is_none() {
         return Err("`gone` needs a `text` to wait for".to_string());
@@ -527,10 +533,11 @@ fn fill_form(fields: Fields) -> Result<Tool, String> {
 }
 
 fn choose(fields: Fields) -> Result<Tool, String> {
-    fields.none_but(&["item", "option"])?;
+    fields.none_but(&["item", "option", "consequential"])?;
     Ok(Tool::Choose {
         item: needed("item", fields.item()?)?,
         option: needed("option", fields.text("option", MAX_SOUGHT)?)?.to_string(),
+        consequential: fields.flag("consequential")?.unwrap_or(false),
     })
 }
 
@@ -642,9 +649,37 @@ fn object_in(arguments: &str) -> Result<Map<String, Value>, String> {
         return Ok(Map::new());
     }
     match serde_json::from_str(arguments) {
+        Ok(value) if names_written(arguments) != names_kept(&value) => {
+            Err("a field is given twice in one object".to_string())
+        }
         Ok(Value::Object(object)) => Ok(object),
         Ok(_) => Err("the arguments must be a JSON object".to_string()),
         Err(error) => Err(format!("the arguments are not valid JSON ({error})")),
+    }
+}
+
+/// How many fields valid JSON gives, counting one that is repeated each time. Outside of texts, only
+/// a field has a colon.
+fn names_written(json: &str) -> usize {
+    let (mut names, mut in_text, mut escaped) = (0, false, false);
+    for byte in json.bytes() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if in_text => escaped = true,
+            b'"' => in_text = !in_text,
+            b':' if !in_text => names += 1,
+            _ => {}
+        }
+    }
+    names
+}
+
+/// How many fields are left once it is read, where the last of a repeated one wins.
+fn names_kept(value: &Value) -> usize {
+    match value {
+        Value::Object(object) => object.len() + object.values().map(names_kept).sum::<usize>(),
+        Value::Array(list) => list.iter().map(names_kept).sum(),
+        _ => 0,
     }
 }
 
@@ -845,10 +880,11 @@ mod tests {
             ),
             (
                 "choose",
-                json!({"item": 6, "option": "Large"}),
+                json!({"item": 6, "option": "Large", "consequential": true}),
                 Tool::Choose {
                     item: 6,
                     option: "Large".into(),
+                    consequential: true,
                 },
             ),
             (
@@ -1046,6 +1082,8 @@ mod tests {
         fails("find", r#"{"text": " "}"#, "`text`");
         fails("find", &json!({"text": "a".repeat(201)}).to_string(), "200");
         fails("wait_for", r#"{"gone": true}"#, "`text`");
+        fails("wait_for", r#"{"text": "\u200b"}"#, "`text`");
+        fails("wait_for", r#"{"text": ""}"#, "`text`");
         fails("type", r#"{"item": 1, "text": "a\u0008"}"#, "`text`");
         fails(
             "type",
@@ -1107,6 +1145,101 @@ mod tests {
             Ok(Tool::AskUser("Pay?\nNow".into()))
         );
         fails("ask_user", r#"{"question": "\u200b"}"#, "`question`");
+    }
+
+    #[test]
+    fn a_field_given_twice_is_refused() {
+        for (name, arguments) in [
+            (
+                "click",
+                r#"{"item": 1, "consequential": true, "consequential": false}"#,
+            ),
+            ("click", r#"{"item": 1, "item": 1}"#),
+            ("click", r#"{"item": 1, "\u0069tem": 2}"#),
+            (
+                "fill_form",
+                r#"{"fields": [{"item": 1, "text": "a", "text": "b"}]}"#,
+            ),
+        ] {
+            fails(name, arguments, "twice");
+        }
+        let agents = r#"{"agents": [{"name": "A", "work": "x", "work": "y"}], "steps": []}"#;
+        assert!(plan(agents).expect_err("twice").contains("twice"));
+        // Colons and quotes in texts are only text.
+        let text = r#"{"item": 1, "text": "a: \"b\": \\"}"#;
+        assert!(parse("type", text).is_ok());
+    }
+
+    /// `value` with the limit in `schema` just met, and just passed. `None` if it has no limit.
+    fn at_limit(schema: &Value, name: &str) -> Vec<(Value, Value)> {
+        let size = |limit: &str| schema[limit].as_u64().map(|most| most as usize);
+        let mut pairs = Vec::new();
+        if let Some(most) = size("maxLength") {
+            let start = if name == "address" {
+                "https://example.com/"
+            } else {
+                ""
+            };
+            let long = |length: usize| json!(start.to_string() + &"a".repeat(length - start.len()));
+            pairs.push((long(most), long(most + 1)));
+        }
+        if let Some(most) = size("maxItems") {
+            let fields = |count: usize| {
+                let one = |item| json!({ "item": item, "text": "a" });
+                Value::from((0..count).map(one).collect::<Vec<_>>())
+            };
+            pairs.push((fields(most), fields(most + 1)));
+            pairs.push((fields(1), fields(0)));
+        }
+        if let Some(least) = schema["minimum"].as_f64() {
+            let whole = schema["type"] == "integer";
+            let number = |n: f64| if whole { json!(n as i64) } else { json!(n) };
+            pairs.push((number(least), number(least - 1.0)));
+            if let Some(most) = schema["maximum"].as_f64() {
+                pairs.push((number(most), number(most + 1.0)));
+            }
+        }
+        pairs
+    }
+
+    #[test]
+    fn the_limits_models_are_told_are_the_real_ones() {
+        let mut checked = 0;
+        for (definition, (name, arguments, _)) in definitions().iter().zip(examples()) {
+            let fields = &definition["function"]["parameters"]["properties"];
+            for (field, schema) in fields.as_object().expect("fields") {
+                for (fits, breaks) in at_limit(schema, field) {
+                    let mut call = arguments.clone();
+                    call[field] = fits;
+                    assert!(parse(name, &call.to_string()).is_ok(), "{name} {field}");
+                    call[field] = breaks;
+                    assert!(parse(name, &call.to_string()).is_err(), "{name} {field}");
+                    checked += 1;
+                }
+            }
+        }
+        let form = definitions()[6]["function"]["parameters"]["properties"]["fields"].clone();
+        for (fits, breaks) in at_limit(&form["items"]["properties"]["text"], "text") {
+            let call = |text| json!({"fields": [{"item": 1, "text": text}]}).to_string();
+            assert!(parse("fill_form", &call(fits)).is_ok());
+            assert!(parse("fill_form", &call(breaks)).is_err());
+            checked += 1;
+        }
+        assert_eq!(checked, 25);
+
+        let fields = &start_task()["function"]["parameters"]["properties"];
+        assert_eq!(fields["agents"]["minItems"], 1);
+        assert_eq!(fields["agents"]["maxItems"], 3);
+        assert_eq!(fields["steps"]["maxItems"], 8);
+        // These two are cut if they are longer.
+        let agent = &fields["agents"]["items"]["properties"];
+        assert_eq!(agent["name"]["maxLength"], 24);
+        assert_eq!(fields["steps"]["items"]["maxLength"], 100);
+        for (fits, breaks) in at_limit(&agent["work"], "work") {
+            let call = |work| json!({"agents": [{"name": "A", "work": work}], "steps": ["a"]});
+            assert!(plan(&call(fits).to_string()).is_ok());
+            assert!(plan(&call(breaks).to_string()).is_err());
+        }
     }
 
     fn planned(agents: usize, steps: usize) -> Result<Plan, String> {

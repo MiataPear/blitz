@@ -8,7 +8,9 @@ use url::{Host, Url};
 const MAX_HOST: usize = 253;
 
 /// Endings of common file names that are also endings of sites.
-const FILE_ENDINGS: [&str; 29] = [
+const FILE_ENDINGS: [&str; 31] = [
+    "one",
+    "dot",
     "ai",
     "app",
     "as",
@@ -38,6 +40,15 @@ const FILE_ENDINGS: [&str; 29] = [
     "vi",
     "zip",
     "md",
+];
+
+/// Endings of sites that are also common words in code, as in `window.open`. A path makes clear that
+/// a site is meant.
+const CODE_ENDINGS: [&str; 45] = [
+    "at", "bar", "box", "call", "channel", "click", "data", "date", "day", "dev", "do", "email",
+    "events", "foo", "group", "host", "id", "in", "info", "io", "is", "it", "link", "live", "map",
+    "me", "my", "name", "new", "now", "open", "page", "parts", "phone", "play", "post", "read",
+    "run", "search", "select", "show", "style", "target", "to", "top",
 ];
 
 /// Everything under one registered name: `mail.example.com` and `example.com` are the same site.
@@ -165,11 +176,11 @@ fn written(word: &str) -> Option<Site> {
     if whole.is_some() {
         return site(word);
     }
-    is_clearly_host(host).then(|| site(&format!("http://{word}")))?
+    is_clearly_host(host, word.len() > host.len()).then(|| site(&format!("http://{word}")))?
 }
 
 /// Whether someone who writes this without `https://` means a site.
-fn is_clearly_host(host: &str) -> bool {
+fn is_clearly_host(host: &str, has_path: bool) -> bool {
     // In languages without spaces, the words around an address would be part of it.
     if !host.is_ascii() {
         return false;
@@ -193,8 +204,9 @@ fn is_clearly_host(host: &str) -> bool {
         && last.chars().any(|c| c.is_ascii_lowercase());
     // "at 9.am"
     let is_number = owner.chars().all(|c| c.is_ascii_digit());
-    let is_file = FILE_ENDINGS.contains(&ending) && !lower.starts_with("www.");
-    !is_sentence && !is_number && !is_file
+    let is_ambiguous =
+        FILE_ENDINGS.contains(&ending) || (CODE_ENDINGS.contains(&ending) && !has_path);
+    !is_sentence && !is_number && (!is_ambiguous || lower.starts_with("www."))
 }
 
 /// An address without what can be private: the query, the fragment and any user name. Addresses
@@ -338,6 +350,11 @@ mod tests {
                 &["claude.ai", "allegro.pl"],
             ),
             ("http://intranet/list", &["intranet:80"]),
+            (
+                "www.jo.name jo.page/a https://jo.email",
+                &["jo.name", "jo.page", "jo.email"],
+            ),
+            ("amazon.co.in", &["amazon.co.in"]),
         ] {
             assert_eq!(named(request), sites, "{request}");
         }
@@ -357,6 +374,8 @@ mod tests {
             "https://a..com .co.uk github.io example.com-like a=example.com",
             "打开example.com看看",
             "localhost",
+            "window.open user.email this.id obj.name file.name config.in array.map note.page pandas.read",
+            "plus.one and polka.dot",
             "",
         ] {
             assert_eq!(named(request), [""; 0], "{request}");
