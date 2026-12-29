@@ -20,6 +20,9 @@
       <option>Olives</option>
     </select>
     <select id="many" aria-label="Many" style="top: 1100px"></select>
+    <select id="kept" aria-label="Kept" onkeydown="event.preventDefault()" style="top: 1150px">
+      <option>Stays</option>
+    </select>
     <iframe srcdoc="<style>body{margin:0}</style><select aria-label='Framed' style='margin:40px 0 0 30px;width:150px;height:30px'><option>In</option><option>Out</option></select>"></iframe>
     <script>
       const many = document.getElementById("many");

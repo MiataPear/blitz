@@ -29,8 +29,12 @@ pub(crate) struct DropdownList {
 
 impl Ui {
     /// Show the list of [`UiModel::dropdown`], in place of any popover, with the current choice
-    /// focused.
+    /// focused. Not while one of Blitz's own fields is being typed in: the next Enter or Space is
+    /// meant for that.
     pub fn open_dropdown(&mut self, model: &UiModel, now: Instant) {
+        if self.focused_field().is_some() {
+            return;
+        }
         let Some(dropdown) = &model.dropdown else {
             return;
         };

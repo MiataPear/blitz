@@ -182,6 +182,12 @@ mod live {
         ask_again: RefCell<Vec<WebViewId>>,
         dropdowns: RefCell<Vec<Dropdown>>,
         last_control: Cell<u64>,
+        /// Presses and keys on their way that may be for a dropdown, and the tabs they are for.
+        for_dropdown: RefCell<Vec<(InputEventId, TabId)>>,
+        /// Tabs where such input has arrived, and whether none is left on its way.
+        arrived_for_dropdown: RefCell<Vec<(TabId, bool)>>,
+        /// Where to press to open the list that a key asked for.
+        to_press: RefCell<Vec<(TabId, (f32, f32))>>,
     }
 
     impl SharedState {
@@ -202,6 +208,9 @@ mod live {
                 ask_again: RefCell::new(Vec::new()),
                 dropdowns: RefCell::new(Vec::new()),
                 last_control: Cell::new(0),
+                for_dropdown: RefCell::new(Vec::new()),
+                arrived_for_dropdown: RefCell::new(Vec::new()),
+                to_press: RefCell::new(Vec::new()),
             }
         }
 
@@ -327,6 +336,12 @@ mod live {
                 self.arrivals
                     .borrow_mut()
                     .push_back(Arrival::Input(arrived));
+            }
+            let mut for_dropdown = self.for_dropdown.borrow_mut();
+            if let Some(at) = for_dropdown.iter().position(|(one, _)| *one == event) {
+                let (_, tab) = for_dropdown.remove(at);
+                let done = for_dropdown.iter().all(|(_, other)| *other != tab);
+                self.arrived_for_dropdown.borrow_mut().push((tab, done));
             }
             self.letting_go.borrow_mut().retain(|(up, tab, request)| {
                 if *up == event {
@@ -663,26 +678,50 @@ mod live {
         /// Forward a DOM input event (mouse, wheel, keyboard, IME, clipboard) to the active page.
         pub fn send_input_event(&self, event: InputEvent) {
             if let Some(webview) = self.active_webview() {
-                if let InputEvent::MouseButton(press) = &event
-                    && press.action == MouseButtonAction::Down
-                    && press.button == MouseButton::Primary
-                {
-                    self.focus_dropdown(webview, press.point);
+                let listened = may_open_a_dropdown(&event);
+                if listened {
+                    // Servo runs a script at once and input later, so this is listening in time.
+                    let watch = page::script("watchDropdowns", &json!({}));
+                    webview.evaluate_javascript(watch, |_| {});
                 }
-                webview.notify_input_event(event);
+                let sent = webview.notify_input_event(event);
+                if listened && let Some(tab) = self.active_tab {
+                    self.shared.for_dropdown.borrow_mut().push((sent, tab));
+                }
             }
         }
 
-        /// See `focusDropdown` in the page script. Servo runs it before the press that follows.
-        fn focus_dropdown(&self, webview: &WebView, at: WebViewPoint) {
-            let (x, y) = match at {
-                WebViewPoint::Device(point) => {
-                    (point.x / self.scale_factor, point.y / self.scale_factor)
+        /// Stop listening for input that has arrived, and open the lists that keys asked for.
+        fn open_dropdowns_by_key(&self) {
+            for (tab, done) in self.shared.arrived_for_dropdown.take() {
+                let Some(webview) = self.views.get(&tab) else {
+                    continue;
+                };
+                let take = page::script("takeDropdown", &json!({ "done": done }));
+                let shared = Rc::clone(&self.shared);
+                webview.evaluate_javascript(take, move |result| {
+                    let Ok(point) = script_answer(result) else {
+                        return;
+                    };
+                    if let (Some(x), Some(y)) = (point["x"].as_f64(), point["y"].as_f64()) {
+                        shared
+                            .to_press
+                            .borrow_mut()
+                            .push((tab, (x as f32, y as f32)));
+                    }
+                });
+            }
+            for (tab, point) in self.shared.to_press.take() {
+                if self.active_tab == Some(tab)
+                    && let Some(webview) = self.views.get(&tab)
+                {
+                    // Not through `send_input_event`: the dropdown has the keyboard already.
+                    for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+                        let point = WebViewPoint::Page(point.into());
+                        webview.notify_input_event(mouse_button(action, point));
+                    }
                 }
-                WebViewPoint::Page(point) => (point.x, point.y),
-            };
-            let script = page::script("focusDropdown", &json!({ "x": x, "y": y }));
-            webview.evaluate_javascript(script, |_| {});
+            }
         }
 
         /// Tell the active Servo `WebView` whether page content currently owns keyboard focus.
@@ -892,6 +931,10 @@ mod live {
             }
             self.shared.drop_dropdowns(|one| one.tab == tab_id);
             self.shared
+                .for_dropdown
+                .borrow_mut()
+                .retain(|(_, tab)| *tab != tab_id);
+            self.shared
                 .give_up(&PageFailure::Asleep, |one| one.tab == tab_id);
         }
 
@@ -1042,6 +1085,7 @@ mod live {
             });
             self.go_on();
             self.end_guards();
+            self.open_dropdowns_by_key();
             for view in self.shared.ask_again.take() {
                 if let Some(webview) = self.views.values().find(|one| one.id() == view) {
                     self.ask_for_wanted(webview);
@@ -1431,6 +1475,26 @@ mod live {
         }
     }
 
+    /// Whether input from a person can be what opens a dropdown's list.
+    fn may_open_a_dropdown(event: &InputEvent) -> bool {
+        match event {
+            InputEvent::MouseButton(press) => {
+                press.action == MouseButtonAction::Down && press.button == MouseButton::Primary
+            }
+            // The page script looks at the modifiers, which the page sees as they are.
+            InputEvent::Keyboard(keyboard) => {
+                keyboard.event.state == KeyState::Down
+                    && match &keyboard.event.key {
+                        Key::Named(named) => {
+                            matches!(named, NamedKey::Enter | NamedKey::ArrowDown)
+                        }
+                        Key::Character(typed) => typed == " ",
+                    }
+            }
+            _ => false,
+        }
+    }
+
     /// Whether an action makes sense for what was seen.
     fn check_action(seen: &Seen, action: &PageAction) -> Result<(), PageFailure> {
         let kind = &seen.item.kind;
@@ -1441,6 +1505,10 @@ mod live {
                 Err(PageFailure::Broken)
             }
             PageAction::Choose(_) if *kind != ItemKind::Dropdown => Err(PageFailure::Broken),
+            // Only people open a dropdown's list; `Choose` picks without one.
+            PageAction::Click | PageAction::Press(_) if *kind == ItemKind::Dropdown => {
+                Err(PageFailure::Broken)
+            }
             _ => Ok(()),
         }
     }

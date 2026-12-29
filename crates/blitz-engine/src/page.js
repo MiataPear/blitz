@@ -812,6 +812,12 @@
     return { state, el, point };
   };
 
+  // The windows of this page and of the frames in it that Blitz can reach.
+  const viewsHere = () =>
+    rootsIn(documentElement(document))
+      .filter((root) => nodeType(root) === 1)
+      .map((root) => defaultView(ownerDocument(root)));
+
   // Listens for the next event of each of `types` on every page Blitz can reach here. One that isn't
   // for the item, or comes when the item has changed, is stopped, and so are those after it. The
   // last of `types`, or a type for the second time, ends it: that is someone else's input. `act`
@@ -835,9 +841,7 @@
       if (isSwitch && event.type === "click") return looksOf(state, el, switches) === switched;
       return looksOf(state, el) === before;
     };
-    const views = rootsIn(documentElement(document))
-      .filter((root) => nodeType(root) === 1)
-      .map((root) => defaultView(ownerDocument(root)));
+    const views = viewsHere();
     const last = types.at(-1);
     const watch = { act, last, heard: new Set(), bad: false, value: null, end: null };
     const hear = (event) => {
@@ -1016,14 +1020,69 @@
     return {};
   };
 
-  // Servo closes a dropdown's list when the press that opens it also gives it the keyboard, so it
-  // gets the keyboard just before the press.
-  const focusDropdown = (point) => {
-    const hit = hitAt(point);
-    if (hit && localName(hit) === "select" && !hit.disabled) {
-      HTMLElement.prototype.focus.call(hit, { preventScroll: true });
+  // For dropdowns, a person's presses and keys are listened to while they are on their way. This
+  // runs before the input does, and only listens, so what was typed before it stays where it was.
+  const WATCH = Symbol.for("blitz.dropdowns");
+  const isDropdown = (el) => {
+    try {
+      return nodeType(el) === 1 && localName(el) === "select" && !el.matches(":disabled");
+    } catch {
+      // Not an element at all.
+      return false;
     }
+  };
+  // Space, Enter and Alt+Down, as in other browsers.
+  const asksForList = ({ key, altKey, ctrlKey, metaKey, shiftKey }) => {
+    if (ctrlKey || metaKey || shiftKey) return false;
+    return altKey ? key === "ArrowDown" : key === " " || key === "Enter";
+  };
+  const watchDropdowns = () => {
+    if (window[WATCH]) return {};
+    const views = viewsHere();
+    const watch = { wanted: null };
+    const hear = (event) => {
+      if (!event.isTrusted) return;
+      const el = event.composedPath()[0];
+      if (!isDropdown(el)) return;
+      if (event.type === "keydown") {
+        // Heard after the page, which can keep the key for itself.
+        if (event.defaultPrevented || !asksForList(event)) return;
+        // Or Space would scroll the page.
+        event.preventDefault();
+        watch.wanted = el;
+      } else if (event.button === 0) {
+        // Servo closes the list when the press that opens it also gives the dropdown the keyboard,
+        // so it gets the keyboard first.
+        HTMLElement.prototype.focus.call(el, { preventScroll: true });
+      }
+    };
+    watch.end = () => {
+      for (const view of views) {
+        view.removeEventListener("pointerdown", hear, true);
+        view.removeEventListener("keydown", hear);
+      }
+      delete window[WATCH];
+    };
+    for (const view of views) {
+      view.addEventListener("pointerdown", hear, true);
+      view.addEventListener("keydown", hear);
+    }
+    Object.defineProperty(window, WATCH, { value: watch, configurable: true });
     return {};
+  };
+  // The input has arrived; `done` if no more is on its way. Gives the place to press where a key
+  // asked for a list, as Servo opens one for a press only.
+  const takeDropdown = ({ done }) => {
+    const watch = window[WATCH];
+    if (!watch) return {};
+    const el = watch.wanted;
+    watch.wanted = null;
+    if (done) watch.end();
+    if (!el || !isHere(el) || !isDropdown(el) || !hasFocus(el)) return {};
+    bringIntoView(el);
+    const point = middleOf(el);
+    checkUncovered(el, point);
+    return point;
   };
 
   // Older libraries give arrays and objects a `toJSON` that spoils them, and half a character is
@@ -1038,7 +1097,7 @@
 
   const calls = {
     read, find, locate, target, aim, pressed, landed, release, select, typed, focus, ready, choose,
-    scroll, scrollPage, focusDropdown,
+    scroll, scrollPage, watchDropdowns, takeDropdown,
   };
   // Whether a new page has taken this one's place. `window` is then the new one, and if that is
   // another site's, looking at anything in it throws.

@@ -2158,6 +2158,21 @@ fn only_real_pages_leave_the_page_area_to_the_engine() {
     assert!(!app.ui.scene().shows_web_page());
 }
 
+#[test]
+fn a_page_dropdown_does_not_take_the_keyboard_from_a_field() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    app.click(Target::Address);
+    app.typing("blitz");
+    app.open_dropdown(countries(), &[0], false);
+    assert!(!app.dropdown_is_open());
+    assert_eq!(app.ui.focused(), Some(Target::Address));
+    let commands = app.key(Key::Enter, PLAIN);
+    assert!(
+        !commands.iter().any(|c| matches!(c, UiCommand::Page(_))),
+        "{commands:?}"
+    );
+}
+
 fn choice(id: usize, label: &str) -> Choice {
     Choice {
         id,

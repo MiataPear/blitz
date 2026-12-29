@@ -17,7 +17,8 @@ use blitz_core::page::{
     PageFailure, PageKey, PageNews, PageReading, PageRect, PageRequest, RequestId, Seen, Submits,
 };
 use blitz_engine::servo::{
-    DevicePoint, EventLoopWaker, InputEvent, MouseButton, MouseButtonAction, MouseButtonEvent,
+    Code, DevicePoint, EventLoopWaker, ImeEvent, InputEvent, Key, KeyState, KeyboardEvent,
+    Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, NamedKey,
     RenderingContext, SoftwareRenderingContext,
 };
 use blitz_engine::{
@@ -454,6 +455,9 @@ fn pages_in_servo() {
     dropdowns_are_reported_and_answered(&mut browser);
     a_dropdown_is_reported_where_it_is(&mut browser);
     a_dropdown_goes_with_its_page(&mut browser);
+    typed_text_stays_ahead_of_a_press(&mut browser);
+    a_dropdown_opens_from_the_keyboard(&mut browser);
+    agents_never_open_dropdowns(&mut browser);
     closing_the_browser_refuses_what_is_held(browser);
 }
 
@@ -1636,6 +1640,135 @@ fn a_dropdown_goes_with_its_page(browser: &mut Browser) {
     browser.stay_quiet();
     browser.open("form.html");
     assert_eq!(browser.value("Country"), "France");
+}
+
+impl Browser {
+    /// Press a key down and let it up, as the app does for a person.
+    fn key(&mut self, key: &Key, code: Code, modifiers: Modifiers) {
+        for state in [KeyState::Down, KeyState::Up] {
+            let event = KeyboardEvent::new_without_event(
+                state,
+                key.clone(),
+                code,
+                Location::Standard,
+                modifiers,
+                false,
+                false,
+            );
+            self.engine.send_input_event(InputEvent::Keyboard(event));
+        }
+    }
+
+    fn assert_no_dropdown(&mut self) {
+        let events = self.spin_for(QUIET);
+        let dropdown =
+            |event: &EngineEvent| matches!(event, EngineEvent::Page(PageNews::Dropdown { .. }));
+        assert!(!events.iter().any(dropdown), "{events:?}");
+    }
+}
+
+fn typed_text_stays_ahead_of_a_press(browser: &mut Browser) {
+    browser.open("form.html");
+    browser.click_by_hand("Name");
+    browser.stay_quiet();
+    let at = named(&browser.read(0).items, "Country").at;
+    let rect = browser.locate(at).1;
+    let point = DevicePoint::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).into();
+    // Text and a press with no time between them.
+    let text = "abcdefghij";
+    for letter in text.chars() {
+        let commit = ImeEvent::Commit(letter.to_string());
+        browser.engine.send_input_event(InputEvent::Ime(commit));
+    }
+    for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+        let event = MouseButtonEvent::new(action, MouseButton::Primary, point);
+        browser
+            .engine
+            .send_input_event(InputEvent::MouseButton(event));
+    }
+    let list = browser.next_dropdown();
+    browser.engine.answer_dropdown(list.id, None);
+    browser.expect_value("Name", text);
+}
+
+fn a_dropdown_opens_from_the_keyboard(browser: &mut Browser) {
+    let space = Key::Character(" ".to_string());
+    let enter = Key::Named(NamedKey::Enter);
+    let down = Key::Named(NamedKey::ArrowDown);
+
+    // In a text field the keys do what they always did.
+    browser.open("form.html");
+    browser.click_by_hand("Name");
+    browser.stay_quiet();
+    browser.key(
+        &Key::Character("a".to_string()),
+        Code::KeyA,
+        Modifiers::empty(),
+    );
+    browser.key(&space, Code::Space, Modifiers::empty());
+    browser.key(
+        &Key::Character("b".to_string()),
+        Code::KeyB,
+        Modifiers::empty(),
+    );
+    browser.key(&down, Code::ArrowDown, Modifiers::ALT);
+    browser.assert_no_dropdown();
+    assert_eq!(browser.value("Name"), "a b");
+
+    // Reached with the keyboard alone.
+    browser.log.lock().expect("the log").clear();
+    let tab = Key::Named(NamedKey::Tab);
+    browser.key(&tab, Code::Tab, Modifiers::empty());
+    browser.key(&tab, Code::Tab, Modifiers::empty());
+    for (key, code, modifiers, index, value) in [
+        (&space, Code::Space, Modifiers::empty(), 1, "Japan"),
+        (&enter, Code::Enter, Modifiers::empty(), 2, "Peru"),
+        (&down, Code::ArrowDown, Modifiers::ALT, 0, "France"),
+    ] {
+        // It is as wide as what is chosen.
+        let at = named(&browser.read(0).items, "Country").at;
+        let rect = browser.locate(at).1;
+        browser.key(key, code, modifiers);
+        let list = browser.next_dropdown();
+        assert_close(&list.at, &rect);
+        browser.engine.answer_dropdown(list.id, Some(vec![index]));
+        browser.expect_value("Country", value);
+    }
+    assert!(!browser.read(0).text.contains("Thank"), "nothing was sent");
+    assert!(browser.asked("/sent").is_empty());
+
+    browser.open("choices.html");
+    // A page that takes the key for itself keeps it.
+    let (_, kept) = browser.press("Kept", 1.0);
+    browser.engine.answer_dropdown(kept.id, None);
+    browser.stay_quiet();
+    for (key, code) in [(&space, Code::Space), (&enter, Code::Enter)] {
+        browser.key(key, code, Modifiers::empty());
+        browser.assert_no_dropdown();
+    }
+    // In a frame, and on a page that has scrolled, where Space must not scroll it further.
+    for name in ["Framed", "Toppings"] {
+        let (rect, first) = browser.press(name, 1.0);
+        browser.engine.answer_dropdown(first.id, None);
+        browser.stay_quiet();
+        browser.key(&space, Code::Space, Modifiers::empty());
+        let list = browser.next_dropdown();
+        assert_close(&list.at, &rect);
+        browser.engine.answer_dropdown(list.id, None);
+    }
+}
+
+fn agents_never_open_dropdowns(browser: &mut Browser) {
+    browser.open("form.html");
+    for action in [
+        PageAction::Click,
+        PageAction::Press(PageKey::Space),
+        PageAction::Press(PageKey::Enter),
+    ] {
+        assert_eq!(browser.act("Country", action), failed(PageFailure::Broken));
+    }
+    browser.assert_no_dropdown();
+    assert_eq!(browser.act("Country", choose("Peru")), PageAnswer::Acted);
 }
 
 fn closing_the_browser_refuses_what_is_held(mut browser: Browser) {
