@@ -209,6 +209,7 @@ fn pages_in_servo() {
     a_form_item_can_be_located(&mut browser);
     items_and_text_can_be_found(&mut browser);
     odd_parts_are_read(&mut browser);
+    shown_secrets_stay_on_the_page(&mut browser);
     a_long_page_is_read_in_parts(&mut browser);
     old_items_are_gone(&mut browser);
     junk_never_panics(&mut browser);
@@ -366,6 +367,62 @@ fn odd_parts_are_read(browser: &mut Browser) {
     assert_eq!(browser.locate(link.at).1, down, "it stays put once in view");
     let framed = named(&reading.items, "Framed button");
     assert_in_view(&browser.locate(framed.at).1);
+}
+
+fn shown_secrets_stay_on_the_page(browser: &mut Browser) {
+    let shown = [
+        "shown-plain",
+        "shown-snake",
+        "shown-camel",
+        "shown-digit",
+        "shown-passwd",
+        "shown-pwd",
+        "shown-phrase",
+    ];
+    let nested = ["nested-label", "nested-value"];
+    let later = ["later-page", "later-shadow", "later-frame"];
+    browser.open("secrets.html");
+    // Shown as text before the first reading.
+    assert_unread(browser, &[&shown[..], &nested].concat());
+    // Turned into text by the page after it.
+    let started = Instant::now();
+    while browser.find("Now showing").is_empty() {
+        assert!(started.elapsed() < PATIENCE, "the page never showed them");
+    }
+    assert_unread(browser, &[&shown[..], &nested, &later].concat());
+
+    let items = browser.read(0).items;
+    for name in [
+        "Key",
+        "Shadow key",
+        "Framed key",
+        "Your passphrase",
+        "Notes",
+    ] {
+        let item = named(&items, name);
+        assert_eq!((item.secret, &item.value), (true, &None), "{name}");
+    }
+    assert_eq!(
+        named(&items, "Compass").value.as_deref(),
+        Some("north"),
+        "only whole words count"
+    );
+    let list = named(&items, "List");
+    assert_eq!(list.value.as_deref(), Some("Eggs and flour"));
+    named(&items, "Open");
+}
+
+/// Check that none of `secrets` is in a reading, in what an item's form holds, or can be found.
+fn assert_unread(browser: &mut Browser, secrets: &[&str]) {
+    let reading = browser.read(0);
+    let (seen, _) = browser.locate(named(&reading.items, "Sign in").at);
+    assert!(seen.form.len() > 7, "{seen:?}");
+    let sent = format!("{reading:?} {seen:?}");
+    let leaks: Vec<_> = secrets
+        .iter()
+        .filter(|secret| sent.contains(**secret) || !browser.find(secret).is_empty())
+        .collect();
+    assert!(leaks.is_empty(), "{leaks:?} left the page:\n{sent}");
 }
 
 fn a_long_page_is_read_in_parts(browser: &mut Browser) {

@@ -65,7 +65,16 @@
     for (const [number, el] of state.items) {
       if (!isConnected(el)) state.items.delete(number);
     }
+    remember(state);
     return state;
+  };
+  // Note every password field, wherever it is, before the page can turn it into a plain one.
+  const remember = (state) => {
+    for (const root of rootsIn(documentElement(document))) {
+      for (const el of root.querySelectorAll("input")) {
+        if (el.type === "password") state.secrets.add(el);
+      }
+    }
   };
   const register = (state, el) => {
     let number = state.numbers.get(el);
@@ -238,10 +247,32 @@
     if (localName(level.el) === "br") out.gap("\n");
   };
 
+  // `root` with every open shadow root and same-site frame inside it. Quick, as it runs on every
+  // request.
+  const rootsIn = (root) => {
+    const roots = [root];
+    for (const at of roots) {
+      for (const el of at.querySelectorAll("*")) {
+        const shadow = shadowRoot(el);
+        if (shadow) roots.push(shadow);
+      }
+      for (const frame of at.querySelectorAll("iframe, frame")) {
+        const inner = frame.contentDocument && documentElement(frame.contentDocument);
+        if (inner) roots.push(inner);
+      }
+    }
+    return roots;
+  };
+  // Whether an element is part of what a field holds.
+  const isInField = (el) => {
+    for (; el; el = around(el)) if (SILENT.has(localName(el)) || editable(el)) return true;
+    return false;
+  };
+
   const textOf = (root, limit) => {
+    if (isInField(root)) return "";
     const out = writer(limit);
     let level = enter(root, null);
-    if (level.silent) return "";
     // A label may be hidden and still name something.
     level.gone = false;
     for (let nodes = 0; level && nodes < 2000; nodes++) {
@@ -341,10 +372,13 @@
     return words.map((word) => clean((word || "").slice(0, 1000)));
   };
 
-  const SECRET_WORDS =
-    /(^| )(card ?numbers?|cvc2?|cvv2?|security ?codes?|pass ?codes?|pins?|verification ?codes?)( |$)/;
+  const SECRET_WORDS = new RegExp(
+    "(^| )(card ?numbers?|cvc|cvv|security ?codes?|pass ?codes?|pins?|verification ?codes?|" +
+      "pass ?words?|passwd|pwd|pass ?phrases?)[0-9]*( |$)",
+  );
   const isSecret = (state, el, kind, words) => {
     if (kind !== "field" && kind !== "area" && kind !== "dropdown") return false;
+    if (state.secrets.has(el)) return true;
     const secret =
       el.type === "password" ||
       clean(attribute(el, "autocomplete") || "")
@@ -364,7 +398,17 @@
         ),
       );
     if (secret) state.secrets.add(el);
-    return state.secrets.has(el);
+    return secret;
+  };
+  // An editable part of a page can hold other fields, and its text includes theirs.
+  const holdsSecret = (state, el, kind) => {
+    if (kind !== "field" && kind !== "area") return false;
+    return rootsIn(el).some((root) =>
+      Array.from(root.querySelectorAll("*")).some((inner) => {
+        const kind = kindOf(inner);
+        return kind && isSecret(state, inner, kind, wordsOf(inner, kind));
+      }),
+    );
   };
 
   // The options of a dropdown, and which of them are chosen.
@@ -428,7 +472,7 @@
   const describe = (state, el) => {
     const kind = kindOf(el) || "other";
     const words = wordsOf(el, kind);
-    const secret = isSecret(state, el, kind, words);
+    const secret = isSecret(state, el, kind, words) || holdsSecret(state, el, kind);
     const { options, chosen } =
       kind === "dropdown" && !secret ? optionsOf(el) : { options: [], chosen: null };
     return {
@@ -609,6 +653,7 @@
   const locate = ({ document: page, number }) => {
     const state = window[KEY];
     if (!state || state.page !== document || state.document !== page) return { fail: "Gone" };
+    remember(state);
     const el = state.items.get(number);
     if (!el || !isHere(el)) return { fail: "Gone" };
     if (!isShown(el)) return { fail: "Hidden" };
