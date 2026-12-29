@@ -4,6 +4,7 @@ pub mod dns;
 pub mod servo_backend;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use blitz_adblock::{ContentBlocker, ResourceKind, ResourceRequest, Verdict};
@@ -74,11 +75,22 @@ pub enum IsolationMode {
 }
 
 /// Engine startup settings derived from user security preferences.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     pub isolation: IsolationMode,
     pub enable_sandbox: bool,
     pub https_first: bool,
+    /// Optional SQLite file path for Servo's on-disk HTTP cache (reduces in-RAM cache pressure).
+    pub http_disk_cache_path: Option<PathBuf>,
+}
+
+impl EngineConfig {
+    /// Configure an on-disk HTTP cache file path for the rendering engine.
+    #[must_use]
+    pub fn with_http_disk_cache(mut self, path: PathBuf) -> Self {
+        self.http_disk_cache_path = Some(path);
+        self
+    }
 }
 
 impl From<&SecurityConfig> for EngineConfig {
@@ -91,6 +103,7 @@ impl From<&SecurityConfig> for EngineConfig {
             },
             enable_sandbox: cfg.enable_sandbox,
             https_first: cfg.https_first,
+            http_disk_cache_path: None,
         }
     }
 }
@@ -359,6 +372,7 @@ mod tests {
             isolation: IsolationMode::MultiProcessSandboxed,
             enable_sandbox: true,
             https_first: true,
+            http_disk_cache_path: None,
         };
         let mut engine = MockEngine::new(cfg);
         let vp = ViewportRect {

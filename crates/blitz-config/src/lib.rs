@@ -20,10 +20,13 @@ pub enum ConfigError {
 }
 
 /// Current configuration schema version for one-time default migrations.
-pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 2;
 
 const LEGACY_SEARCH_TEMPLATE: &str = "https://duckduckgo.com/?q={query}";
 const LEGACY_HOMEPAGE: &str = "https://duckduckgo.com";
+const LEGACY_V1_HIBERNATE_AFTER_SECS: u64 = 300;
+const LEGACY_V1_MAX_LIVE_TABS: usize = 8;
+const LEGACY_V1_MAX_MEMORY_CACHE_MB: usize = 64;
 
 /// Built-in search engines selectable from Blitz settings and the menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -176,10 +179,10 @@ impl Default for PerformanceConfig {
     fn default() -> Self {
         Self {
             auto_hibernate_tabs: true,
-            hibernate_after_secs: 300,
-            max_live_tabs: 8,
+            hibernate_after_secs: 90,
+            max_live_tabs: 3,
             lazy_load_tabs: true,
-            max_memory_cache_mb: 64,
+            max_memory_cache_mb: 32,
             max_cache_entries: 512,
             max_dns_cache_entries: 256,
             dns_cache_max_ttl_secs: 600,
@@ -253,19 +256,37 @@ impl BlitzConfig {
         Ok(cfg)
     }
 
-    /// Upgrade legacy pre-v0.2 built-in defaults (`DuckDuckGo`) to current defaults (Google).
+    /// Upgrade legacy built-in defaults once per schema revision without overwriting
+    /// explicit user customizations:
+    /// - v0 -> v1: legacy `DuckDuckGo` default search/homepage -> Google
+    /// - v1 -> v2: tighter low-RAM default hibernation budget (`max_live_tabs = 3`,
+    ///   `hibernate_after_secs = 90`, `max_memory_cache_mb = 32`)
     ///
     /// Returns `true` if the configuration was updated and should be re-saved.
     pub fn migrate_legacy_defaults(&mut self) -> bool {
         if self.schema_version >= CURRENT_CONFIG_SCHEMA_VERSION {
             return false;
         }
-        let defaults = GeneralConfig::default();
-        if self.general.search_engine_template == LEGACY_SEARCH_TEMPLATE {
-            self.general.search_engine_template = defaults.search_engine_template;
+        if self.schema_version < 1 {
+            let defaults = GeneralConfig::default();
+            if self.general.search_engine_template == LEGACY_SEARCH_TEMPLATE {
+                self.general.search_engine_template = defaults.search_engine_template;
+            }
+            if self.general.homepage == LEGACY_HOMEPAGE {
+                self.general.homepage = defaults.homepage;
+            }
         }
-        if self.general.homepage == LEGACY_HOMEPAGE {
-            self.general.homepage = defaults.homepage;
+        if self.schema_version < 2 {
+            let perf = PerformanceConfig::default();
+            if self.performance.max_live_tabs == LEGACY_V1_MAX_LIVE_TABS {
+                self.performance.max_live_tabs = perf.max_live_tabs;
+            }
+            if self.performance.hibernate_after_secs == LEGACY_V1_HIBERNATE_AFTER_SECS {
+                self.performance.hibernate_after_secs = perf.hibernate_after_secs;
+            }
+            if self.performance.max_memory_cache_mb == LEGACY_V1_MAX_MEMORY_CACHE_MB {
+                self.performance.max_memory_cache_mb = perf.max_memory_cache_mb;
+            }
         }
         self.schema_version = CURRENT_CONFIG_SCHEMA_VERSION;
         true
@@ -413,5 +434,37 @@ restore_session = true
         cfg.general.set_search_engine(SearchEngine::Google);
         assert_eq!(cfg.general.search_engine(), SearchEngine::Google);
         assert_eq!(cfg.general.homepage, "https://servo.org");
+    }
+
+    #[test]
+    fn migrates_v1_default_performance_budget_to_low_ram_v2_without_clobbering_custom() {
+        let v1_default = r"
+schema_version = 1
+
+[performance]
+hibernate_after_secs = 300
+max_live_tabs = 8
+max_memory_cache_mb = 64
+";
+        let mut cfg = BlitzConfig::from_toml_str(v1_default).expect("parse v1 config");
+        assert!(cfg.migrate_legacy_defaults());
+        assert_eq!(cfg.schema_version, CURRENT_CONFIG_SCHEMA_VERSION);
+        assert_eq!(cfg.performance.max_live_tabs, 3);
+        assert_eq!(cfg.performance.hibernate_after_secs, 90);
+        assert_eq!(cfg.performance.max_memory_cache_mb, 32);
+
+        let v1_custom = r"
+schema_version = 1
+
+[performance]
+hibernate_after_secs = 180
+max_live_tabs = 6
+max_memory_cache_mb = 48
+";
+        let mut custom = BlitzConfig::from_toml_str(v1_custom).expect("parse custom v1");
+        assert!(custom.migrate_legacy_defaults());
+        assert_eq!(custom.performance.max_live_tabs, 6);
+        assert_eq!(custom.performance.hibernate_after_secs, 180);
+        assert_eq!(custom.performance.max_memory_cache_mb, 48);
     }
 }

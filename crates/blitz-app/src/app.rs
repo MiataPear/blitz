@@ -43,6 +43,8 @@ const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
 const ENGINE_ANIMATION_FRAME: Duration = Duration::from_millis(16);
 /// Pixels scrolled by one notch of the mouse wheel.
 const WHEEL_NOTCH: f32 = 64.0;
+/// Periodic sweep interval for hibernating idle background tabs.
+const HIBERNATION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Messages delivered to the event loop from other threads.
 #[derive(Debug)]
@@ -117,6 +119,7 @@ pub struct App {
     clicks: Option<Clicks>,
     last_frame: Instant,
     next_minute: Instant,
+    next_hibernation: Instant,
     visible: bool,
     viewport: Option<ViewportRect>,
     error: Option<Box<dyn Error>>,
@@ -156,6 +159,7 @@ impl App {
             clicks: None,
             last_frame: now,
             next_minute: now,
+            next_hibernation: now + HIBERNATION_SWEEP_INTERVAL,
             visible: true,
             viewport: None,
             error: None,
@@ -199,14 +203,40 @@ impl App {
         false
     }
 
-    /// Once a minute: update the clock and let the backend hibernate idle tabs.
+    /// Once a minute: update the Start Page clock.
     fn tick_minute(&mut self, now: Instant) {
         let time = chrono::Local::now();
         self.backend.model.clock = format!("{:02}:{:02}", time.hour(), time.minute());
         self.backend.model.now_unix_secs = time.timestamp();
         let left = 60 - u64::from(time.second().min(59));
         self.next_minute = now + Duration::from_secs(left);
-        self.backend.dispatch(BrowserCommand::TickHibernation);
+    }
+
+    /// Run scheduled clock and tab-hibernation ticks even when input/engine wakes arrive early.
+    fn run_scheduled_ticks(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if now >= self.next_minute {
+            self.tick_minute(now);
+            changed = true;
+        }
+        if now >= self.next_hibernation {
+            self.next_hibernation = now + HIBERNATION_SWEEP_INTERVAL;
+            self.backend.dispatch(BrowserCommand::TickHibernation);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Release transient UI, GPU, and engine caches whenever the OS occludes the window.
+    fn handle_occluded(&mut self, occluded: bool) {
+        self.visible = !occluded;
+        if occluded && let Some(shell) = self.shell.as_mut() {
+            self.ui.trim_memory();
+            shell.artwork.release_start_page(&mut shell.gpu.canvas);
+            shell.gpu.release_chrome_target();
+            self.backend.reclaim_memory();
+        }
+        self.refresh();
     }
 
     /// Pump Servo and refresh chrome / request redraw when page state or frames update.
@@ -306,6 +336,10 @@ impl App {
             && self.ui.scene().page_error.is_none()
             && self.backend.model.expenses.is_none()
             && self.backend.has_live_webview();
+        if live_page {
+            // Free Start Page ASCII wallpaper & clock GPU textures while viewing live web pages.
+            shell.artwork.release_start_page(&mut shell.gpu.canvas);
+        }
 
         // 1. Render Blitz chrome & popovers (or Start Page) into FemtoVG's target.
         let target = shell.gpu.chrome_target(size.width, size.height);
@@ -976,8 +1010,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             let now = Instant::now();
-            if now >= self.next_minute {
-                self.tick_minute(now);
+            if self.run_scheduled_ticks(now) {
                 self.refresh();
             } else {
                 self.sync_engine();
@@ -1157,15 +1190,7 @@ impl ApplicationHandler<UserEvent> for App {
                     .set_page_focused(focused && self.page_owns_keyboard());
                 self.refresh();
             }
-            WindowEvent::Occluded(occluded) => {
-                self.visible = !occluded;
-                if occluded {
-                    self.ui.trim_memory();
-                    shell.artwork.release_start_page(&mut shell.gpu.canvas);
-                    self.backend.reclaim_memory();
-                }
-                self.refresh();
-            }
+            WindowEvent::Occluded(occluded) => self.handle_occluded(occluded),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position),
             WindowEvent::CursorLeft { .. } => {
@@ -1239,10 +1264,14 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(feature = "capture")]
         self.play_demo();
+        let now = Instant::now();
+        if self.run_scheduled_ticks(now) {
+            self.stale = true;
+        }
         if self.stale {
             self.refresh();
         }
-        let mut wake = self.next_minute;
+        let mut wake = self.next_minute.min(self.next_hibernation);
         #[cfg(feature = "capture")]
         if let Some(cue) = self.demo.next() {
             wake = wake.min(cue);

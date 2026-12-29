@@ -542,6 +542,7 @@ impl<E: WebEngine> BrowserController<E> {
             for evicted_id in &evicted {
                 self.engine.destroy_webview(*evicted_id);
             }
+            self.reclaim_memory();
             events.push(BrowserEvent::TabsHibernated(evicted));
         }
 
@@ -578,6 +579,7 @@ impl<E: WebEngine> BrowserController<E> {
                 }
                 events.push(BrowserEvent::TabsHibernated(next.hibernated_tabs));
             }
+            self.reclaim_memory();
             if next.needs_engine_load
                 && let Some(tab) = self.tabs.tab(next.tab_id)
             {
@@ -592,6 +594,7 @@ impl<E: WebEngine> BrowserController<E> {
                 hydrated: next.needs_engine_load,
             });
         } else {
+            self.reclaim_memory();
             self.engine.set_active_tab(self.tabs.active_tab_id());
         }
         Ok(events)
@@ -612,6 +615,7 @@ impl<E: WebEngine> BrowserController<E> {
             for evicted_id in &activation.hibernated_tabs {
                 self.engine.destroy_webview(*evicted_id);
             }
+            self.reclaim_memory();
             events.push(BrowserEvent::TabsHibernated(activation.hibernated_tabs));
         }
 
@@ -1293,5 +1297,55 @@ mod tests {
         let storage = Storage::open_in_memory().expect("in-memory db");
         let controller = BrowserController::new(config, storage, engine);
         assert!(!controller.snapshot().protection.connected);
+    }
+
+    #[test]
+    fn default_low_ram_policy_caps_five_heavy_tabs_to_three_live_webviews() {
+        let config = BlitzConfig::default();
+        assert_eq!(config.performance.max_live_tabs, 3);
+        assert_eq!(config.performance.hibernate_after_secs, 90);
+
+        let engine = MockEngine::new(EngineConfig::from(&config.security));
+        let storage = Storage::open_in_memory().expect("in-memory db");
+        let mut controller = BrowserController::new(config, storage, engine);
+
+        let urls = [
+            "https://www.google.com/search?q=hello+there",
+            "https://discord.com",
+            "https://www.google.com/search?q=what+do+you+mean",
+            "https://www.google.com/search?q=oh+hell+nah",
+            "https://www.youtube.com",
+        ];
+        for (idx, url) in urls.iter().enumerate() {
+            controller
+                .dispatch(
+                    BrowserCommand::OpenTab {
+                        url: (*url).to_string(),
+                        title: None,
+                        activate: true,
+                    },
+                    (idx as u64) * 10,
+                )
+                .expect("open tab");
+        }
+
+        let snap = controller.snapshot();
+        assert_eq!(snap.tabs.len(), 5);
+        assert_eq!(snap.live_tab_count, 3);
+        assert_eq!(snap.live_webview_count, 3);
+        assert_eq!(snap.tabs[0].state, TabState::Hibernated);
+        assert_eq!(snap.tabs[1].state, TabState::Hibernated);
+        assert_eq!(snap.tabs[4].state, TabState::Active);
+
+        // After 90s idle on tab 5, remaining background tabs also hibernate down to 1 live WebView.
+        controller
+            .dispatch(BrowserCommand::TickHibernation, 40 + 95)
+            .expect("hibernation sweep");
+        let after = controller.snapshot();
+        assert_eq!(after.live_tab_count, 1);
+        assert_eq!(after.live_webview_count, 1);
+        assert_eq!(after.tabs[2].state, TabState::Hibernated);
+        assert_eq!(after.tabs[3].state, TabState::Hibernated);
+        assert_eq!(after.tabs[4].state, TabState::Active);
     }
 }

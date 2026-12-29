@@ -104,7 +104,9 @@ void main() {\n\
                 .make_current()
                 .map_err(|error| format!("could not activate Surfman GL context: {error:?}"))?;
 
-            let offscreen = Rc::new(window_context.offscreen_context(phys));
+            // Start offscreen Servo surface at 1x1 so `about:newtab` allocates ~0 GPU bytes
+            // until the first live WebView resizes it to the viewport.
+            let offscreen = Rc::new(window_context.offscreen_context(ServoPhysicalSize::new(1, 1)));
 
             let renderer = {
                 let (device, context) = window_context.surfman_details();
@@ -201,6 +203,14 @@ void main() {\n\
                 RenderTarget::Image(id)
             } else {
                 RenderTarget::Screen
+            }
+        }
+
+        /// Free the fullscreen FemtoVG chrome FBO when the window is occluded or minimized.
+        pub fn release_chrome_target(&mut self) {
+            if let Some((id, _, _)) = self.chrome_image.take() {
+                let _ = self.window_context.make_current();
+                self.canvas.delete_image(id);
             }
         }
 
@@ -358,6 +368,9 @@ mod glutin_gl {
         pub const fn chrome_target(&mut self, _width: u32, _height: u32) -> RenderTarget {
             RenderTarget::Screen
         }
+
+        #[allow(clippy::unused_self)]
+        pub const fn release_chrome_target(&mut self) {}
 
         #[allow(clippy::unused_self)]
         pub const fn prepare_window_composite(&self, _width: u32, _height: u32) {}
