@@ -25,6 +25,67 @@ pub const CURRENT_CONFIG_SCHEMA_VERSION: u32 = 1;
 const LEGACY_SEARCH_TEMPLATE: &str = "https://duckduckgo.com/?q={query}";
 const LEGACY_HOMEPAGE: &str = "https://duckduckgo.com";
 
+/// Built-in search engines selectable from Blitz settings and the menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchEngine {
+    #[default]
+    Google,
+    DuckDuckGo,
+}
+
+impl SearchEngine {
+    /// All built-in search engines in display order.
+    pub const ALL: [Self; 2] = [Self::Google, Self::DuckDuckGo];
+
+    /// Short display label shown in menus and pickers.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Google => "Google",
+            Self::DuckDuckGo => "DuckDuckGo",
+        }
+    }
+
+    /// Default homepage URL associated with this search engine.
+    #[must_use]
+    pub const fn homepage(self) -> &'static str {
+        match self {
+            Self::Google => "https://www.google.com",
+            Self::DuckDuckGo => "https://duckduckgo.com",
+        }
+    }
+
+    /// Omnibox search query URL template containing `{query}`.
+    #[must_use]
+    pub const fn template(self) -> &'static str {
+        match self {
+            Self::Google => "https://www.google.com/search?q={query}",
+            Self::DuckDuckGo => "https://duckduckgo.com/?q={query}",
+        }
+    }
+
+    /// Hint text shown inside empty search and address fields.
+    #[must_use]
+    pub const fn search_placeholder(self) -> &'static str {
+        match self {
+            Self::Google => "Search Google or enter address",
+            Self::DuckDuckGo => "Search DuckDuckGo or enter address",
+        }
+    }
+
+    /// Infer the built-in search engine from a configured query template URL.
+    #[must_use]
+    pub fn from_template(template: &str) -> Self {
+        let lower = template.to_ascii_lowercase();
+        if lower.contains("duckduckgo.com") {
+            Self::DuckDuckGo
+        } else {
+            Self::Google
+        }
+    }
+}
+
 /// Top-level Blitz browser configuration stored as TOML.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +95,7 @@ pub struct BlitzConfig {
     pub general: GeneralConfig,
     pub performance: PerformanceConfig,
     pub security: SecurityConfig,
+    pub privacy: PrivacyConfig,
     pub ui: UiConfig,
 }
 
@@ -44,6 +106,7 @@ impl Default for BlitzConfig {
             general: GeneralConfig::default(),
             performance: PerformanceConfig::default(),
             security: SecurityConfig::default(),
+            privacy: PrivacyConfig::default(),
             ui: UiConfig::default(),
         }
     }
@@ -61,10 +124,29 @@ pub struct GeneralConfig {
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            homepage: "https://www.google.com".to_string(),
-            search_engine_template: "https://www.google.com/search?q={query}".to_string(),
+            homepage: SearchEngine::Google.homepage().to_string(),
+            search_engine_template: SearchEngine::Google.template().to_string(),
             restore_session: true,
         }
+    }
+}
+
+impl GeneralConfig {
+    /// Active built-in search engine derived from [`Self::search_engine_template`].
+    #[must_use]
+    pub fn search_engine(&self) -> SearchEngine {
+        SearchEngine::from_template(&self.search_engine_template)
+    }
+
+    /// Switch the omnibox search engine (and update built-in homepage defaults to match).
+    pub fn set_search_engine(&mut self, engine: SearchEngine) {
+        let is_builtin_home = SearchEngine::ALL
+            .iter()
+            .any(|candidate| self.homepage == candidate.homepage());
+        if is_builtin_home {
+            self.homepage = engine.homepage().to_string();
+        }
+        self.search_engine_template = engine.template().to_string();
     }
 }
 
@@ -101,6 +183,25 @@ impl Default for PerformanceConfig {
             max_cache_entries: 512,
             max_dns_cache_entries: 256,
             dns_cache_max_ttl_secs: 600,
+        }
+    }
+}
+
+/// Engine-level privacy controls. Changes to device exposure take effect after restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacyConfig {
+    /// Disable peripheral/device APIs that expose extra hardware information.
+    pub reduce_device_exposure: bool,
+    /// Remove known campaign and click identifiers from browser-initiated navigation URLs.
+    pub strip_tracking_parameters: bool,
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            reduce_device_exposure: true,
+            strip_tracking_parameters: true,
         }
     }
 }
@@ -250,6 +351,23 @@ mod tests {
     }
 
     #[test]
+    fn older_profiles_get_privacy_defaults_and_overrides_roundtrip() {
+        let old = BlitzConfig::from_toml_str("[general]\nrestore_session = true").unwrap();
+        assert!(old.privacy.reduce_device_exposure);
+        assert!(old.privacy.strip_tracking_parameters);
+        let custom = BlitzConfig::from_toml_str(
+            "[privacy]\nreduce_device_exposure = false\nstrip_tracking_parameters = false",
+        )
+        .unwrap();
+        assert!(!custom.privacy.reduce_device_exposure);
+        assert!(!custom.privacy.strip_tracking_parameters);
+        assert_eq!(
+            BlitzConfig::from_toml_str(&custom.to_toml_string().unwrap()).unwrap(),
+            custom
+        );
+    }
+
+    #[test]
     fn partial_toml_fills_defaults() {
         let raw = r"
 [performance]
@@ -294,5 +412,30 @@ restore_session = true
             cfg.general.search_engine_template,
             "https://duckduckgo.com/?q={query}"
         );
+    }
+
+    #[test]
+    fn switching_search_engine_updates_template_and_builtin_homepage() {
+        let mut cfg = BlitzConfig::default();
+        assert_eq!(cfg.general.search_engine(), SearchEngine::Google);
+
+        cfg.general.set_search_engine(SearchEngine::DuckDuckGo);
+        assert_eq!(cfg.general.search_engine(), SearchEngine::DuckDuckGo);
+        assert_eq!(
+            cfg.general.search_engine_template,
+            "https://duckduckgo.com/?q={query}"
+        );
+        assert_eq!(cfg.general.homepage, "https://duckduckgo.com");
+
+        // Roundtrip via TOML preserves DuckDuckGo selection.
+        let encoded = cfg.to_toml_string().expect("serialize");
+        let decoded = BlitzConfig::from_toml_str(&encoded).expect("parse");
+        assert_eq!(decoded.general.search_engine(), SearchEngine::DuckDuckGo);
+
+        // Custom user homepage stays intact when switching search engines.
+        cfg.general.homepage = "https://servo.org".to_string();
+        cfg.general.set_search_engine(SearchEngine::Google);
+        assert_eq!(cfg.general.search_engine(), SearchEngine::Google);
+        assert_eq!(cfg.general.homepage, "https://servo.org");
     }
 }

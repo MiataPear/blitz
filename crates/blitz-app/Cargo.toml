@@ -15,7 +15,9 @@ name = "blitz"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["servo-backend"]
+# Live Servo + SpiderMonkey rendering engine with zero-copy GPU compositing.
+servo-backend = ["blitz-runtime/servo-backend"]
 # Sample session (`--demo`) and one-frame screenshots (`--capture`) for design review.
 capture = ["dep:png"]
 # Heap allocation profiling via DHAT (`cargo run --profile profiling -p blitz-app --features dhat-heap`).

@@ -1,22 +1,38 @@
 //! Bridge between the interface and the core backend.
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "servo-backend")]
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use blitz_runtime::blitz_adblock::{FilterStore, FilterUpdate, FilterUpdater, HttpSource};
-use blitz_runtime::blitz_config::BlitzConfig;
+use blitz_runtime::blitz_config::{BlitzConfig, SearchEngine};
 use blitz_runtime::blitz_engine::{EngineConfig, MockEngine};
+#[cfg(feature = "servo-backend")]
+use blitz_runtime::blitz_engine::{
+    PageCursor, ServoEngine,
+    servo::{ClipboardDelegate, EventLoopWaker, InputEvent, OffscreenRenderingContext},
+};
 use blitz_runtime::blitz_storage::Storage;
-use blitz_runtime::{BrowserCommand, BrowserController, RuntimeError};
+use blitz_runtime::{BrowserCommand, BrowserController, EngineSync, RuntimeError};
 use blitz_ui::{NEW_TAB_URL, UiModel, WindowControlsStyle};
 
 const HISTORY_LIMIT: usize = 50;
 
+/// Active backend controller: starts as lightweight `MockEngine` before the window exists
+/// (and stays on `MockEngine` for tests / `--capture`), upgrading to live `ServoEngine`
+/// once the window's shared GPU context is ready.
+#[derive(Debug)]
+enum EngineController {
+    Mock(BrowserController<MockEngine>),
+    #[cfg(feature = "servo-backend")]
+    Servo(BrowserController<ServoEngine>),
+}
+
 /// Owns the backend controller and keeps a [`UiModel`] in step with it.
 #[derive(Debug)]
 pub struct Backend {
-    // `MockEngine` until `blitz-engine` ships its Servo implementation of `WebEngine`.
-    controller: BrowserController<MockEngine>,
+    controller: Option<EngineController>,
     config: BlitzConfig,
     config_path: Option<PathBuf>,
     filter_updater: Option<FilterUpdater>,
@@ -44,22 +60,23 @@ impl Backend {
             })
             .unwrap_or_else(in_memory);
         let mut backend = Self::with(config, storage, config_path);
-        if let Err(error) = backend.controller.restore_session(unix_now()) {
+        if let Err(error) = backend.restore_session() {
             eprintln!("blitz: could not restore the last session: {error}");
         }
-        if backend.controller.snapshot().tabs.is_empty() {
+        if backend.snapshot().tabs.is_empty() {
             backend.open_new_tab();
         }
         backend.refresh();
         backend
     }
 
-    /// Build a backend around explicit storage.
+    /// Build a backend around explicit storage (using `MockEngine` until Servo attaches).
     pub fn with(config: BlitzConfig, storage: Storage, config_path: Option<PathBuf>) -> Self {
-        let engine = MockEngine::new(EngineConfig::from(&config.security));
+        let engine = MockEngine::new(EngineConfig::from(&config));
         let mut backend = Self {
             model: UiModel {
                 show_bookmarks_bar: config.ui.show_bookmarks_bar,
+                search_engine: config.general.search_engine(),
                 window_controls: if cfg!(target_os = "macos") {
                     WindowControlsStyle::MacOs
                 } else {
@@ -67,7 +84,11 @@ impl Backend {
                 },
                 ..UiModel::default()
             },
-            controller: BrowserController::new(config.clone(), storage, engine),
+            controller: Some(EngineController::Mock(BrowserController::new(
+                config.clone(),
+                storage,
+                engine,
+            ))),
             config,
             config_path,
             filter_updater: None,
@@ -80,26 +101,91 @@ impl Backend {
 
     /// Download the filter lists and keep them fresh, once the web engine can use them.
     pub fn start_filter_updates(&mut self, deliver: impl FnMut(FilterUpdate) + Send + 'static) {
-        if self.filter_updater.is_some() || !self.model.protection.connected {
+        if self.filter_updater.is_some() || !self.snapshot().protection.connected {
             return;
         }
-        let store = profile_dir().map(|dir| FilterStore::new(dir.join("filters")));
+        let store = self.filter_store();
         match FilterUpdater::start(HttpSource::default(), store, deliver) {
             Ok(updater) => self.filter_updater = Some(updater),
             Err(error) => eprintln!("blitz: ads won't be blocked this session: {error}"),
         }
     }
 
+    fn filter_store(&self) -> Option<FilterStore> {
+        self.config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| FilterStore::new(dir.join("filters")))
+    }
+
     /// Use a filter list that arrived from the background, or log why it did not.
     pub fn apply_filter_update(&mut self, update: FilterUpdate) {
         match update {
             Ok(filters) => {
-                if let Err(error) = self.controller.load_filters(&filters) {
+                let result = match self.controller.as_mut() {
+                    Some(EngineController::Mock(ctrl)) => ctrl.load_filters(&filters),
+                    #[cfg(feature = "servo-backend")]
+                    Some(EngineController::Servo(ctrl)) => ctrl.load_filters(&filters),
+                    None => return,
+                };
+                if let Err(error) = result {
                     eprintln!("blitz: {error}");
                 }
             }
             Err(error) => eprintln!("blitz: {error}"),
         }
+        self.refresh();
+    }
+
+    /// Upgrade the live window backend from pre-window `MockEngine` to real `ServoEngine`,
+    /// preserving open tabs, history, bookmarks, and SQLite storage.
+    #[cfg(feature = "servo-backend")]
+    pub fn attach_servo(
+        &mut self,
+        offscreen: Rc<OffscreenRenderingContext>,
+        waker: Box<dyn EventLoopWaker>,
+        scale_factor: f32,
+        on_frame_ready: Rc<dyn Fn()>,
+        clipboard: Rc<dyn ClipboardDelegate>,
+    ) {
+        if matches!(self.controller, Some(EngineController::Servo(_))) {
+            return;
+        }
+        // Snapshot open tabs into SQLite before swapping engines so the exact tab list transfers.
+        self.run(BrowserCommand::SaveSession);
+        let Some(EngineController::Mock(mock_ctrl)) = self.controller.take() else {
+            return;
+        };
+        let (config, storage) = mock_ctrl.into_parts();
+        let mut servo_engine = ServoEngine::new(
+            EngineConfig::from(&config),
+            offscreen,
+            waker,
+            scale_factor,
+            on_frame_ready,
+        );
+        servo_engine.set_clipboard_delegate(clipboard);
+
+        let mut servo_ctrl = BrowserController::new(config, storage, servo_engine);
+        // Cached lists must be installed before restored pages can issue any requests.
+        if let Some(store) = self.filter_store() {
+            for list in blitz_runtime::blitz_adblock::FilterList::ALL {
+                if let Some((filters, _)) = store.load(list)
+                    && let Err(error) = servo_ctrl.load_filters(&filters)
+                {
+                    eprintln!("blitz: {error}");
+                }
+            }
+        }
+        if let Err(error) = servo_ctrl.restore_session(unix_now()) {
+            eprintln!("blitz: could not hydrate session in Servo: {error}");
+        }
+        let empty = servo_ctrl.snapshot().tabs.is_empty();
+        self.controller = Some(EngineController::Servo(servo_ctrl));
+        if empty {
+            self.open_new_tab();
+        }
+        self.model.engine_paints_page = true;
         self.refresh();
     }
 
@@ -128,7 +214,7 @@ impl Backend {
                 | BrowserCommand::SetPinned { .. }
         );
         self.run(command);
-        self.controller.spin_engine();
+        let _ = self.spin_and_sync();
         if saves_session {
             // Saved as tabs change, so a crash does not lose them.
             self.run(BrowserCommand::SaveSession);
@@ -136,8 +222,131 @@ impl Backend {
         self.refresh();
     }
 
+    /// Pump the rendering engine event loop and reconcile page title/URL/cursor/frame events.
+    pub fn spin_and_sync(&mut self) -> EngineSync {
+        let now = unix_now();
+        let result = match self.controller.as_mut() {
+            Some(EngineController::Mock(ctrl)) => ctrl.spin_and_sync(now),
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.spin_and_sync(now),
+            None => return EngineSync::default(),
+        };
+        match result {
+            Ok(sync) => {
+                if sync.ui_changed {
+                    self.refresh();
+                }
+                sync
+            }
+            Err(error) => {
+                eprintln!("blitz: engine sync error: {error}");
+                EngineSync::default()
+            }
+        }
+    }
+
+    /// Update the `HiDPI` scale factor on the rendering engine.
+    pub fn set_scale_factor(&mut self, scale: f32) {
+        match self.controller.as_mut() {
+            Some(EngineController::Mock(ctrl)) => ctrl.set_scale_factor(scale),
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.set_scale_factor(scale),
+            None => {}
+        }
+    }
+
+    /// Whether the active tab has a live Servo WebView ready to composite.
+    #[must_use]
+    pub fn has_live_webview(&self) -> bool {
+        match self.controller.as_ref() {
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.engine().has_active_webview(),
+            _ => false,
+        }
+    }
+
+    /// Paint the active Servo WebView into its offscreen GPU framebuffer.
+    #[must_use]
+    pub fn paint_active_webview(&self) -> bool {
+        match self.controller.as_ref() {
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.engine().paint_active(),
+            _ => false,
+        }
+    }
+
+    /// Zero-copy GPU blit of the active Servo WebView onto the parent window framebuffer.
+    #[allow(clippy::unused_self)] // No-op when `servo-backend` is disabled.
+    pub fn blit_active_webview(&self, target_rect: (i32, i32, i32, i32)) {
+        #[cfg(feature = "servo-backend")]
+        if let Some(EngineController::Servo(ctrl)) = self.controller.as_ref() {
+            ctrl.engine().blit_to_parent(target_rect);
+        }
+        #[cfg(not(feature = "servo-backend"))]
+        let _ = target_rect;
+    }
+
+    /// Whether the active Servo WebView currently has CSS/RAF animations running.
+    #[cfg(feature = "servo-backend")]
+    #[must_use]
+    pub fn is_engine_animating(&self) -> bool {
+        match self.controller.as_ref() {
+            Some(EngineController::Servo(ctrl)) => {
+                use blitz_runtime::blitz_engine::WebEngine;
+                ctrl.engine().is_animating()
+            }
+            _ => false,
+        }
+    }
+
+    /// Notify the active Servo WebView whether page content has keyboard focus.
+    #[allow(clippy::unused_self)] // No-op when `servo-backend` is disabled.
+    pub fn set_page_focused(&self, focused: bool) {
+        #[cfg(feature = "servo-backend")]
+        if let Some(EngineController::Servo(ctrl)) = self.controller.as_ref() {
+            ctrl.engine().set_active_focused(focused);
+        }
+        #[cfg(not(feature = "servo-backend"))]
+        let _ = focused;
+    }
+
+    /// Forward an input event directly to the active Servo WebView.
+    #[cfg(feature = "servo-backend")]
+    pub fn send_page_input(&self, event: InputEvent) {
+        if let Some(EngineController::Servo(ctrl)) = self.controller.as_ref() {
+            ctrl.engine().send_input_event(event);
+        }
+    }
+
+    /// Latest cursor requested by the active web page.
+    #[cfg(feature = "servo-backend")]
+    #[must_use]
+    pub fn page_cursor(&self) -> PageCursor {
+        match self.controller.as_ref() {
+            Some(EngineController::Servo(ctrl)) => ctrl.engine().active_cursor(),
+            _ => PageCursor::Default,
+        }
+    }
+
+    fn restore_session(&mut self) -> Result<usize, RuntimeError> {
+        let now = unix_now();
+        match self.controller.as_mut() {
+            Some(EngineController::Mock(ctrl)) => ctrl.restore_session(now),
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.restore_session(now),
+            None => Ok(0),
+        }
+    }
+
     fn run(&mut self, command: BrowserCommand) {
-        if let Err(error) = self.controller.dispatch(command, unix_now()) {
+        let now = unix_now();
+        let res = match self.controller.as_mut() {
+            Some(EngineController::Mock(ctrl)) => ctrl.dispatch(command, now),
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.dispatch(command, now),
+            None => return,
+        };
+        if let Err(error) = res {
             eprintln!("blitz: {error}");
         }
     }
@@ -149,9 +358,22 @@ impl Backend {
         self.save_config();
     }
 
+    /// Switch the active search engine (Google or `DuckDuckGo`) and persist to `config.toml`.
+    pub fn set_search_engine(&mut self, engine: SearchEngine) {
+        self.config.general.set_search_engine(engine);
+        self.run(BrowserCommand::SetSearchEngine(engine));
+        self.save_config();
+        self.refresh();
+    }
+
     /// Reclaim idle SQLite, tab metadata, and engine DNS memory.
     pub fn reclaim_memory(&mut self) {
-        self.controller.reclaim_memory();
+        match self.controller.as_mut() {
+            Some(EngineController::Mock(ctrl)) => ctrl.reclaim_memory(),
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.reclaim_memory(),
+            None => {}
+        }
     }
 
     /// Remember the window size for the next launch.
@@ -169,8 +391,17 @@ impl Backend {
         }
     }
 
+    fn snapshot(&self) -> blitz_runtime::BrowserSnapshot {
+        match self.controller.as_ref() {
+            Some(EngineController::Mock(ctrl)) => ctrl.snapshot(),
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.snapshot(),
+            None => unreachable!("controller is always present"),
+        }
+    }
+
     fn refresh(&mut self) {
-        self.model.apply_snapshot(self.controller.snapshot());
+        self.model.apply_snapshot(self.snapshot());
         #[cfg(feature = "capture")]
         if let Some(sample) = self.sample_protection {
             self.model.protection = sample;
@@ -182,11 +413,20 @@ impl Backend {
     }
 
     fn load_lists(&mut self) -> Result<(), RuntimeError> {
-        let mut bookmarks = self.controller.list_bookmarks()?;
+        let (mut bookmarks, history) = match self.controller.as_ref() {
+            Some(EngineController::Mock(ctrl)) => {
+                (ctrl.list_bookmarks()?, ctrl.recent_history(HISTORY_LIMIT)?)
+            }
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => {
+                (ctrl.list_bookmarks()?, ctrl.recent_history(HISTORY_LIMIT)?)
+            }
+            None => return Ok(()),
+        };
         // Storage lists the newest first; the bar reads oldest to newest.
         bookmarks.reverse();
         self.model.bookmarks = bookmarks;
-        self.model.history = self.controller.recent_history(HISTORY_LIMIT)?;
+        self.model.history = history;
         Ok(())
     }
 }
@@ -246,6 +486,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sample_shield_data_cannot_enable_filter_downloads_for_a_mock_engine() {
+        let mut backend = Backend::with(first_run_config(), in_memory(), None);
+        backend.model.protection.connected = true;
+        backend.model.protection.filters_ready = true;
+        backend.start_filter_updates(|_| panic!("mock engine must not start filter updates"));
+        assert!(backend.filter_updater.is_none());
+    }
+
+    #[test]
     fn model_follows_navigation_and_bookmarks() {
         let mut backend = Backend::with(first_run_config(), in_memory(), None);
         backend.open_new_tab();
@@ -275,5 +524,27 @@ mod tests {
 
         backend.dispatch(BrowserCommand::GoBack(tab_id));
         assert!(backend.model.on_new_tab_page());
+
+        backend.set_search_engine(SearchEngine::DuckDuckGo);
+        assert_eq!(backend.model.search_engine, SearchEngine::DuckDuckGo);
+        backend.dispatch(BrowserCommand::Navigate {
+            tab_id,
+            input: "hello chat".to_string(),
+        });
+        assert_eq!(
+            backend.model.active().expect("active tab").url,
+            "https://duckduckgo.com/?q=hello+chat"
+        );
+
+        backend.set_search_engine(SearchEngine::Google);
+        assert_eq!(backend.model.search_engine, SearchEngine::Google);
+        backend.dispatch(BrowserCommand::Navigate {
+            tab_id,
+            input: "hello chat".to_string(),
+        });
+        assert_eq!(
+            backend.model.active().expect("active tab").url,
+            "https://www.google.com/search?q=hello+chat"
+        );
     }
 }

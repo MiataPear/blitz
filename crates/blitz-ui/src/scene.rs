@@ -4,6 +4,7 @@
 //! which use fixed offsets at 1440 x 900.
 
 use accesskit::Role;
+use blitz_runtime::blitz_config::SearchEngine;
 use blitz_runtime::blitz_core::TabId;
 use taffy::prelude::*;
 
@@ -82,6 +83,8 @@ pub enum RowAction {
     NewTab,
     StartPage,
     ShowHistory,
+    ShowSearchEngines,
+    SetSearchEngine(SearchEngine),
     ToggleBookmarksBar,
     ToggleReducedMotion,
     ToggleMinimalShortcuts,
@@ -650,7 +653,7 @@ impl Scene {
         };
         let h = 56.0 + body + 12.0;
         let anchor = match kind {
-            PopoverKind::Menu | PopoverKind::History => Target::Menu,
+            PopoverKind::Menu | PopoverKind::History | PopoverKind::SearchEngines => Target::Menu,
             PopoverKind::Downloads => Target::Downloads,
             PopoverKind::Folder(index) => Target::Folder(index),
             PopoverKind::EditStartPage => Target::EditStartPage,
@@ -748,6 +751,12 @@ fn popover_rows(
                 row("Start page", START_PAGE_KEYS, None, RowAction::StartPage),
                 row("History", HISTORY_KEYS, None, RowAction::ShowHistory),
                 row(
+                    "Search engine",
+                    model.search_engine.label(),
+                    None,
+                    RowAction::ShowSearchEngines,
+                ),
+                row(
                     "Bookmarks bar",
                     "",
                     Some(model.show_bookmarks_bar),
@@ -771,6 +780,22 @@ fn popover_rows(
                 .iter()
                 .take(MAX_LIST_ROWS)
                 .map(|entry| link(display_url(&entry.url), &entry.url))
+                .collect(),
+        ),
+        PopoverKind::SearchEngines => (
+            "Search engine".to_string(),
+            "",
+            280.0,
+            SearchEngine::ALL
+                .into_iter()
+                .map(|engine| {
+                    row(
+                        engine.label(),
+                        "",
+                        Some(model.search_engine == engine),
+                        RowAction::SetSearchEngine(engine),
+                    )
+                })
                 .collect(),
         ),
         PopoverKind::Downloads => (

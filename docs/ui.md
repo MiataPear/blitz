@@ -52,7 +52,7 @@ Scenes: `new-tab`, `shield`, `shield-paused`, `ai`, `ai-chat`, `menu`, `edit`, `
 | Feature | Today | Where to plug it in |
 | --- | --- | --- |
 | Web pages | Placeholder, because `blitz-engine` only has `MockEngine` | Swap the engine in `blitz-app/src/backend.rs`, draw it in `Scene::page`, and set `UiModel::engine_paints_page` |
-| Ad blocking | Finished up to the web engine, so counts stay at 0 | Follow "Connecting Servo" in [adblock.md](adblock.md) |
+| Ad blocking | Servo cancels matching HTTP(S) resources; shield shows readiness, pause, and live session counts | See coverage and the live regression test in [adblock.md](adblock.md) |
 | Blitz AI | Tab sharing and prompts work; replies say no model is connected | `Ui::send_prompt` in `blitz-ui/src/state.rs` |
 | Downloads | Always empty | `PopoverKind::Downloads` in `blitz-ui/src/scene.rs` |
 

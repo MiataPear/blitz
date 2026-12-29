@@ -3,8 +3,9 @@
 Blocks ads and trackers before they are downloaded. The matching is done by
 [`adblock`](https://github.com/brave/adblock-rust), the engine inside Brave (MPL-2.0, like Blitz).
 
-> **Status:** everything up to the web engine works and is tested. Pages are not filtered yet
-> because `blitz-engine` only has `MockEngine`, which never makes a network request.
+Servo's HTTP(S) resource callbacks now enforce the blocker for pages and for requests
+without an associated tab (including worker loads). The shield shows whether the engine
+is connected, whether lists are ready, and actual session counts.
 
 ## How it fits together
 
@@ -35,14 +36,27 @@ Servo wants a URL ──> ContentBlocker::check ──> Allow, or Block(Ads | Tr
 - **Pausing** lasts until the user turns blocking on again or restarts Blitz.
 - **Nothing is downloaded or held in memory** while `WebEngine::blocks_requests` is `false`.
 
-## Connecting Servo
+## Servo integration
 
-1. In `attach_blocker`, keep the `Rc<ContentBlocker>` next to the `WebViewDelegate`.
-2. In `WebViewDelegate::load_web_resource`, describe the load as a `ResourceRequest` and call
-   `check`. Use `ResourceKind::Document` when `is_for_main_frame` is set, otherwise map
-   `destination`. `page_url` is the URL of the tab, not `referrer_url`, which sites can hide.
-3. On `Verdict::Block`, call `load.intercept(..).cancel()`. Otherwise drop `load` and it continues.
-4. Return `true` from `blocks_requests`. Downloads start and the Shield panel goes live by itself.
+- `ServoEngine::attach_blocker` shares the controller's blocker with both the WebView delegate
+  and the global Servo delegate. Replacing lists and pausing apply immediately to both.
+- Fetch destination metadata selects script/image/frame/fetch/etc. rules. Top-level documents
+  remain allowed. We track the tab URL through navigation and redirects so a site's
+  `Referrer-Policy: no-referrer` does not break first-party matching. Loads without a tab use
+  their referrer when available, or the blocker's unknown-source fallback.
+- Rejected loads call `load.intercept(..).cancel()` before the HTTP request is sent.
+- Servo's parser prefetches scripts, images, and stylesheets, then requests them again. Both
+  attempts are cancelled, but the shield counts each URL once per page load.
+- Updates start after the window attaches Servo, rather than while the mock engine is active.
+  Cached lists are installed before restoring live pages. Filter storage follows the backend's
+  explicit profile path; throwaway sessions do not read the user's cache.
+- The controller detects counter changes even when no title, navigation, or frame event arrives,
+  so late fetches refresh the shield.
+
+On a new profile, protection is incomplete until the initial download finishes. The shield
+shows **Blocking starting** during this period. Reload an already-open page after lists are
+ready. A failed update retains any previous lists; an offline profile with no cache cannot
+block yet. A mock-only build shows **Blocking unavailable**.
 
 ## Files
 
@@ -62,6 +76,16 @@ cargo run --release -p blitz-adblock --example check -- https://ads.example/bann
 
 This downloads the real lists and prints what would be blocked.
 
+Run the local live-engine regression test on a machine with a display/GL connection:
+
+```bash
+cargo test -p blitz-engine --features servo-backend servo_cancels_ads -- --ignored --nocapture
+```
+
+It serves a local page with scripts, an iframe, and a worker fetch; verifies that blocked URLs
+never reach the server; checks same-site matching with no referrer; and verifies that pausing
+restores the requests. It does not contact public ad servers.
+
 ## Alternatives considered
 
 | Option | Why not |
@@ -75,3 +99,9 @@ This downloads the real lists and prints what would be blocked.
 - Hiding the empty space an ad leaves behind (cosmetic filters).
 - YouTube ads, which need scripts injected into the page.
 - Turning blocking off for a single site.
+- WebSocket interception: the matcher supports it, but Servo 0.9 exposes HTTP(S) loads through
+  this callback, not WebSocket handshakes.
+- Exact beacon typing: Servo exposes beacons as an empty Fetch destination, so they use
+  fetch rules. Domain rules still apply.
+
+See [privacy.md](privacy.md) for the native privacy controls inspired by CloakBrowser's approach.

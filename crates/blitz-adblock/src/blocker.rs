@@ -30,6 +30,28 @@ pub enum ResourceKind {
 }
 
 impl ResourceKind {
+    /// Translate Fetch's destination metadata without guessing from URL extensions.
+    /// Servo does not distinguish beacons from fetches (both have an empty destination).
+    #[must_use]
+    pub fn from_fetch_destination(destination: &str, is_main_frame: bool) -> Self {
+        if is_main_frame {
+            return Self::Document;
+        }
+        match destination {
+            "document" | "frame" | "iframe" => Self::Subdocument,
+            "script" | "worker" | "sharedworker" | "serviceworker" | "audioworklet"
+            | "paintworklet" | "xslt" => Self::Script,
+            "style" => Self::Stylesheet,
+            "image" => Self::Image,
+            "font" => Self::Font,
+            "audio" | "video" | "track" => Self::Media,
+            "embed" | "object" => Self::Object,
+            "" => Self::Fetch,
+            "report" => Self::Ping,
+            _ => Self::Other,
+        }
+    }
+
     const fn rule_type(self) -> &'static str {
         match self {
             Self::Document => "document",
@@ -110,16 +132,28 @@ impl ContentBlocker {
     /// Decide on a request, and count it if it is blocked.
     #[must_use = "a blocked request has to be cancelled by the caller"]
     pub fn check(&self, request: &ResourceRequest<'_>) -> Verdict {
+        let verdict = self.decide(request);
+        if let Verdict::Block(list) = verdict {
+            self.count(list);
+        }
+        verdict
+    }
+
+    /// Decide on a request without counting it, for engines that may ask twice about one resource.
+    #[must_use = "a blocked request has to be cancelled by the caller"]
+    pub fn decide(&self, request: &ResourceRequest<'_>) -> Verdict {
         // Never leave the user in front of a page that refuses to open.
         if self.is_paused() || request.kind == ResourceKind::Document {
             return Verdict::Allow;
         }
-        let Some(list) = self.matching_list(request) else {
-            return Verdict::Allow;
-        };
+        self.matching_list(request)
+            .map_or(Verdict::Allow, Verdict::Block)
+    }
+
+    /// Add one request blocked by `list` to the session total.
+    pub fn count(&self, list: FilterList) {
         let count = &self.blocked[list.index()];
         count.set(count.get().saturating_add(1));
-        Verdict::Block(list)
     }
 
     fn matching_list(&self, request: &ResourceRequest<'_>) -> Option<FilterList> {
@@ -171,6 +205,40 @@ mod tests {
     use super::*;
 
     const PAGE: &str = "https://news.example/story";
+
+    #[test]
+    fn fetch_metadata_enforces_typed_rules_and_keeps_main_navigation_open() {
+        let blocker = blocker("||ads.example^$script,image,subdocument,xmlhttprequest", "");
+        for destination in [
+            "script",
+            "worker",
+            "serviceworker",
+            "image",
+            "iframe",
+            "document",
+            "",
+        ] {
+            let kind = ResourceKind::from_fetch_destination(destination, false);
+            assert_eq!(
+                check(&blocker, "https://ads.example/resource", kind),
+                Verdict::Block(FilterList::Ads),
+                "{destination}"
+            );
+        }
+        for destination in ["style", "font", "video", "manifest"] {
+            let kind = ResourceKind::from_fetch_destination(destination, false);
+            assert_eq!(
+                check(&blocker, "https://ads.example/resource", kind),
+                Verdict::Allow,
+                "{destination}"
+            );
+        }
+        let kind = ResourceKind::from_fetch_destination("document", true);
+        assert_eq!(
+            check(&blocker, "https://ads.example/", kind),
+            Verdict::Allow
+        );
+    }
 
     fn blocker(ads: &str, trackers: &str) -> ContentBlocker {
         let blocker = ContentBlocker::default();

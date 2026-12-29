@@ -8,9 +8,9 @@
 use std::rc::Rc;
 
 use blitz_adblock::{CompiledList, ContentBlocker, FilterError, FilterList};
-use blitz_config::BlitzConfig;
+use blitz_config::{BlitzConfig, SearchEngine};
 use blitz_core::{BoundedCache, TabId, TabManager, TabPolicy, TabState};
-use blitz_engine::{EngineError, IsolationMode, ViewportRect, WebEngine};
+use blitz_engine::{EngineError, EngineEvent, IsolationMode, PageCursor, ViewportRect, WebEngine};
 use blitz_storage::{Bookmark, HistoryEntry, SavedSessionTab, Storage, StorageError};
 use thiserror::Error;
 
@@ -65,6 +65,8 @@ pub enum BrowserCommand {
     },
     /// Pause or resume the ad blocker for every site. Lasts until Blitz restarts.
     SetBlockingPaused(bool),
+    /// Switch the active omnibox search engine (Google or `DuckDuckGo`).
+    SetSearchEngine(SearchEngine),
     /// Run an idle sweep to hibernate inactive background tabs and reclaim engine RAM.
     TickHibernation,
     /// Persist open tabs to SQLite for lazy startup restore.
@@ -90,6 +92,7 @@ pub enum BrowserEvent {
         url: String,
         bookmarked: bool,
     },
+    SearchEngineChanged(SearchEngine),
     SessionSaved {
         tab_count: usize,
     },
@@ -125,6 +128,7 @@ pub struct BrowserSnapshot {
     pub tabs: Vec<TabSnapshot>,
     pub active_tab: Option<TabId>,
     pub active_url: String,
+    pub search_engine: SearchEngine,
     pub live_tab_count: usize,
     pub live_webview_count: usize,
     pub engine_backend: &'static str,
@@ -133,6 +137,17 @@ pub struct BrowserSnapshot {
     pub cache_bytes: usize,
     pub cache_max_bytes: usize,
     pub protection: ProtectionSnapshot,
+}
+
+/// Summary of UI-relevant changes observed while pumping the live rendering engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineSync {
+    /// Tab metadata (URL, title, history) changed and UI layout should refresh.
+    pub ui_changed: bool,
+    /// The active web page produced a new GPU frame to repaint.
+    pub frame_ready: bool,
+    /// Updated cursor requested by web page content under the pointer.
+    pub cursor: Option<PageCursor>,
 }
 
 /// Core backend orchestrator combining configuration, SQLite persistence,
@@ -146,6 +161,7 @@ pub struct BrowserController<E: WebEngine> {
     engine: E,
     /// Shared with `engine`, which asks it about every request.
     blocker: Rc<ContentBlocker>,
+    last_blocked: [u32; 2],
     viewport: ViewportRect,
 }
 
@@ -173,6 +189,7 @@ impl<E: WebEngine> BrowserController<E> {
             cache,
             engine,
             blocker,
+            last_blocked: [0, 0],
             viewport,
         }
     }
@@ -181,6 +198,36 @@ impl<E: WebEngine> BrowserController<E> {
     #[must_use]
     pub const fn config(&self) -> &BlitzConfig {
         &self.config
+    }
+
+    /// Consume this controller and return its configuration and open SQLite storage
+    /// (used when upgrading from the pre-window mock shell to a live Servo engine).
+    #[must_use]
+    pub fn into_parts(self) -> (BlitzConfig, Storage) {
+        (self.config, self.storage)
+    }
+
+    /// Borrow the underlying rendering engine.
+    #[must_use]
+    pub const fn engine(&self) -> &E {
+        &self.engine
+    }
+
+    /// Mutably borrow the underlying rendering engine.
+    #[must_use]
+    pub const fn engine_mut(&mut self) -> &mut E {
+        &mut self.engine
+    }
+
+    /// Whether the active engine paints live web pages into the viewport.
+    #[must_use]
+    pub fn engine_paints_page(&self) -> bool {
+        self.engine.paints_page()
+    }
+
+    /// Update `HiDPI` scale factor across all live engine WebViews.
+    pub fn set_scale_factor(&mut self, scale: f32) {
+        self.engine.set_scale_factor(scale);
     }
 
     /// Restore previously saved session tabs lazily from SQLite (zero WebViews until focused).
@@ -261,6 +308,10 @@ impl<E: WebEngine> BrowserController<E> {
                 self.blocker.set_paused(paused);
                 Ok(Vec::new())
             }
+            BrowserCommand::SetSearchEngine(engine) => {
+                self.config.general.set_search_engine(engine);
+                Ok(vec![BrowserEvent::SearchEngineChanged(engine)])
+            }
             BrowserCommand::TickHibernation => Ok(self.handle_hibernation_tick(now_secs)),
             BrowserCommand::SaveSession => self.handle_save_session(),
         }
@@ -269,6 +320,71 @@ impl<E: WebEngine> BrowserController<E> {
     /// Pump the underlying rendering engine event loop.
     pub fn spin_engine(&mut self) {
         self.engine.spin_event_loop();
+    }
+
+    /// Pump the engine event loop and reconcile asynchronous WebView events (in-page link
+    /// navigations, page titles, cursors, and frame readiness) into [`TabManager`] & SQLite.
+    pub fn spin_and_sync(&mut self, now_secs: u64) -> Result<EngineSync, RuntimeError> {
+        self.engine.spin_event_loop();
+        let events = self.engine.drain_events();
+        let mut sync = EngineSync::default();
+        let blocked = FilterList::ALL.map(|list| self.blocker.blocked(list));
+        sync.ui_changed = blocked != self.last_blocked;
+        self.last_blocked = blocked;
+        let mut session_dirty = false;
+
+        for event in events {
+            match event {
+                EngineEvent::TitleChanged { tab_id, title } => {
+                    if self.tabs.set_title(tab_id, title) {
+                        sync.ui_changed = true;
+                        session_dirty = true;
+                    }
+                }
+                EngineEvent::UrlChanged {
+                    tab_id,
+                    url,
+                    replace_current,
+                } => {
+                    if let Some(tab) = self.tabs.tab(tab_id)
+                        && tab.url != url
+                    {
+                        let title = derive_title_from_url(&url);
+                        if replace_current {
+                            self.tabs.replace_current_url(tab_id, &url, &title);
+                        } else {
+                            self.tabs.navigate(tab_id, &url, &title);
+                        }
+                        self.record_visit_if_navigable(&url, &title, now_secs)?;
+                        sync.ui_changed = true;
+                        session_dirty = true;
+                    }
+                }
+                EngineEvent::LoadStatusChanged { .. } => {
+                    sync.ui_changed = true;
+                }
+                EngineEvent::CursorChanged { tab_id, cursor } => {
+                    if self.tabs.active_tab_id() == Some(tab_id) {
+                        sync.cursor = Some(cursor);
+                    }
+                }
+                EngineEvent::NewFrameReady { tab_id } => {
+                    if self.tabs.active_tab_id() == Some(tab_id) {
+                        sync.frame_ready = true;
+                    }
+                }
+                EngineEvent::OpenNewTab { url } => {
+                    let _ = self.handle_open_tab(&url, None, true, now_secs)?;
+                    sync.ui_changed = true;
+                    session_dirty = true;
+                }
+            }
+        }
+
+        if session_dirty {
+            let _ = self.handle_save_session()?;
+        }
+        Ok(sync)
     }
 
     /// Build a UI-ready immutable snapshot of current backend state.
@@ -298,6 +414,7 @@ impl<E: WebEngine> BrowserController<E> {
             tabs,
             active_tab: self.tabs.active_tab_id(),
             active_url,
+            search_engine: self.config.general.search_engine(),
             live_tab_count: self.tabs.live_tab_count(),
             live_webview_count: self.engine.live_view_count(),
             engine_backend: self.engine.backend_name(),
@@ -360,6 +477,15 @@ impl<E: WebEngine> BrowserController<E> {
     /// and RFC 3986 percent-encodes everything else into the configured search engine (Google by default).
     #[must_use]
     pub fn resolve_omnibox_input(&self, raw: &str) -> String {
+        let resolved = self.resolve_input(raw);
+        if self.config.privacy.strip_tracking_parameters {
+            blitz_engine::privacy::clean_navigation_url(&resolved).into_owned()
+        } else {
+            resolved
+        }
+    }
+
+    fn resolve_input(&self, raw: &str) -> String {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return self.config.general.homepage.clone();
@@ -384,7 +510,11 @@ impl<E: WebEngine> BrowserController<E> {
     }
 
     fn normalize_explicit_scheme(&self, trimmed: &str) -> Option<String> {
-        if trimmed.starts_with("https://") || trimmed.starts_with("about:") {
+        if trimmed.starts_with("https://")
+            || trimmed.starts_with("about:")
+            || trimmed.starts_with("data:")
+            || trimmed.starts_with("file://")
+        {
             return Some(trimmed.to_string());
         }
         if let Some(rest) = trimmed.strip_prefix("http://") {
@@ -427,6 +557,7 @@ impl<E: WebEngine> BrowserController<E> {
         if activate {
             self.engine
                 .create_webview(tab_id, &resolved, self.viewport)?;
+            self.engine.set_active_tab(Some(tab_id));
             self.record_visit_if_navigable(&resolved, &tab_title, now_secs)?;
             events.push(BrowserEvent::TabActivated {
                 tab_id,
@@ -463,11 +594,14 @@ impl<E: WebEngine> BrowserController<E> {
                 self.engine
                     .create_webview(next.tab_id, &url, self.viewport)?;
             }
+            self.engine.set_active_tab(Some(next.tab_id));
             events.push(BrowserEvent::TabActivated {
                 tab_id: next.tab_id,
                 restored_scroll_y: next.restored_scroll_y,
                 hydrated: next.needs_engine_load,
             });
+        } else {
+            self.engine.set_active_tab(self.tabs.active_tab_id());
         }
         Ok(events)
     }
@@ -498,6 +632,7 @@ impl<E: WebEngine> BrowserController<E> {
             self.engine.create_webview(id, &url, self.viewport)?;
             self.record_visit_if_navigable(&url, &title, now_secs)?;
         }
+        self.engine.set_active_tab(Some(id));
 
         events.push(BrowserEvent::TabActivated {
             tab_id: id,
@@ -578,7 +713,7 @@ impl<E: WebEngine> BrowserController<E> {
         };
         let url = tab.url.clone();
         if tab.state.is_live() {
-            self.engine.navigate(tab_id, &url)?;
+            self.engine.reload(tab_id, &url)?;
         } else {
             self.engine.create_webview(tab_id, &url, self.viewport)?;
         }
@@ -1094,5 +1229,139 @@ mod tests {
         let storage = Storage::open_in_memory().expect("in-memory db");
         let controller = BrowserController::new(config, storage, engine);
         assert!(!controller.snapshot().protection.connected);
+    }
+
+    #[test]
+    fn late_blocked_requests_trigger_a_shield_refresh() {
+        let config = BlitzConfig::default();
+        let engine = MockEngine::new(EngineConfig::from(&config.security)).with_request_blocking();
+        let mut ctrl = BrowserController::new(config, Storage::open_in_memory().unwrap(), engine);
+        ctrl.dispatch(
+            BrowserCommand::OpenTab {
+                url: "https://news.example".into(),
+                title: None,
+                activate: true,
+            },
+            0,
+        )
+        .unwrap();
+        ctrl.load_filters(&CompiledList::compile(
+            FilterList::Ads,
+            "||ads.example^".into(),
+        ))
+        .unwrap();
+        let _ = ctrl.spin_and_sync(1).unwrap();
+        let tab = ctrl.snapshot().active_tab.unwrap();
+        assert_eq!(
+            ctrl.engine()
+                .simulate_request(tab, "https://ads.example/ad.js", ResourceKind::Script)
+                .unwrap(),
+            Verdict::Block(FilterList::Ads)
+        );
+        assert!(ctrl.spin_and_sync(2).unwrap().ui_changed);
+        assert_eq!(ctrl.snapshot().protection.ads_blocked, 1);
+        assert!(!ctrl.spin_and_sync(3).unwrap().ui_changed);
+    }
+
+    #[test]
+    fn navigation_removes_tracking_without_reencoding_functional_parameters() {
+        let ctrl = test_controller();
+        assert_eq!(
+            ctrl.resolve_omnibox_input(
+                "https://shop.example/item?utm_source=mail&id=3&q=a%20b&fbclid=123&q=c+d#details"
+            ),
+            "https://shop.example/item?id=3&q=a%20b&q=c+d#details"
+        );
+        for url in [
+            "https://shop.example/item?signature=abc&utm_source=mail",
+            "https://shop.example/item?X-Amz-Signature=abc&fbclid=123",
+            "https://shop.example/item?ref=friend&token=abc#utm_source=x",
+            "about:newtab",
+        ] {
+            assert_eq!(ctrl.resolve_omnibox_input(url), url);
+        }
+    }
+
+    #[test]
+    fn tracking_cleanup_can_be_disabled_in_the_profile() {
+        let config =
+            BlitzConfig::from_toml_str("[privacy]\nstrip_tracking_parameters = false").unwrap();
+        let engine = MockEngine::new(EngineConfig::from(&config));
+        let ctrl = BrowserController::new(config, Storage::open_in_memory().unwrap(), engine);
+        let url = "https://shop.example/?utm_source=mail&id=3";
+        assert_eq!(ctrl.resolve_omnibox_input(url), url);
+    }
+
+    #[test]
+    fn switching_search_engine_routes_queries_to_duckduckgo_and_back_to_google() {
+        let mut ctrl = test_controller();
+        assert_eq!(ctrl.snapshot().search_engine, SearchEngine::Google);
+        assert_eq!(
+            ctrl.resolve_omnibox_input("hello chat"),
+            "https://www.google.com/search?q=hello+chat"
+        );
+
+        let events = ctrl
+            .dispatch(
+                BrowserCommand::SetSearchEngine(SearchEngine::DuckDuckGo),
+                10,
+            )
+            .expect("switch to duckduckgo");
+        assert_eq!(
+            events,
+            vec![BrowserEvent::SearchEngineChanged(SearchEngine::DuckDuckGo)]
+        );
+        assert_eq!(ctrl.snapshot().search_engine, SearchEngine::DuckDuckGo);
+        assert_eq!(
+            ctrl.resolve_omnibox_input("hello chat"),
+            "https://duckduckgo.com/?q=hello+chat"
+        );
+
+        ctrl.dispatch(BrowserCommand::SetSearchEngine(SearchEngine::Google), 20)
+            .expect("switch back to google");
+        assert_eq!(ctrl.snapshot().search_engine, SearchEngine::Google);
+        assert_eq!(
+            ctrl.resolve_omnibox_input("hello chat"),
+            "https://www.google.com/search?q=hello+chat"
+        );
+    }
+
+    #[test]
+    fn redirect_url_replacement_preserves_single_step_back_navigation() {
+        let mut ctrl = test_controller();
+        ctrl.dispatch(
+            BrowserCommand::OpenTab {
+                url: "about:newtab".to_string(),
+                title: Some("New tab".to_string()),
+                activate: true,
+            },
+            10,
+        )
+        .expect("open start page");
+        let tab_id = ctrl.snapshot().active_tab.expect("active tab");
+        ctrl.dispatch(
+            BrowserCommand::Navigate {
+                tab_id,
+                input: "hello chat".to_string(),
+            },
+            20,
+        )
+        .expect("search");
+
+        // Simulate Google appending `&sei=...` via history.replaceState.
+        ctrl.tabs.replace_current_url(
+            tab_id,
+            "https://www.google.com/search?q=hello+chat&sei=abc123",
+            "hello chat - Google Search",
+        );
+        assert_eq!(
+            ctrl.snapshot().active_url,
+            "https://www.google.com/search?q=hello+chat&sei=abc123"
+        );
+
+        // One Back press returns straight to Start Page instead of looping on the pre-redirect URL.
+        ctrl.dispatch(BrowserCommand::GoBack(tab_id), 30)
+            .expect("go back");
+        assert_eq!(ctrl.snapshot().active_url, "about:newtab");
     }
 }

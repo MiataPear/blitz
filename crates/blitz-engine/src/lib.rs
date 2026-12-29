@@ -1,17 +1,70 @@
 //! Browser rendering engine abstraction isolating Blitz from Servo + SpiderMonkey internals.
 
 pub mod dns;
+pub mod privacy;
 pub mod servo_backend;
+#[cfg(any(feature = "servo-backend", test))]
+mod servo_preferences;
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use blitz_adblock::{ContentBlocker, ResourceKind, ResourceRequest, Verdict};
-use blitz_config::SecurityConfig;
+use blitz_config::{BlitzConfig, PrivacyConfig, SecurityConfig};
 use blitz_core::TabId;
 use thiserror::Error;
 
 pub use dns::{DnsError, DnsLookup, DnsRecord, DnsResolver, DnsTransport, SystemDnsTransport};
+#[cfg(feature = "servo-backend")]
+pub use {dpi, euclid, rustls, servo, servo_backend::ServoEngine, url};
+
+/// Cursor style requested by web page content under the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PageCursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    Wait,
+    Crosshair,
+    Move,
+    NotAllowed,
+    Grab,
+    Grabbing,
+    ResizeEW,
+    ResizeNS,
+    ResizeNESW,
+    ResizeNWSE,
+}
+
+/// Asynchronous notifications emitted by a live rendering engine (such as Servo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineEvent {
+    TitleChanged {
+        tab_id: TabId,
+        title: String,
+    },
+    UrlChanged {
+        tab_id: TabId,
+        url: String,
+        /// `true` for in-place redirects / `history.replaceState`; `false` for new history entries.
+        replace_current: bool,
+    },
+    LoadStatusChanged {
+        tab_id: TabId,
+        loading: bool,
+    },
+    CursorChanged {
+        tab_id: TabId,
+        cursor: PageCursor,
+    },
+    NewFrameReady {
+        tab_id: TabId,
+    },
+    OpenNewTab {
+        url: String,
+    },
+}
 
 /// Process-isolation strategy enforced by the engine backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +81,7 @@ pub struct EngineConfig {
     pub isolation: IsolationMode,
     pub enable_sandbox: bool,
     pub https_first: bool,
+    pub privacy: PrivacyConfig,
 }
 
 impl From<&SecurityConfig> for EngineConfig {
@@ -40,6 +94,16 @@ impl From<&SecurityConfig> for EngineConfig {
             },
             enable_sandbox: cfg.enable_sandbox,
             https_first: cfg.https_first,
+            privacy: PrivacyConfig::default(),
+        }
+    }
+}
+
+impl From<&BlitzConfig> for EngineConfig {
+    fn from(cfg: &BlitzConfig) -> Self {
+        Self {
+            privacy: cfg.privacy,
+            ..Self::from(&cfg.security)
         }
     }
 }
@@ -96,6 +160,31 @@ pub trait WebEngine {
     ///
     /// Filter lists are downloaded, and the UI claims protection, based on this answer.
     fn blocks_requests(&self) -> bool;
+    /// Reload an existing live WebView (defaults to re-navigating when unsupported).
+    fn reload(&mut self, tab_id: TabId, url: &str) -> Result<(), EngineError> {
+        self.navigate(tab_id, url)
+    }
+
+    /// Notify the engine which tab is currently visible in the viewport.
+    fn set_active_tab(&mut self, _tab_id: Option<TabId>) {}
+
+    /// Update the `HiDPI` scale factor for all live WebViews.
+    fn set_scale_factor(&mut self, _scale: f32) {}
+
+    /// Whether this engine paints live web content directly into the viewport.
+    fn paints_page(&self) -> bool {
+        false
+    }
+
+    /// Whether any active WebView currently has CSS/RAF animations running.
+    fn is_animating(&self) -> bool {
+        false
+    }
+
+    /// Drain asynchronous events emitted by the engine since the last call.
+    fn drain_events(&mut self) -> Vec<EngineEvent> {
+        Vec::new()
+    }
 
     /// Pump one tick of the engine event loop (maps to `Servo::spin_event_loop`).
     fn spin_event_loop(&mut self);
@@ -282,6 +371,7 @@ mod tests {
             isolation: IsolationMode::MultiProcessSandboxed,
             enable_sandbox: true,
             https_first: true,
+            privacy: PrivacyConfig::default(),
         };
         let mut engine = MockEngine::new(cfg);
         let vp = ViewportRect {

@@ -8,6 +8,10 @@ FROM rust:1.92-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
+    clang \
+    libclang-dev \
+    cmake \
+    curl \
     libx11-dev \
     libxcb1-dev \
     libxcb-render0-dev \

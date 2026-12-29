@@ -24,6 +24,7 @@ pub mod text;
 pub mod theme;
 
 pub use access::{access_tree, target_for_node};
+pub use blitz_runtime::blitz_config::SearchEngine;
 pub use model::{NEW_TAB_URL, Protection, UiModel, WindowControlsStyle};
 pub use paint::Artwork;
 pub use scene::{MIN_WINDOW, Target};

@@ -33,6 +33,10 @@ cargo run -p blitz-app --features capture -- --capture preview.png --scene new-t
 
 Set `BLITZ_PROFILE` to a custom directory to isolate settings, history, and bookmarks.
 
+Blitz blocks HTTP(S) ads and trackers through Servo and includes configurable native privacy
+controls. See [ad blocking](docs/adblock.md) and [privacy](docs/privacy.md) for setup, verification,
+and current coverage.
+
 ### Local Quality Gate (Native Rust or Docker fallback)
 
 ```bash

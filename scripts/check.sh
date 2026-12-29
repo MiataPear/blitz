@@ -14,6 +14,8 @@ if command -v cargo >/dev/null 2>&1; then
   cargo fmt --all -- --check
   echo "--> cargo clippy --workspace --all-targets --all-features -- -D warnings"
   cargo clippy --workspace --all-targets --all-features -- -D warnings
+  echo "--> cargo clippy -p blitz-app --no-default-features --all-targets -- -D warnings"
+  cargo clippy -p blitz-app --no-default-features --all-targets -- -D warnings
   echo "--> cargo test --workspace --all-features"
   cargo test --workspace --all-features
   echo "--> cargo run -p blitz-runtime -- --smoke"

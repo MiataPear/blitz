@@ -148,7 +148,7 @@ impl Artwork {
 }
 
 impl Ui {
-    /// Paint a frame. The canvas must already be sized to the window in physical pixels.
+    /// Paint a frame to the default screen render target.
     pub fn paint<R: Renderer>(
         &mut self,
         canvas: &mut Canvas<R>,
@@ -156,6 +156,20 @@ impl Ui {
         model: &UiModel,
         scale: f32,
         now: Instant,
+    ) {
+        self.paint_to(canvas, artwork, model, scale, now, RenderTarget::Screen);
+    }
+
+    /// Paint a frame into an explicit [`RenderTarget`] (e.g. an offscreen chrome texture
+    /// composited over a live Servo web page).
+    pub fn paint_to<R: Renderer>(
+        &mut self,
+        canvas: &mut Canvas<R>,
+        artwork: &mut Artwork,
+        model: &UiModel,
+        scale: f32,
+        now: Instant,
+        target: RenderTarget,
     ) {
         self.advance_wallpaper(now);
         if !self.popover_motion.is_active(now) {
@@ -168,9 +182,17 @@ impl Ui {
             artwork.release_wallpaper(canvas);
         }
 
+        canvas.set_render_target(target);
         let (width, height) = (canvas.width(), canvas.height());
         canvas.reset();
-        canvas.clear_rect(0, 0, width, height, theme::SURFACE_PAGE);
+        // When a live web engine renders `Scene::page` beneath us into a separate target,
+        // clear the chrome layer to transparent so web pixels show through cleanly.
+        let clear = if model.engine_paints_page && !model.on_new_tab_page() {
+            Color::rgba(0, 0, 0, 0)
+        } else {
+            theme::SURFACE_PAGE
+        };
+        canvas.clear_rect(0, 0, width, height, clear);
         canvas.scale(scale, scale);
 
         let scene = std::mem::take(&mut self.scene);
@@ -669,7 +691,7 @@ impl<R: Renderer> Painter<'_, R> {
         if focused {
             self.single_line_field(
                 Target::Address,
-                "Search or enter address",
+                self.model.search_engine.search_placeholder(),
                 rect.y + 11.0,
                 18.0,
             );
@@ -835,7 +857,7 @@ impl<R: Renderer> Painter<'_, R> {
         self.icon(Icon::Search, search.child(25.0, 26.0, 18.0, 18.0), None);
         self.single_line_field(
             Target::Search,
-            "Search or enter address",
+            self.model.search_engine.search_placeholder(),
             search.y + 23.0,
             SEARCH_TEXT.line_height(),
         );
@@ -1276,6 +1298,10 @@ impl<R: Renderer> Painter<'_, R> {
         self.shape(card, 14.0, Corner::Round, fill);
         let (label, color) = if paused {
             ("Blocking paused", theme::ACCENT_GOLD)
+        } else if !self.model.protection.connected {
+            ("Blocking unavailable", theme::ACCENT_GOLD)
+        } else if !self.model.protection.filters_ready {
+            ("Blocking starting", theme::ACCENT_GOLD)
         } else {
             ("Blocking active", theme::STATUS_PROTECTED)
         };
