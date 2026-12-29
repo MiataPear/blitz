@@ -53,6 +53,7 @@ impl Harness {
                 tabs,
                 active_tab: Some(TabId(1)),
                 show_bookmarks_bar: true,
+                clock: "21:08".to_string(),
                 ..UiModel::default()
             },
             now: Instant::now(),
@@ -318,11 +319,22 @@ fn screen_readers_see_the_same_controls() {
         .iter()
         .filter(|r| r.target.is_some())
         .count();
-    assert_eq!(update.nodes.len(), targets + 1);
+    // Every control, plus the window and the clock.
+    assert_eq!(update.nodes.len(), targets + 2);
     assert_eq!(target_for_node(&app.ui, update.focus), Some(Target::Search));
     for (_, node) in &update.nodes {
-        assert!(node.label().is_some_and(|label| !label.is_empty()));
+        // Plain text carries its words in the value, controls in the label.
+        let words = node.label().or(node.value());
+        assert!(words.is_some_and(|words| !words.is_empty()));
     }
+    let clock = app.model.clock.as_str();
+    let spoken = |update: &accesskit::TreeUpdate| {
+        let mut nodes = update.nodes.iter();
+        nodes.any(|(_, node)| node.value() == Some(clock))
+    };
+    assert!(spoken(&update));
+    let page = Harness::new(&["https://servo.org"]);
+    assert!(!spoken(&access_tree(&page.ui, &page.model, 1.0)));
 }
 
 #[test]

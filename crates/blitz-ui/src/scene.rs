@@ -69,7 +69,7 @@ pub enum Target {
 }
 
 impl Target {
-    /// Text fields take typed input and show a gold outline while focused.
+    /// Text fields take typed input and show a bright outline while focused.
     #[must_use]
     pub const fn is_field(self) -> bool {
         matches!(self, Self::Address | Self::Search | Self::Prompt)
@@ -387,21 +387,21 @@ impl Scene {
 
         self.add(
             Target::Back,
-            bar.child(14.0, 6.0, 39.0, 44.0),
+            bar.child(14.0, 6.0, 44.0, 44.0),
             Role::Button,
             "Back",
         );
         self.set_last(active.is_some_and(|t| t.can_go_back), None);
         self.add(
             Target::Forward,
-            bar.child(53.0, 6.0, 39.0, 44.0),
+            bar.child(58.0, 6.0, 44.0, 44.0),
             Role::Button,
             "Forward",
         );
         self.set_last(active.is_some_and(|t| t.can_go_forward), None);
         self.add(
             Target::Reload,
-            bar.child(97.0, 6.0, 44.0, 44.0),
+            bar.child(107.0, 6.0, 44.0, 44.0),
             Role::Button,
             "Refresh",
         );
@@ -511,7 +511,7 @@ impl Scene {
         let shift = ((page.h - 758.0) * 0.4).max(-140.0);
         let cx = page.center().0;
         let search_w = (page.w - 48.0).min(658.0);
-        let search = Rect::new(cx - search_w / 2.0, page.y + 300.0 + shift, search_w, 70.0);
+        let search = Rect::new(cx - search_w / 2.0, page.y + 304.0 + shift, search_w, 56.0);
         self.add(
             Target::Search,
             search,
@@ -524,7 +524,7 @@ impl Scene {
         for (index, shortcut) in SHORTCUTS.iter().enumerate() {
             let center = cx + (index as f32 - 2.0) * pitch;
             let height = if state.minimal_shortcuts { 78.0 } else { 94.0 };
-            let rect = Rect::new(center - 39.0, page.y + 408.0 + shift, 78.0, height);
+            let rect = Rect::new(center - 39.0, page.y + 400.0 + shift, 78.0, height);
             shortcuts.push(rect);
             self.add(Target::Shortcut(index), rect, Role::Link, shortcut.label);
         }
@@ -546,7 +546,7 @@ impl Scene {
         );
 
         self.start = Some(StartPage {
-            clock_top: page.y + 172.0 + shift,
+            clock_top: page.y + 166.0 + shift,
             search,
             shortcuts,
             controls,
@@ -884,7 +884,7 @@ fn try_place_bands(
     };
 
     let title = tree.new_leaf(band(theme::TITLE_BAR_HEIGHT))?;
-    let left = tree.new_leaf(side(150.0))?;
+    let left = tree.new_leaf(side(160.0))?;
     let address = tree.new_leaf(Style {
         flex_basis: length(240.0),
         flex_grow: 1.0,
@@ -1013,9 +1013,14 @@ mod tests {
         assert_eq!(scene.tabs[1].rect.x.to_bits(), 221.0_f32.to_bits());
         assert_eq!(scene.tabs[5].rect.x.to_bits(), 1017.0_f32.to_bits());
         assert_eq!(scene.new_tab, Rect::new(1222.0, 11.0, 30.0, 30.0));
-        let start = scene.start.expect("start page");
-        assert_eq!(start.search, Rect::new(391.0, 442.0, 658.0, 70.0));
-        assert_eq!(start.shortcuts[0], Rect::new(461.0, 550.0, 78.0, 94.0));
+        let start = scene.start.as_ref().expect("start page");
+        assert_eq!(start.search, Rect::new(391.0, 446.0, 658.0, 56.0));
+        assert_eq!(start.shortcuts[0], Rect::new(461.0, 542.0, 78.0, 94.0));
+        assert_eq!(start.clock_top.to_bits(), 308.0_f32.to_bits());
+        let back = scene.region(Target::Back).expect("back").rect;
+        let forward = scene.region(Target::Forward).expect("forward").rect;
+        assert_eq!(back, Rect::new(14.0, 54.0, 44.0, 44.0));
+        assert_eq!(forward, Rect::new(58.0, 54.0, 44.0, 44.0));
         assert_eq!(start.controls, Rect::new(1156.0, 837.0, 252.0, 46.0));
 
         state.ai_open = true;

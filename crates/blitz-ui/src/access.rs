@@ -11,6 +11,8 @@ use crate::scene::{Region, Target};
 use crate::state::Ui;
 
 const ROOT: NodeId = NodeId(0);
+/// Even, so it can never match a control's id.
+const CLOCK: NodeId = NodeId(2);
 
 /// Stable node id for a target, so screen readers can track a control across frames.
 fn node_id(target: Target) -> NodeId {
@@ -42,6 +44,14 @@ pub fn access_tree(ui: &Ui, model: &UiModel, scale: f64) -> TreeUpdate {
         let id = node_id(target);
         children.push(id);
         nodes.push((id, describe(ui, region, target, scale)));
+    }
+
+    // The clock is drawn as character art, so its time is spelled out here.
+    if ui.scene().start.is_some() && !model.clock.is_empty() {
+        let mut clock = Node::new(Role::Label);
+        clock.set_value(model.clock.clone());
+        children.push(CLOCK);
+        nodes.push((CLOCK, clock));
     }
 
     let mut root = Node::new(Role::Window);

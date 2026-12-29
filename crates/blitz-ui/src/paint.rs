@@ -6,6 +6,7 @@ use femtovg::{
     Canvas, Color, ImageFlags, ImageId, LineCap, Paint, Path, PixelFormat, RenderTarget, Renderer,
 };
 
+use crate::clock;
 use crate::geometry::{Corner, Rect, rounded_rect};
 use crate::icons::{Icon, IconSet};
 use crate::model::{NEW_TAB_URL, SHORTCUTS, UiModel, display_url, host};
@@ -18,7 +19,7 @@ use crate::state::{PROMPT_LINE, PopoverKind, Ui, first_visible_line, line_of};
 use crate::text::{Face, TextStyle};
 use crate::theme::{self, with_alpha};
 
-const CLOCK: TextStyle = TextStyle::new(Face::Medium, 84.0).tracked(-4.0);
+const CLOCK: TextStyle = TextStyle::new(Face::MonoSemiBold, clock::SIZE);
 const PANEL_TITLE: TextStyle = TextStyle::new(Face::SemiBold, 18.0);
 const AI_TITLE: TextStyle = TextStyle::new(Face::SemiBold, 17.0);
 const HEADING: TextStyle = TextStyle::new(Face::Medium, 28.0);
@@ -81,17 +82,38 @@ const BUTTERFLIES: [Butterfly; 7] = [
     butterfly(4.0, (95.4, 435.2), -14.0, 0.31),
 ];
 
-/// GPU resources that belong to one canvas: icons and pre-rendered wallpaper art.
+/// The clock's art, rendered for one time at one scale.
+#[derive(Debug)]
+struct ClockImage {
+    time: String,
+    scale: f32,
+    image: ImageId,
+}
+
+/// GPU resources that belong to one canvas: icons and pre-rendered new tab page art.
 #[derive(Debug, Default)]
 pub struct Artwork {
     icons: IconSet,
     butterflies: Vec<ImageId>,
     butterfly_scale: f32,
+    clock: Option<ClockImage>,
 }
 
 impl Artwork {
-    /// Free pre-rendered wallpaper textures when not on the Start Page or when occluded.
-    pub fn release_wallpaper<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
+    /// Free everything pre-rendered for the new tab page, for when it is not on screen.
+    pub fn release_start_page<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
+        self.release_wallpaper(canvas);
+        self.release_clock(canvas);
+    }
+
+    fn release_clock<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
+        if let Some(clock) = self.clock.take() {
+            canvas.delete_image(clock.image);
+        }
+    }
+
+    /// Free pre-rendered wallpaper textures when the wallpaper is not showing.
+    fn release_wallpaper<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
         if !self.butterflies.is_empty() {
             for image in self.butterflies.drain(..) {
                 canvas.delete_image(image);
@@ -114,36 +136,97 @@ impl Artwork {
         self.release_wallpaper(canvas);
         self.butterfly_scale = scale;
         for art in &BUTTERFLIES {
-            let width = (BUTTERFLY_COLUMNS * CELL.0 * art.size * scale).ceil() as usize;
-            let height = (BUTTERFLY.len() as f32 * CELL.1 * art.size * scale).ceil() as usize;
-            let flags = ImageFlags::FLIP_Y | ImageFlags::PREMULTIPLIED;
-            let Ok(image) = canvas.create_image_empty(width, height, PixelFormat::Rgba8, flags)
-            else {
-                // Without the texture the wallpaper is simply absent.
+            let size = (
+                BUTTERFLY_COLUMNS * CELL.0 * art.size,
+                BUTTERFLY.len() as f32 * CELL.1 * art.size,
+            );
+            let style = TextStyle::new(Face::Mono, art.size);
+            let image = render_image(canvas, size, scale, |canvas| {
+                draw_art(canvas, ui, &BUTTERFLY, style, theme::WALLPAPER, (0.0, 0.0));
+            });
+            // Without the texture the wallpaper is simply absent.
+            let Some(image) = image else {
                 return;
             };
-            canvas.save();
-            canvas.reset();
-            canvas.set_render_target(RenderTarget::Image(image));
-            canvas.clear_rect(
-                0,
-                0,
-                width as u32,
-                height as u32,
-                Color::rgbaf(0.0, 0.0, 0.0, 0.0),
-            );
-            canvas.scale(scale, scale);
-            let style = TextStyle::new(Face::Mono, art.size);
-            let offset = (art.size * CELL.1 - style.line_height()) / 2.0;
-            for (row, line) in BUTTERFLY.iter().enumerate() {
-                let top = row as f32 * art.size * CELL.1 + offset;
-                ui.text
-                    .draw(canvas, line, style, theme::ACCENT_GOLD, 0.0, top);
-            }
-            canvas.set_render_target(RenderTarget::Screen);
-            canvas.restore();
             self.butterflies.push(image);
         }
+    }
+
+    /// Render the clock once per minute. Drawing it directly takes about 600 glyphs per frame.
+    fn prepare_clock<R: Renderer>(
+        &mut self,
+        canvas: &mut Canvas<R>,
+        ui: &mut Ui,
+        time: &str,
+        scale: f32,
+    ) {
+        if self
+            .clock
+            .as_ref()
+            .is_some_and(|c| c.time == time && c.scale.to_bits() == scale.to_bits())
+        {
+            return;
+        }
+        self.release_clock(canvas);
+        if clock::width(time) <= 0.0 {
+            return;
+        }
+        let size = (clock::width(time) + clock::OVERHANG, clock::HEIGHT);
+        let image = render_image(canvas, size, scale, |canvas| {
+            let mut x = 0.0;
+            for glyph in time.chars().filter_map(clock::glyph) {
+                let origin = (x + glyph.offset.0, glyph.offset.1);
+                draw_art(canvas, ui, &glyph.rows, CLOCK, theme::TEXT_CLOCK, origin);
+                x += glyph.advance;
+            }
+        });
+        self.clock = image.map(|image| ClockImage {
+            time: time.to_string(),
+            scale,
+            image,
+        });
+    }
+}
+
+/// Draw into a new transparent texture of `size` logical pixels.
+fn render_image<R: Renderer>(
+    canvas: &mut Canvas<R>,
+    size: (f32, f32),
+    scale: f32,
+    draw: impl FnOnce(&mut Canvas<R>),
+) -> Option<ImageId> {
+    let width = (size.0 * scale).ceil() as usize;
+    let height = (size.1 * scale).ceil() as usize;
+    let flags = ImageFlags::FLIP_Y | ImageFlags::PREMULTIPLIED;
+    let image = canvas
+        .create_image_empty(width, height, PixelFormat::Rgba8, flags)
+        .ok()?;
+    canvas.save();
+    canvas.reset();
+    canvas.set_render_target(RenderTarget::Image(image));
+    let clear = Color::rgbaf(0.0, 0.0, 0.0, 0.0);
+    canvas.clear_rect(0, 0, width as u32, height as u32, clear);
+    canvas.scale(scale, scale);
+    draw(canvas);
+    canvas.set_render_target(RenderTarget::Screen);
+    canvas.restore();
+    Some(image)
+}
+
+/// Draw rows of character art with their top-left corner at `origin`.
+fn draw_art<R: Renderer>(
+    canvas: &mut Canvas<R>,
+    ui: &mut Ui,
+    rows: &[&str],
+    style: TextStyle,
+    color: Color,
+    origin: (f32, f32),
+) {
+    let pitch = style.size * CELL.1;
+    let offset = (pitch - style.line_height()) / 2.0;
+    for (row, line) in rows.iter().enumerate() {
+        let top = origin.1 + row as f32 * pitch + offset;
+        ui.text.draw(canvas, line, style, color, origin.0, top);
     }
 }
 
@@ -180,6 +263,11 @@ impl Ui {
         } else {
             // Reclaim ~6-10 MiB of wallpaper GPU textures whenever browsing a web page.
             artwork.release_wallpaper(canvas);
+        }
+        if self.scene.start.is_some() {
+            artwork.prepare_clock(canvas, self, &model.clock, scale);
+        } else {
+            artwork.release_clock(canvas);
         }
 
         canvas.set_render_target(target);
@@ -556,9 +644,9 @@ impl<R: Renderer> Painter<'_, R> {
         let bar = self.scene.toolbar;
         self.rect(bar, theme::SURFACE_TOOLBAR);
 
-        let pill = bar.child(14.0, 9.0, 78.0, 38.0);
+        let pill = bar.child(14.0, 9.0, 88.0, 38.0);
         self.rounded(pill, theme::RADIUS_CONTROL, theme::SURFACE_CONTROL);
-        for (target, x) in [(Target::Back, 0.0), (Target::Forward, 39.0)] {
+        for (target, x) in [(Target::Back, 0.0), (Target::Forward, 44.0)] {
             if self.hovered(target) {
                 let color = if self.pressed(target) {
                     theme::STROKE_SEARCH
@@ -567,14 +655,14 @@ impl<R: Renderer> Painter<'_, R> {
                 };
                 self.canvas.save();
                 self.canvas
-                    .intersect_scissor(pill.x + x, pill.y, 39.0, 38.0);
+                    .intersect_scissor(pill.x + x, pill.y, 44.0, 38.0);
                 self.rounded(pill, theme::RADIUS_CONTROL, color);
                 self.canvas.restore();
             }
         }
         for (target, icon, x) in [
-            (Target::Back, Icon::Back, 10.0),
-            (Target::Forward, Icon::Forward, 48.0),
+            (Target::Back, Icon::Back, 12.0),
+            (Target::Forward, Icon::Forward, 56.0),
         ] {
             let tint = (!self.enabled(target)).then(|| with_alpha(theme::TEXT_SECONDARY, 0.4));
             let rect = pill.child(x, 9.0, 20.0, 20.0);
@@ -582,7 +670,7 @@ impl<R: Renderer> Painter<'_, R> {
             self.scaled(rect.center(), scale, |p| p.icon(icon, rect, tint));
         }
         self.rect(
-            pill.child(39.0, 10.0, 1.0, 18.0),
+            pill.child(43.0, 10.0, 1.0, 18.0),
             theme::STROKE_NAV_SEPARATOR,
         );
 
@@ -674,7 +762,7 @@ impl<R: Renderer> Painter<'_, R> {
         let rect = self.scene.address;
         let focused = self.ui.focus == Some(Target::Address);
         let (border, width) = if focused {
-            (theme::ACCENT_GOLD, 2.0)
+            (theme::ACCENT, 2.0)
         } else if self.hovered(Target::Address) {
             (theme::STROKE_WINDOW, 1.0)
         } else {
@@ -708,7 +796,7 @@ impl<R: Renderer> Painter<'_, R> {
         let star = rect.child(rect.w - 34.0, 10.0, 20.0, 20.0);
         let saved = self.scene.region(Target::Star).and_then(|r| r.selected) == Some(true);
         let tint = if saved {
-            Some(theme::ACCENT_GOLD)
+            Some(theme::ACCENT)
         } else if self.hovered(Target::Star) {
             Some(theme::TEXT_PRIMARY)
         } else {
@@ -743,17 +831,17 @@ impl<R: Renderer> Painter<'_, R> {
             let from = line.caret_x(selection.start);
             let to = line.caret_x(selection.end);
             let highlight = Rect::new(left + from - scroll, top - 1.0, to - from, caret_h + 1.0);
-            self.rect(highlight, with_alpha(theme::ACCENT_GOLD, 0.28));
+            self.rect(highlight, with_alpha(theme::ACCENT, 0.28));
         }
         self.text(&shown, style, theme::TEXT_PRIMARY, left - scroll, top);
         if !field.preedit().is_empty() {
             let from = line.caret_x(field.caret());
             let underline = Rect::new(left + from - scroll, top + caret_h, caret - from, 1.0);
-            self.rect(underline, theme::ACCENT_GOLD);
+            self.rect(underline, theme::ACCENT);
         }
         if focused && self.ui.caret_visible(self.now) {
             let bar = Rect::new(left + caret - scroll, top - 1.0, 1.5, caret_h);
-            self.rect(bar, theme::ACCENT_GOLD);
+            self.rect(bar, theme::ACCENT);
         }
         self.canvas.restore();
     }
@@ -835,13 +923,12 @@ impl<R: Renderer> Painter<'_, R> {
             self.wallpaper();
         }
         let cx = self.scene.page.center().0;
-        let clock = self.model.clock.clone();
-        self.text_centered(&clock, CLOCK, theme::TEXT_CLOCK, cx, start.clock_top);
+        self.clock(cx, start.clock_top);
 
         let search = start.search;
         let focused = self.ui.focus == Some(Target::Search);
         let (border, width) = if focused {
-            (theme::ACCENT_GOLD, 2.0)
+            (theme::ACCENT, 2.0)
         } else if self.hovered(Target::Search) {
             (theme::STROKE_NAV_SEPARATOR, 1.0)
         } else {
@@ -854,11 +941,11 @@ impl<R: Renderer> Painter<'_, R> {
             border,
             width,
         );
-        self.icon(Icon::Search, search.child(25.0, 26.0, 18.0, 18.0), None);
+        self.icon(Icon::Search, search.child(25.0, 19.0, 18.0, 18.0), None);
         self.single_line_field(
             Target::Search,
             "Search or enter address",
-            search.y + 23.0,
+            search.y + 16.0,
             SEARCH_TEXT.line_height(),
         );
 
@@ -869,30 +956,20 @@ impl<R: Renderer> Painter<'_, R> {
             let hovered = self.hovered(target);
             let scale = self.press_scale(target);
             self.scaled(tile.center(), scale, |p| {
-                if minimal {
-                    // Minimal shortcuts have no tile, even on hover.
-                } else if hovered {
-                    p.bordered(
-                        tile,
-                        theme::RADIUS_SHORTCUT,
-                        theme::SURFACE_CONTROL,
-                        theme::STROKE_SEARCH,
-                        1.0,
-                    );
-                } else {
-                    p.bordered(
-                        tile,
-                        theme::RADIUS_SHORTCUT,
-                        theme::SURFACE_SEARCH,
-                        theme::SURFACE_CONTROL,
-                        1.0,
-                    );
+                // Minimal shortcuts have no tile, even on hover.
+                if !minimal {
+                    let (fill, border) = if hovered {
+                        (theme::SURFACE_CONTROL, theme::STROKE_SEARCH)
+                    } else {
+                        (theme::SURFACE_SEARCH, theme::SURFACE_CONTROL)
+                    };
+                    p.card(tile, tile.w / 2.0, fill, border, 1.0);
                 }
                 p.icon(shortcut.icon, tile.child(16.0, 16.0, 28.0, 28.0), None);
             });
             let top = rect.y + if minimal { 55.0 } else { 71.0 };
             let color = if hovered {
-                theme::ACCENT_GOLD
+                theme::ACCENT
             } else {
                 theme::TEXT_SHORTCUT
             };
@@ -900,6 +977,22 @@ impl<R: Renderer> Painter<'_, R> {
             self.text_centered(shortcut.label, LABEL, color, rect.center().0, top);
         }
         self.wallpaper_controls(start.controls);
+    }
+
+    fn clock(&mut self, cx: f32, top: f32) {
+        let Some(clock) = &self.art.clock else {
+            return;
+        };
+        let (w, h) = (clock::width(&clock.time), clock::HEIGHT);
+        // One texture pixel per screen pixel, or the small characters blur.
+        let snap = |value: f32| (value * clock.scale).round() / clock.scale;
+        let (x, y) = (snap(cx - w / 2.0), snap(top));
+        let texture = |size: f32| (size * clock.scale).ceil() / clock.scale;
+        let (w, h) = (texture(w + clock::OVERHANG), texture(h));
+        let mut path = Path::new();
+        path.rect(x, y, w, h);
+        let paint = Paint::image(clock.image, x, y, w, h, 0.0, 1.0).with_anti_alias(false);
+        self.canvas.fill_path(&path, &paint);
     }
 
     fn wallpaper(&mut self) {
@@ -964,15 +1057,15 @@ impl<R: Renderer> Painter<'_, R> {
             path.line_to(rect.x + 19.0, rect.y + 27.5);
             path.close();
             self.canvas
-                .fill_path(&path, &Paint::color(theme::ACCENT_GOLD));
+                .fill_path(&path, &Paint::color(theme::ICON_NEUTRAL));
         } else {
             for x in [18.0, 22.5] {
-                self.rect(rect.child(x, 15.5, 1.5, 11.0), theme::ACCENT_GOLD);
+                self.rect(rect.child(x, 15.5, 1.5, 11.0), theme::ICON_NEUTRAL);
             }
         }
         let label = |hovered| {
             if hovered {
-                theme::ACCENT_GOLD
+                theme::ACCENT
             } else {
                 theme::TEXT_PRIMARY
             }
@@ -1007,7 +1100,7 @@ impl<R: Renderer> Painter<'_, R> {
         self.canvas.set_global_alpha(progress);
         self.canvas.translate((1.0 - progress) * 16.0, 0.0);
 
-        self.sparkle(rect.x + 21.0, rect.y + 20.0, Some(theme::ACCENT_GOLD));
+        self.sparkle(rect.x + 21.0, rect.y + 20.0, Some(theme::ACCENT));
         self.text(
             "Blitz AI",
             AI_TITLE,
@@ -1063,7 +1156,7 @@ impl<R: Renderer> Painter<'_, R> {
         let rect = panel.composer;
         let focused = self.ui.focus == Some(Target::Prompt);
         let (border, width) = if focused {
-            (theme::ACCENT_GOLD, 2.0)
+            (theme::ACCENT, 2.0)
         } else {
             (theme::STROKE_COMPOSER, 1.0)
         };
@@ -1097,7 +1190,7 @@ impl<R: Renderer> Painter<'_, R> {
         let scale = self.press_scale(Target::Send);
         self.scaled(send.center(), scale, |p| {
             let (cx, cy) = send.center();
-            p.circle(cx, cy, 19.0, with_alpha(theme::ACCENT_GOLD, alpha));
+            p.circle(cx, cy, 19.0, with_alpha(theme::ACCENT, alpha));
             p.text(
                 "↑",
                 SEND_GLYPH,
@@ -1139,12 +1232,12 @@ impl<R: Renderer> Painter<'_, R> {
             if focused && from < to && field.preedit().is_empty() {
                 let (from, to) = (line.caret_x(from), line.caret_x(to));
                 let highlight = Rect::new(area.x + from, top - 1.0, to - from, PROMPT_LINE);
-                self.rect(highlight, with_alpha(theme::ACCENT_GOLD, 0.28));
+                self.rect(highlight, with_alpha(theme::ACCENT, 0.28));
             }
             self.text(text, PROMPT_TEXT, theme::TEXT_PRIMARY, area.x, top);
             if focused && index == caret_line && self.ui.caret_visible(self.now) {
                 let x = area.x + line.caret_x(caret - range.start);
-                self.rect(Rect::new(x, top, 1.5, 18.0), theme::ACCENT_GOLD);
+                self.rect(Rect::new(x, top, 1.5, 18.0), theme::ACCENT);
             }
         }
     }
@@ -1297,7 +1390,7 @@ impl<R: Renderer> Painter<'_, R> {
         );
         self.shape(card, 14.0, Corner::Round, fill);
         let (label, color) = if paused {
-            ("Blocking paused", theme::ACCENT_GOLD)
+            ("Blocking paused", theme::ACCENT)
         } else {
             ("Blocking active", theme::STATUS_PROTECTED)
         };
@@ -1382,7 +1475,7 @@ impl<R: Renderer> Painter<'_, R> {
 
     // --- Outlines ------------------------------------------------------------------------------
 
-    /// Gold keyboard focus ring. Text fields draw their own.
+    /// Keyboard focus ring. Text fields draw their own.
     fn focus_outline(&mut self) {
         let Some(target) = self
             .ui
@@ -1393,7 +1486,7 @@ impl<R: Renderer> Painter<'_, R> {
         };
         if let Some(region) = self.scene.region(target) {
             let rect = region.rect.inset(1.0);
-            self.outline(rect, 14.0, theme::ACCENT_GOLD, 2.0);
+            self.outline(rect, 14.0, theme::ACCENT, 2.0);
         }
     }
 

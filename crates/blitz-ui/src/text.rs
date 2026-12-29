@@ -13,6 +13,7 @@ const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf")
 const INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
 const INTER_SEMI_BOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
 const PLEX_MONO: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");
+const PLEX_MONO_SEMI_BOLD: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-SemiBold.ttf");
 
 /// Shaped lines kept before the cache is dropped and rebuilt.
 const MAX_CACHED_LINES: usize = 512;
@@ -24,12 +25,13 @@ pub enum Face {
     Medium,
     SemiBold,
     Mono,
+    MonoSemiBold,
 }
 
 impl Face {
     const fn family(self) -> &'static str {
         match self {
-            Self::Mono => "IBM Plex Mono",
+            Self::Mono | Self::MonoSemiBold => "IBM Plex Mono",
             _ => "Inter",
         }
     }
@@ -38,14 +40,14 @@ impl Face {
         match self {
             Self::Regular | Self::Mono => Weight::NORMAL,
             Self::Medium => Weight::MEDIUM,
-            Self::SemiBold => Weight::SEMIBOLD,
+            Self::SemiBold | Self::MonoSemiBold => Weight::SEMIBOLD,
         }
     }
 
     /// Ascent and descent as a fraction of the font size, from each font's `hhea` table.
     const fn vertical_metrics(self) -> (f32, f32) {
         match self {
-            Self::Mono => (1.025, 0.275),
+            Self::Mono | Self::MonoSemiBold => (1.025, 0.275),
             _ => (0.968_75, 0.241_477),
         }
     }
@@ -157,7 +159,13 @@ impl TextEngine {
         let mut db = Database::new();
         let context = TextContext::default();
         let mut registered = HashMap::new();
-        for data in [INTER_REGULAR, INTER_MEDIUM, INTER_SEMI_BOLD, PLEX_MONO] {
+        for data in [
+            INTER_REGULAR,
+            INTER_MEDIUM,
+            INTER_SEMI_BOLD,
+            PLEX_MONO,
+            PLEX_MONO_SEMI_BOLD,
+        ] {
             let ids = db.load_font_source(Source::Binary(std::sync::Arc::new(data)));
             if let (Some(id), Ok(font)) = (
                 ids.first().copied(),
@@ -380,9 +388,9 @@ mod tests {
         // "New tab" is 56 px wide in the address bar (node 35:878).
         let width = engine.width("New tab", TextStyle::new(Face::Regular, 14.0));
         assert!((width - 56.0).abs() < 1.0, "{width}");
-        // The clock is 207 px wide with -4 px tracking (node 39:108).
-        let clock = engine.width("21:08", TextStyle::new(Face::Medium, 84.0).tracked(-4.0));
-        assert!((clock - 207.0).abs() < 2.0, "{clock}");
+        // The clock's art relies on 0.6 em per character.
+        let row = engine.width("%@@@#", TextStyle::new(Face::MonoSemiBold, 7.0));
+        assert!((row - 21.0).abs() < 0.01, "{row}");
     }
 
     #[test]

@@ -891,7 +891,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.visible = !occluded;
                 if occluded {
                     self.ui.trim_memory();
-                    shell.artwork.release_wallpaper(&mut shell.gpu.canvas);
+                    shell.artwork.release_start_page(&mut shell.gpu.canvas);
                     self.backend.reclaim_memory();
                 }
                 self.refresh();

@@ -43,6 +43,8 @@ Scenes: `new-tab`, `shield`, `shield-paused`, `ai`, `ai-chat`, `menu`, `edit`, `
 - The event loop sleeps unless something is moving. `Ui::next_frame` says when to wake up.
 - Each wallpaper butterfly is rendered to a texture once, then animated as three textured quads.
   Drawing the rotated ASCII art directly takes about 1,400 path fills per frame.
+- The clock is about 600 small characters (`clock.rs`), so it is rendered to a texture when the
+  minute or the screen scale changes. Both textures are freed when the new tab page is not visible.
 - The wallpaper runs at 30 fps and stops when the window loses focus, when motion is paused, and
   with "Reduce motion" on.
 - System fonts are only scanned when text needs a character the embedded fonts do not have.
@@ -55,6 +57,12 @@ Scenes: `new-tab`, `shield`, `shield-paused`, `ai`, `ai-chat`, `menu`, `edit`, `
 | Ad blocking | The switch works; nothing is blocked and counts stay at 0 | Fill `UiModel::protection` and act on `UiState::blocking_paused` |
 | Blitz AI | Tab sharing and prompts work; replies say no model is connected | `Ui::send_prompt` in `blitz-ui/src/state.rs` |
 | Downloads | Always empty | `PopoverKind::Downloads` in `blitz-ui/src/scene.rs` |
+
+## Colour
+
+The interface is monochrome. State is shown by brightness, shape, and words, never by colour alone.
+Colours come from `theme.rs`, and `icons.rs` turns coloured site marks grey. The window close
+button's red hover is the system's own colour.
 
 ## Fonts and icons
 

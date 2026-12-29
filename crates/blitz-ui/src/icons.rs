@@ -131,8 +131,22 @@ fn color(value: &str) -> Option<Color> {
         "none" => None,
         "white" => Some(Color::white()),
         "black" => Some(Color::black()),
-        hex => Some(Color::hex(hex)),
+        hex => Some(muted(Color::hex(hex))),
     }
+}
+
+/// Site marks lose their colour to fit the monochrome interface. Dark brand colours are lifted so
+/// they still show on dark surfaces; neutral greys stay as exported.
+fn muted(color: Color) -> Color {
+    const DARKEST: f32 = 115.0 / 255.0;
+    let high = color.r.max(color.g).max(color.b);
+    let low = color.r.min(color.g).min(color.b);
+    if high - low < 0.06 {
+        return color;
+    }
+    let luma = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+    let grey = luma.max(DARKEST);
+    Color::rgbaf(grey, grey, grey, color.a)
 }
 
 fn parse(svg: &str) -> Drawing {
@@ -238,6 +252,19 @@ mod tests {
                     .any(|s| !s.path.is_empty() && (s.fill.is_some() || s.stroke.is_some())),
                 "{icon:?} draws nothing"
             );
+        }
+    }
+
+    #[test]
+    fn icons_have_no_colour() {
+        let set = IconSet::default();
+        for &icon in Icon::ALL {
+            for shape in &set.drawing(icon).shapes {
+                for c in shape.fill.iter().chain(shape.stroke.iter().map(|(c, _)| c)) {
+                    let spread = c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b);
+                    assert!(spread < 0.06, "{icon:?} is coloured");
+                }
+            }
         }
     }
 
