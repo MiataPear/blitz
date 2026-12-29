@@ -13,7 +13,7 @@ use blitz_assistant::{
 };
 use serde_json::{Value, json};
 
-const KEY: &str = "sk-test-123";
+const KEY: &str = "sk-test-1234567890";
 const WAIT: Duration = Duration::from_secs(10);
 
 // --- Stand-in server ----------------------------------------------------------------------------

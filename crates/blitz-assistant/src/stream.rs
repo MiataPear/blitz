@@ -15,6 +15,10 @@ const MAX_REPLY: usize = 512 * 1024;
 const MAX_CALLS: usize = 16;
 const MAX_ARGUMENTS: usize = 64 * 1024;
 const MAX_LABEL: usize = 256;
+/// Shortest key masked in tool calls. People with a local server type words such as "test" or
+/// "ollama" where a key is asked for, and masking those would silently change what a call says and
+/// does. Real keys are far longer. Error text masks every key.
+const MIN_SECRET: usize = 12;
 
 const THINK: &str = "<think>";
 const THINK_END: &str = "</think>";
@@ -200,8 +204,9 @@ impl Calls {
         (!other).then_some(at)
     }
 
-    /// The finished calls, each with an id of its own and none holding the key.
+    /// The finished calls, each with an id of its own and none holding a secret key.
     fn finish(self, key: Option<&str>) -> Vec<ToolCall> {
+        let key = key.filter(|key| key.len() >= MIN_SECRET);
         let masked = |text: String| match key {
             Some(key) => text.replace(key, MASK),
             None => text,
@@ -515,20 +520,66 @@ mod tests {
         serde_json::from_str(&call.arguments).expect("still JSON")
     }
 
+    fn read_keyed(events: &str, key: &str) -> Vec<ToolCall> {
+        let read = read_events(events.as_bytes(), Some(key), true, &mut |_| {});
+        read.expect("calls")
+    }
+
+    /// One `start_task` call that says `word`, streamed and whole, read with `word` as the key.
+    fn saying_the_key(word: &str) -> [(ToolCall, ToolCall); 2] {
+        let id = format!("id_{word}");
+        let name = format!("start_task_{word}");
+        let arguments = json!({"job": format!("test the next task with {word}"), word: 1});
+        let arguments = arguments.to_string();
+        let sent = call(&id, &name, &arguments);
+        let function = json!({"name": name, "arguments": arguments});
+        let pieces = json!([{"index": 0, "id": id, "function": function}]);
+        let streamed = read_keyed(&(calls(&pieces) + CALLED), word).remove(0);
+        let body = whole(&pieces, "tool_calls");
+        let answered = read_whole(&body, Some(word), true, &mut |_| {});
+        let answered = answered.expect("calls").remove(0);
+        [(streamed, sent.clone()), (answered, sent)]
+    }
+
+    #[test]
+    fn placeholder_keys_leave_calls_alone() {
+        // What people with a local server type where a key is asked for.
+        for word in [
+            "x",
+            "task",
+            "none",
+            "test",
+            "ollama",
+            "lm-studio",
+            "elevenchars",
+        ] {
+            for (read, sent) in saying_the_key(word) {
+                assert_eq!(read, sent, "{word}");
+            }
+        }
+        for (read, sent) in saying_the_key("twelve-chars") {
+            assert_ne!(read, sent);
+            assert!(!format!("{read:?}").contains("twelve-chars"), "{read:?}");
+        }
+    }
+
     #[test]
     fn the_key_is_masked_in_calls() {
+        const KEY: &str = "sk-abcdef123456";
         let piece = |id: &str, name: &str, arguments: &str| {
             let function = json!({"name": name, "arguments": arguments});
             calls(&json!([{"index": 0, "id": id, "function": function}]))
         };
         // Split across pieces, and written with an escape.
         let events = [
-            piece("sk-1", "go_sk-1", "{\"a\":\"s"),
-            piece("", "", "k-1\",\"b\":[\"sk\\u002d1\"],\"sk-1\":2}"),
+            piece(KEY, &format!("go_{KEY}"), "{\"a\":\"s"),
+            piece(
+                "",
+                "",
+                "k-abcdef123456\",\"b\":[\"sk\\u002dabcdef123456\"],\"sk-abcdef123456\":2}",
+            ),
         ];
-        let found = read_with_tools(&(events.concat() + CALLED))
-            .1
-            .expect("calls");
+        let found = read_keyed(&(events.concat() + CALLED), KEY);
         assert_eq!(
             (found[0].id.as_str(), found[0].name.as_str()),
             ("•••", "go_•••")
@@ -538,27 +589,25 @@ mod tests {
             json!({"a": "•••", "b": ["•••"], "•••": 2})
         );
         // Broken arguments are masked as they are written.
-        let broken = piece("a", "go", "{sk-1") + CALLED;
-        let found = read_with_tools(&broken).1.expect("calls");
+        let broken = piece("a", "go", &format!("{{{KEY}")) + CALLED;
+        let found = read_keyed(&broken, KEY);
         assert_eq!(found[0].arguments, "{•••");
         // A key with characters that JSON escapes.
-        let key = "a\"b\\c";
+        let key = "a\"b\\c\"d\\efgh";
         for sent in [json!({"k": key}).to_string(), format!("{{{}", json!(key))] {
             let events = piece("a", "go", &sent) + CALLED;
-            let found = read_events(events.as_bytes(), Some(key), true, &mut |_| {});
-            let found = found.expect("calls").remove(0).arguments;
+            let found = read_keyed(&events, key).remove(0).arguments;
             assert!(
                 found.contains("•••") && !found.contains("a\\\"b"),
                 "{found}"
             );
         }
         // A key that is not inside a string can't be masked in place.
-        let events = piece("a", "go", "{\"n\":1234}") + CALLED;
-        let found = read_events(events.as_bytes(), Some("1234"), true, &mut |_| {});
-        assert_eq!(found.expect("calls")[0].arguments, "{}");
+        let events = piece("a", "go", "{\"n\":123456789012}") + CALLED;
+        assert_eq!(read_keyed(&events, "123456789012")[0].arguments, "{}");
         // Arguments without the key stay as they were written.
         let events = piece("a", "go", "{ \"z\": 1, \"a\": 2 }") + CALLED;
-        let found = read_with_tools(&events).1.expect("calls");
+        let found = read_keyed(&events, KEY);
         assert_eq!(found[0].arguments, "{ \"z\": 1, \"a\": 2 }");
     }
 
