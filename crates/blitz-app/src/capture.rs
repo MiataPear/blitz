@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 
 use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_config::BlitzConfig;
+use blitz_runtime::blitz_core::page::{Choice, ControlId, DialogKind};
 use blitz_runtime::blitz_storage::Chat;
+use blitz_ui::geometry::Rect;
 use blitz_ui::{
     AgentEvent, AiNotice, AiQuote, AiStatus, ConnectStatus, DownloadItem, DownloadState,
-    EXPENSES_URL, ExpensesPage, Message, ModelInfo, NEW_TAB_URL, PageError, PopoverKind,
-    Protection, Target, Ui,
+    EXPENSES_URL, ExpensesPage, Message, ModelInfo, NEW_TAB_URL, PageDialog, PageDropdown,
+    PageError, PopoverKind, Protection, Target, Ui,
 };
 #[cfg(not(feature = "servo-backend"))]
 use femtovg::Canvas;
@@ -159,7 +161,7 @@ impl Capture {
         let tab = match self.scene.as_str() {
             "typing-address" | "address" => 2,
             "page" | "right-page" | "page-error" | "ai-one-tab" | "ai-two-tabs" | "ai-reading"
-            | "ai-answer" | "ai-error" => 1,
+            | "ai-answer" | "ai-error" | "page-dropdown" | "page-dialog" => 1,
             _ if self.works_on_expenses() => backend.model.tabs.len() - 1,
             _ => 0,
         };
@@ -214,6 +216,18 @@ impl Capture {
                 });
             }
             "expenses" => {}
+            "page-dropdown" => stage_dropdown(ui, model, past),
+            "page-dialog" => {
+                model.dialog = Some(PageDialog {
+                    id: ControlId(1),
+                    tab: id,
+                    site: "typejournal.design".to_string(),
+                    kind: DialogKind::Prompt {
+                        value: "Ada".to_string(),
+                    },
+                    message: "What name should appear on your subscription?".to_string(),
+                });
+            }
             scene if scene.starts_with("right-") => stage_right_click(ui, model, past, scene),
             scene if scene.starts_with("bolt-") => stage_bolt(ui, model, past, scene),
             scene if scene.starts_with("chat") => stage_chat(ui, model, past, scene),
@@ -252,6 +266,26 @@ impl Capture {
     pub fn live_url(&self) -> Option<&str> {
         self.url.as_deref()
     }
+}
+
+/// Open the list of a dropdown in the page.
+fn stage_dropdown(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant) {
+    let page = ui.scene().page;
+    let choice = |(id, label): (usize, &str)| Choice {
+        id,
+        label: label.to_string(),
+        group: None,
+        enabled: label != "Sold out",
+    };
+    let labels = ["Weekly", "Monthly", "Every season", "Sold out", "Yearly"];
+    model.dropdown = Some(PageDropdown {
+        id: ControlId(1),
+        at: Rect::new(page.x + 80.0, page.y + 120.0, 220.0, 36.0),
+        choices: labels.into_iter().enumerate().map(choice).collect(),
+        chosen: vec![1],
+        several: false,
+    });
+    ui.open_dropdown(model, past);
 }
 
 /// Right-click something, or a corner of the page to see the menu turn around.

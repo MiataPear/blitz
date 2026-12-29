@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_config::SearchEngine;
 use blitz_runtime::blitz_core::TabId;
-use blitz_runtime::blitz_core::page::ControlId;
+use blitz_runtime::blitz_core::page::{ControlId, DialogAnswer};
 
 use crate::agent::{AgentCommand, AgentEvent, StepState, Task, TaskStatus};
 use crate::butterfly::{self, Mood};
@@ -92,6 +92,8 @@ pub enum PageCommand {
         id: ControlId,
         chosen: Option<Vec<usize>>,
     },
+    /// The answer to [`UiModel::dialog`].
+    Answer { id: ControlId, answer: DialogAnswer },
 }
 
 /// Keys the interface understands. Text arrives separately through [`Ui::text_input`].
@@ -238,6 +240,9 @@ pub struct UiState {
     pub(crate) search_active: bool,
     pub(crate) popover: Option<PopoverKind>,
     pub(crate) dropdown: Option<page_controls::DropdownList>,
+    pub(crate) dialog: Option<page_controls::DialogState>,
+    /// The answer being typed in a pop-up.
+    pub(crate) dialog_answer: TextField,
     /// What the right-click menu opens next to: the pointer, or the focused control.
     pub(crate) menu_anchor: Rect,
     /// The clipboard has text. The app checks when a text field's menu opens.
@@ -277,6 +282,8 @@ impl Default for UiState {
             search_active: false,
             popover: None,
             dropdown: None,
+            dialog: None,
+            dialog_answer: TextField::default(),
             menu_anchor: Rect::default(),
             can_paste: true,
         }
@@ -291,6 +298,7 @@ impl UiState {
             Target::ConnectAddress => &self.connect.address,
             Target::ConnectKey => &self.connect.key,
             Target::ConnectModel => &self.connect.model,
+            Target::DialogField => &self.dialog_answer,
             _ => &self.prompt,
         }
     }
@@ -537,6 +545,7 @@ impl Ui {
         if gone || self.scene.size != (width, height) {
             self.close_context_menu(Instant::now());
         }
+        self.sync_dialog(width, model);
         self.state.address_active = self.editing() == Some(Target::Address);
         self.state.search_active = self.editing() == Some(Target::Search);
 
@@ -618,6 +627,7 @@ impl Ui {
             self.state.address_active = false;
             self.state.search_active = false;
         }
+        self.focus_dialog();
         let (x, y) = self.pointer;
         self.hovered = self.hit(x, y);
         self.update_tooltip(model, now);
@@ -964,6 +974,9 @@ impl Ui {
             }
         }
 
+        if target.is_some_and(Target::is_in_dialog) && self.dialog_is_new(now) {
+            return commands; // Meant for the page.
+        }
         if let Some(field) = target.filter(|t| t.is_field()) {
             let already = self.focus == Some(field);
             self.focus_on(field, false, model, now);
@@ -1064,6 +1077,7 @@ impl Ui {
             Target::ConnectAddress => &mut self.state.connect.address,
             Target::ConnectKey => &mut self.state.connect.key,
             Target::ConnectModel => &mut self.state.connect.model,
+            Target::DialogField => &mut self.state.dialog_answer,
             _ => &mut self.state.prompt,
         }
     }
@@ -1162,6 +1176,9 @@ impl Ui {
         if text.chars().all(char::is_control) || self.context_menu().is_some() {
             return;
         }
+        if self.is_in_dialog() && self.dialog_is_new(now) {
+            return;
+        }
         if self.focus.is_none() && self.state.popover.is_none() && self.scene.start.is_some() {
             self.focus_on(Target::Search, false, model, now);
         }
@@ -1213,6 +1230,9 @@ impl Ui {
             return commands;
         }
         if let Some(commands) = self.dropdown_key(key, model, now) {
+            return commands;
+        }
+        if let Some(commands) = self.dialog_key(key, now) {
             return commands;
         }
         if self.context_menu().is_none()
@@ -1494,6 +1514,7 @@ impl Ui {
                 }
             }
             Key::Enter if target.is_connect_field() => commands = self.connect(model),
+            Key::Enter if target == Target::DialogField => commands = self.answer_dialog(true),
             Key::Enter if target == Target::Prompt => {
                 commands = self.send_prompt(model);
             }
@@ -1579,12 +1600,15 @@ impl Ui {
             Target::Address
             | Target::Search
             | Target::Prompt
+            | Target::DialogField
             | Target::ConnectAddress
             | Target::ConnectKey
             | Target::ConnectModel => {
                 self.focus_on(target, false, model, now);
                 Vec::new()
             }
+            Target::DialogOk => self.answer_dialog(true),
+            Target::DialogCancel => self.answer_dialog(false),
             Target::Star => model
                 .active()
                 .filter(|tab| tab.url != NEW_TAB_URL)
@@ -2222,7 +2246,7 @@ impl Ui {
     }
 
     fn scroll_under_pointer(&mut self, delta: f32) -> bool {
-        if self.scroll_dropdown(delta) {
+        if self.scroll_dropdown(delta) || self.scroll_dialog_under_pointer(delta) {
             return true;
         }
         let (x, y) = self.pointer;

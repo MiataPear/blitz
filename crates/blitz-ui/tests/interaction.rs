@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use blitz_runtime::blitz_core::page::{Choice, ControlId};
+use blitz_runtime::blitz_core::page::{Choice, ControlId, DialogAnswer, DialogKind};
 use blitz_runtime::blitz_core::{TabId, TabState};
 use blitz_runtime::blitz_storage::{Bookmark, Chat};
 use blitz_runtime::{BrowserCommand, TabSnapshot};
@@ -11,9 +11,9 @@ use blitz_ui::geometry::Rect;
 use blitz_ui::{
     Agent, AgentCommand, AgentEvent, AiNotice, AiQuote, AiStatus, Approval, Artwork, ChatCommand,
     ChatEvent, ConnectRequest, ConnectStatus, ContextMenu, CursorStyle, EXPENSES_URL, ExpensesPage,
-    Key, MIN_WINDOW, Message, ModelInfo, Modifiers, NEW_TAB_URL, PageCommand, PageDropdown,
-    PopoverKind, StepState, Target, TaskFile, TaskStatus, Ui, UiCommand, UiModel, VoiceCommand,
-    WindowCommand, access_tree, target_for_node,
+    Key, MIN_WINDOW, Message, ModelInfo, Modifiers, NEW_TAB_URL, PageCommand, PageDialog,
+    PageDropdown, PopoverKind, StepState, Target, TaskFile, TaskStatus, Ui, UiCommand, UiModel,
+    VoiceCommand, WindowCommand, access_tree, target_for_node,
 };
 use femtovg::Canvas;
 use femtovg::renderer::Void;
@@ -2414,4 +2414,267 @@ fn a_dropdown_closes_when_what_it_was_for_goes() {
     app.open_dropdown(countries(), &[0], true);
     app.click(Target::Menu);
     assert_eq!(app.ui.state.open_popover(), Some(PopoverKind::Menu));
+}
+
+// --- Pop-ups of web pages -----------------------------------------------------------------------
+
+fn prompt(value: &str) -> DialogKind {
+    DialogKind::Prompt {
+        value: value.to_string(),
+    }
+}
+
+impl Harness {
+    /// The page in tab 1 raises a pop-up, as the app would show it.
+    fn raise(&mut self, id: u64, kind: DialogKind, message: &str) {
+        self.model.dialog = Some(PageDialog {
+            id: ControlId(id),
+            tab: TabId(1),
+            site: "servo.org".to_string(),
+            kind,
+            message: message.to_string(),
+        });
+        self.layout();
+    }
+
+    /// Raise a pop-up, and take the time to see it.
+    fn show(&mut self, kind: DialogKind, message: &str) {
+        self.raise(3, kind, message);
+        self.look();
+    }
+
+    fn look(&mut self) {
+        self.now = Instant::now() + Duration::from_secs(1);
+    }
+
+    fn dialog_is_open(&self) -> bool {
+        self.ui.scene().region(Target::DialogOk).is_some()
+    }
+
+    /// Heading and text of the pop-up, as screen readers get them.
+    fn dialog_text(&self) -> (String, String) {
+        let tree = access_tree(&self.ui, &self.model, 1.0);
+        let dialog = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == accesskit::Role::AlertDialog)
+            .expect("a pop-up for screen readers");
+        let text = |text: Option<&str>| text.unwrap_or_default().to_string();
+        (text(dialog.1.label()), text(dialog.1.description()))
+    }
+}
+
+fn answered(answer: DialogAnswer) -> Vec<UiCommand> {
+    vec![UiCommand::Page(PageCommand::Answer {
+        id: ControlId(3),
+        answer,
+    })]
+}
+
+#[test]
+fn a_page_question_names_its_site_and_waits() {
+    let mut app = Harness::new(&["https://servo.org/", "https://rust-lang.org/"]);
+    app.show(DialogKind::Confirm, "Delete it?");
+    assert_eq!(
+        app.dialog_text(),
+        ("servo.org says".to_string(), "Delete it?".to_string())
+    );
+    assert_eq!(app.ui.focused(), Some(Target::DialogOk));
+    // A click beside it neither answers it nor reaches the page.
+    let page = app.ui.scene().page;
+    let (x, y) = (page.x + 5.0, page.bottom() - 5.0);
+    assert!(app.ui.scene().hit(x, y).is_some(), "the page is covered");
+    assert!(app.click_at(x, y).is_empty());
+    assert!(app.dialog_is_open());
+    // Only the page is covered.
+    let tab = app.click(Target::Tab(TabId(2)));
+    assert_eq!(
+        tab,
+        [UiCommand::Browser(BrowserCommand::ActivateTab(TabId(2)))]
+    );
+    let close = app.click(Target::CloseTab(TabId(1)));
+    assert_eq!(
+        close,
+        [UiCommand::Browser(BrowserCommand::CloseTab(TabId(1)))]
+    );
+    app.click(Target::Address);
+    assert_eq!(app.ui.focused(), Some(Target::Address));
+
+    // It belongs to its own tab.
+    app.model.active_tab = Some(TabId(2));
+    app.layout();
+    assert!(!app.dialog_is_open());
+    app.model.active_tab = Some(TabId(1));
+    app.layout();
+    app.look();
+    assert_eq!(
+        app.click(Target::DialogCancel),
+        answered(DialogAnswer::Cancel)
+    );
+    assert_eq!(
+        app.click(Target::DialogOk),
+        answered(DialogAnswer::Ok(None))
+    );
+
+    // There is nothing to cancel in an alert, and some pages have no site.
+    app.raise(4, DialogKind::Alert, "Done");
+    assert!(app.ui.scene().region(Target::DialogCancel).is_none());
+    assert!(app.ui.scene().region(Target::DialogField).is_none());
+    if let Some(dialog) = &mut app.model.dialog {
+        dialog.id = ControlId(5);
+        dialog.site.clear();
+    }
+    app.layout();
+    assert_eq!(app.dialog_text().0, "This page says");
+}
+
+#[test]
+fn enter_answers_ok_and_escape_answers_cancel() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    app.show(DialogKind::Confirm, "Delete it?");
+    assert_eq!(app.key(Key::Enter, PLAIN), answered(DialogAnswer::Ok(None)));
+    assert_eq!(app.key(Key::Escape, PLAIN), answered(DialogAnswer::Cancel));
+    app.key(Key::Tab, PLAIN);
+    while app.ui.focused() != Some(Target::DialogCancel) {
+        app.key(Key::Tab, PLAIN);
+    }
+    assert_eq!(
+        app.key(Key::Enter, PLAIN),
+        answered(DialogAnswer::Cancel),
+        "the button that has the focus"
+    );
+}
+
+#[test]
+fn a_prompt_sends_back_the_edited_text() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    app.show(prompt("Ada"), "Your name?");
+    assert_eq!(app.ui.focused(), Some(Target::DialogField));
+    app.typing("!");
+    let ada = answered(DialogAnswer::Ok(Some("Ada!".to_string())));
+    assert_eq!(app.key(Key::Enter, PLAIN), ada);
+    assert_eq!(app.click(Target::DialogOk), ada);
+    assert_eq!(app.key(Key::Escape, PLAIN), answered(DialogAnswer::Cancel));
+}
+
+#[test]
+fn closing_the_tab_removes_its_pop_up() {
+    let mut app = Harness::new(&["https://servo.org/", "https://rust-lang.org/"]);
+    app.show(prompt("Ada"), "Your name?");
+    app.model.tabs.remove(0);
+    app.model.active_tab = Some(TabId(2));
+    app.layout();
+    assert!(!app.dialog_is_open());
+    assert_eq!(app.ui.focused(), None);
+    let commands = app.key(Key::Enter, PLAIN);
+    assert!(commands.is_empty(), "{commands:?}");
+}
+
+#[test]
+fn a_pop_up_does_not_take_the_keyboard_from_a_field() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    app.click(Target::Address);
+    app.typing("rust-lang.org");
+    app.show(DialogKind::Confirm, "Delete it?");
+    assert_eq!(app.ui.focused(), Some(Target::Address));
+    assert_eq!(app.key(Key::Enter, PLAIN), navigate("rust-lang.org"));
+    // With the field done, the pop-up has the keyboard, but not for a key that comes at once.
+    assert_eq!(app.ui.focused(), Some(Target::DialogOk));
+    app.now = Instant::now();
+    assert!(app.key(Key::Enter, PLAIN).is_empty());
+    app.look();
+    assert_eq!(app.key(Key::Enter, PLAIN), answered(DialogAnswer::Ok(None)));
+
+    // An open menu keeps the keyboard too.
+    app.model.dialog = None;
+    app.layout();
+    app.click(Target::Menu);
+    app.show(DialogKind::Confirm, "Delete it?");
+    assert!(app.key(Key::Escape, PLAIN).is_empty());
+    assert_eq!(app.ui.state.open_popover(), None);
+}
+
+#[test]
+fn what_was_on_its_way_does_not_answer_a_pop_up() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    app.raise(3, prompt("Ada"), "Your name?");
+    app.now = Instant::now();
+    for key in [Key::Enter, Key::Escape, Key::Space] {
+        assert!(app.key(key, PLAIN).is_empty(), "{key:?}");
+    }
+    app.typing("for the page");
+    assert!(app.click(Target::DialogOk).is_empty());
+    assert!(app.click(Target::DialogCancel).is_empty());
+    // Someone who goes on typing still means the page.
+    app.now += Duration::from_millis(400);
+    assert!(app.key(Key::Space, PLAIN).is_empty());
+    app.now += Duration::from_millis(400);
+    assert!(app.key(Key::Enter, PLAIN).is_empty());
+    app.now += Duration::from_secs(1);
+    let untouched = answered(DialogAnswer::Ok(Some("Ada".to_string())));
+    assert_eq!(app.key(Key::Enter, PLAIN), untouched);
+
+    // The answer to one pop-up doesn't answer the next.
+    app.raise(4, DialogKind::Confirm, "And this?");
+    app.now = Instant::now();
+    assert!(app.key(Key::Enter, PLAIN).is_empty());
+}
+
+#[test]
+fn a_long_or_hostile_message_stays_in_its_place() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    let hostile = format!(
+        "\u{202e}kO\u{202c}\u{7}a\u{2028}b\tc\n{}",
+        "word\n".repeat(5_000)
+    );
+    app.show(DialogKind::Confirm, &hostile);
+    let (_, shown) = app.dialog_text();
+    assert!(shown.starts_with("kOa\nb c\nword\n"), "{shown:?}");
+    assert!(shown.chars().count() <= 1_000);
+    if let Some(dialog) = &mut app.model.dialog {
+        dialog.id = ControlId(5);
+        dialog.site = format!("bank.example.{}evil.example", "a".repeat(200));
+    }
+
+    let mut canvas = Canvas::new_with_text_context(Void, app.ui.text_context()).expect("canvas");
+    let mut artwork = Artwork::default();
+    for size in [SIZE, MIN_WINDOW] {
+        for bolt in [false, true] {
+            app.ui.state.ai_open = bolt;
+            app.ui.layout(size.0, size.1, &app.model);
+            let scene = app.ui.scene();
+            let page = scene.visible_page();
+            for target in [Target::DialogOk, Target::DialogCancel] {
+                let rect = scene.region(target).expect("a button").rect;
+                assert!(rect.h >= 44.0, "{rect:?}");
+                assert!(
+                    page.contains(rect.x, rect.y) && page.contains(rect.right(), rect.bottom()),
+                    "{rect:?} in {page:?}"
+                );
+            }
+            let dialog = scene.dialog.as_ref().expect("the pop-up");
+            assert!(dialog.heading.ends_with("evil.example says"));
+            assert!(dialog.max_scroll > 0.0);
+            canvas.set_size(size.0 as u32, size.1 as u32, 1.0);
+            app.ui
+                .paint(&mut canvas, &mut artwork, &app.model, 1.0, app.now);
+            canvas.flush_to_output(());
+        }
+    }
+
+    // It scrolls under the pointer and by key, and no further than its end.
+    app.ui.state.ai_open = false;
+    app.layout();
+    let scrolled = |app: &Harness| app.ui.scene().dialog.as_ref().map(|one| one.scroll);
+    let (x, y) = app.ui.scene().dialog.as_ref().expect("it").message.center();
+    app.ui.pointer_moved(x, y, app.now);
+    assert!(app.ui.scroll(60.0));
+    app.layout();
+    assert_eq!(scrolled(&app), Some(60.0));
+    app.key(Key::PageDown, PLAIN);
+    assert!(scrolled(&app) > Some(60.0));
+    app.ui.scroll(1_000_000.0);
+    app.layout();
+    let end = app.ui.scene().dialog.as_ref().expect("it").max_scroll;
+    assert_eq!(scrolled(&app), Some(end));
 }

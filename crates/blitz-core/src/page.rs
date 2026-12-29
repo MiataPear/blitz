@@ -171,6 +171,31 @@ pub enum DialogKind {
     Prompt { value: String },
 }
 
+/// The longest message or suggested answer of a pop-up that is shown, in characters. A page decides
+/// how long it is.
+pub const MAX_DIALOG_CHARS: usize = 1_000;
+
+/// A page's words, cut short and without anything that could rearrange what is around them.
+#[must_use]
+pub fn plain_words(text: &str, most: usize) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            // Line and paragraph separators.
+            '\n' | '\u{85}' | '\u{2028}' | '\u{2029}' => Some('\n'),
+            '\t' => Some(' '),
+            // Marks that change the direction of text.
+            '\u{61c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => None,
+            _ if c.is_control() => None,
+            _ => Some(c),
+        })
+        .take(most)
+        .collect()
+}
+
 /// The reply to a pop-up.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DialogAnswer {
@@ -203,6 +228,8 @@ pub enum PageNews {
     Dialog {
         tab: TabId,
         id: ControlId,
+        /// The host that asks, with its port if that is unusual. Empty if there is none, or if it is
+        /// not certain.
         site: String,
         kind: DialogKind,
         message: String,
@@ -223,4 +250,19 @@ pub enum PageNews {
         tab: TabId,
         opener: TabId,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_words;
+
+    #[test]
+    fn words_of_a_page_are_only_words() {
+        assert_eq!(
+            plain_words("\u{202e}kO\u{202c}\u{7}\ta\r\u{2028}b\u{85}c", 100),
+            "kO a\nb\nc"
+        );
+        assert_eq!(plain_words("\u{200f}\u{2066}\u{61c}\0", 100), "");
+        assert_eq!(plain_words(&"é".repeat(5_000), 1_000), "é".repeat(1_000));
+    }
 }

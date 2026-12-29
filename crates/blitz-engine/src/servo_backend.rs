@@ -42,8 +42,8 @@ mod live {
 
     use blitz_core::TabId;
     use blitz_core::page::{
-        Choice, ControlId, HeldId, HeldWhat, ItemKind, PageAction, PageAnswer, PageFailure,
-        PageKey, PageNews, PageRect, PageRequest, RequestId, Seen,
+        Choice, ControlId, DialogAnswer, HeldId, HeldWhat, ItemKind, PageAction, PageAnswer,
+        PageFailure, PageKey, PageNews, PageRect, PageRequest, RequestId, Seen,
     };
     use euclid::Scale;
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
@@ -60,6 +60,7 @@ mod live {
     use url::Url;
 
     use crate::holding::{Holding, Leftovers, needs_answer};
+    use crate::popups::PopUps;
     use crate::{
         DnsResolver, EngineConfig, EngineError, EngineEvent, IsolationMode, PageCursor,
         ViewportRect, WebEngine, page,
@@ -208,6 +209,7 @@ mod live {
         /// WebViews to ask again for the page that Blitz wants there.
         ask_again: RefCell<Vec<WebViewId>>,
         dropdowns: RefCell<Vec<Dropdown>>,
+        popups: PopUps,
         last_control: Cell<u64>,
         /// Presses and keys on their way that may be for a dropdown, the tabs they are for, and
         /// whether each is a key.
@@ -238,6 +240,7 @@ mod live {
                 holding: Rc::default(),
                 ask_again: RefCell::new(Vec::new()),
                 dropdowns: RefCell::new(Vec::new()),
+                popups: PopUps::default(),
                 last_control: Cell::new(0),
                 for_dropdown: RefCell::new(Vec::new()),
                 arrived_for_dropdown: RefCell::new(Vec::new()),
@@ -254,6 +257,23 @@ mod live {
             self.events.borrow_mut().push(event);
         }
 
+        fn push_news(&self, news: Vec<PageNews>) {
+            let mut events = self.events.borrow_mut();
+            events.extend(news.into_iter().map(EngineEvent::Page));
+        }
+
+        fn next_control(&self) -> ControlId {
+            let id = ControlId(self.last_control.get() + 1);
+            self.last_control.set(id.0);
+            id
+        }
+
+        fn report_popups(&self) {
+            let tabs = self.webview_to_tab.borrow();
+            let tab_of = |view| tabs.get(&view).copied();
+            self.push_news(self.popups.report(tab_of, || self.next_control()));
+        }
+
         fn report_held(&self, tab: TabId, id: HeldId, what: HeldWhat) {
             self.push(EngineEvent::Page(PageNews::Held { tab, id, what }));
         }
@@ -261,8 +281,7 @@ mod live {
         /// Report a page's dropdown, in place of any that its tab had before.
         fn report_dropdown(&self, tab: TabId, source: Source, listed: Listed) {
             self.drop_dropdowns(|one| one.tab == tab);
-            let id = ControlId(self.last_control.get() + 1);
-            self.last_control.set(id.0);
+            let id = self.next_control();
             let Listed {
                 at,
                 choices,
@@ -334,6 +353,7 @@ mod live {
 
         /// Servo says nothing of a load that ends by being refused.
         fn report_refused(&self, view: WebViewId) {
+            self.popups.stay(view);
             let tab = self.webview_to_tab.borrow().get(&view).copied();
             if let Some(tab_id) = tab {
                 self.push(EngineEvent::LoadStatusChanged {
@@ -453,6 +473,18 @@ mod live {
         }
 
         fn notify_history_changed(&self, webview: WebView, entries: Vec<Url>, current: usize) {
+            if let Some(url) = entries.get(current) {
+                let view = webview.id();
+                let before = self.shared.last_history_index.borrow().get(&view).copied();
+                let gone = self.shared.popups.arrived(
+                    view,
+                    url,
+                    webview.load_status() == LoadStatus::Started,
+                    before.is_some_and(|last| current < last),
+                    self.shared.holding.is_opening(view),
+                );
+                self.shared.push_news(gone);
+            }
             let Some(tab_id) = self.shared.tab_for(&webview) else {
                 return;
             };
@@ -482,6 +514,8 @@ mod live {
         fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
             if status == LoadStatus::Started {
                 self.shared.holding.settle(webview.id());
+                let gone = self.shared.popups.page_started(webview.id());
+                self.shared.push_news(gone);
             }
             if let Some(tab_id) = self.shared.tab_for(&webview) {
                 if status == LoadStatus::Started {
@@ -508,12 +542,21 @@ mod live {
         }
 
         fn show_embedder_control(&self, webview: WebView, control: EmbedderControl) {
-            // Dropping any other control answers it.
-            if let EmbedderControl::SelectElement(element) = control
-                && let Some(tab) = self.shared.tab_for(&webview)
-            {
-                let scale = webview.hidpi_scale_factor().get();
-                self.shared.show_dropdown(tab, element, scale);
+            let id = control.id();
+            match control {
+                EmbedderControl::SelectElement(element) => {
+                    if let Some(tab) = self.shared.tab_for(&webview) {
+                        let scale = webview.hidpi_scale_factor().get();
+                        self.shared.show_dropdown(tab, element, scale);
+                    }
+                }
+                EmbedderControl::SimpleDialog(dialog) => {
+                    // Servo doesn't report the start of a page if the one before had only started.
+                    let sure = webview.load_status() != LoadStatus::Started;
+                    self.shared.popups.raise(id, dialog, sure);
+                }
+                // Dropping any other control answers it.
+                _ => {}
             }
         }
 
@@ -553,6 +596,7 @@ mod live {
             if self.shared.holding.is_guarded(parent.id(), opener) {
                 self.shared.holding.guard_window(webview.id());
             }
+            self.shared.popups.opened(webview.id());
             self.shared.unadopted.borrow_mut().push_back(webview);
             self.shared.push(EngineEvent::WebViewOpened {
                 url: url.map_or_else(|| "about:blank".to_string(), String::from),
@@ -900,6 +944,7 @@ mod live {
             self.shared.holding.close_all();
             // While Servo is still there to hear of it.
             self.shared.dropdowns.borrow_mut().clear();
+            self.shared.popups.close_all();
             // They hold on to the delegate, which holds on to them.
             drop(self.shared.unadopted.take());
         }
@@ -952,6 +997,7 @@ mod live {
             let parsed = Url::parse(url).map_err(|_| EngineError::InvalidUrl(url.to_string()))?;
             if let Some(webview) = self.views.get(&tab_id) {
                 self.shared.refuse_held(webview.id());
+                self.leave_popups(webview);
                 if self.shared.holding.is_settling(webview.id()) && webview.url().is_none() {
                     // Servo opens nothing in a WebView whose first page was refused.
                     self.destroy_webview(tab_id);
@@ -978,6 +1024,7 @@ mod live {
             }
             if let Some(webview) = self.views.get(&tab_id) {
                 self.shared.refuse_held(webview.id());
+                self.leave_popups(webview);
                 if self.shared.holding.is_settling(webview.id()) {
                     self.navigate(tab_id, url)?;
                 } else {
@@ -1003,6 +1050,8 @@ mod live {
         fn destroy_webview(&mut self, tab_id: TabId) {
             if let Some(webview) = self.views.remove(&tab_id) {
                 self.shared.holding.close(webview.id(), Some(tab_id));
+                let gone = self.shared.popups.close(webview.id());
+                self.shared.push_news(gone);
                 self.shared
                     .webview_to_tab
                     .borrow_mut()
@@ -1034,7 +1083,9 @@ mod live {
         fn stop(&mut self, tab_id: TabId) {
             if let Some(webview) = self.views.get(&tab_id) {
                 self.shared.refuse_held(webview.id());
-                webview.evaluate_javascript("window.stop()", |_| {});
+                self.leave_popups(webview);
+                let (shared, view) = (Rc::clone(&self.shared), webview.id());
+                webview.evaluate_javascript("window.stop()", move |_| shared.popups.stay(view));
             }
         }
 
@@ -1063,6 +1114,10 @@ mod live {
             if let Some(view) = self.shared.holding.answer(id, allow) {
                 self.shared.report_refused(view);
             }
+        }
+
+        fn answer_dialog(&mut self, id: ControlId, answer: DialogAnswer) {
+            self.shared.popups.answer(id, answer);
         }
 
         fn answer_dropdown(&mut self, id: ControlId, chosen: Option<Vec<usize>>) {
@@ -1171,12 +1226,14 @@ mod live {
         }
 
         fn is_animating(&self) -> bool {
-            self.active_webview().is_some_and(|view| {
-                self.shared
-                    .animating_views
-                    .borrow()
-                    .contains_key(&view.id())
-            })
+            // It takes a few more spins to tell whose pop-up it is.
+            self.shared.popups.has_unreported()
+                || self.active_webview().is_some_and(|view| {
+                    self.shared
+                        .animating_views
+                        .borrow()
+                        .contains_key(&view.id())
+                })
         }
 
         fn drain_events(&mut self) -> Vec<EngineEvent> {
@@ -1187,6 +1244,7 @@ mod live {
             let now = Instant::now();
             self.servo.spin_event_loop();
             self.shared.holding.caught_up(now);
+            self.shared.report_popups();
             self.shared.give_up(&PageFailure::NotReady, |one| {
                 one.since.elapsed() >= PAGE_PATIENCE
             });
@@ -1225,6 +1283,11 @@ mod live {
             webview.load(url);
             let shared = Rc::clone(&self.shared);
             webview.evaluate_javascript("0", move |_| shared.ask_again.borrow_mut().push(view));
+        }
+
+        fn leave_popups(&self, webview: &WebView) {
+            let gone = self.shared.popups.leave(webview.id());
+            self.shared.push_news(gone);
         }
 
         fn sync_visibility(&self) {

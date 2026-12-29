@@ -1,14 +1,18 @@
-//! What Blitz draws for a page: the list of a dropdown.
+//! What Blitz draws for a page: the list of a dropdown, and pop-ups.
 //!
 //! A page decides how many choices there are, so only those in view are laid out.
 
 use accesskit::Role;
 
-use super::{LABEL, PopoverEntry, PopoverView, ROW_HEIGHT, Row, RowAction, Scene, Target};
+use super::{
+    LABEL, PopoverEntry, PopoverView, ROW_HEIGHT, Region, Row, RowAction, STATUS_TEXT, Scene,
+    Target,
+};
 use crate::geometry::Rect;
 use crate::model::{PageDropdown, UiModel};
 use crate::state::{PopoverKind, UiState};
 use crate::text::TextEngine;
+use crate::theme;
 
 const MIN_WIDTH: f32 = 200.0;
 const MAX_WIDTH: f32 = 420.0;
@@ -20,6 +24,33 @@ const MIN_ROWS: f32 = 3.0;
 const PADDING: f32 = 8.0;
 const SECTION_HEIGHT: f32 = 32.0;
 const SEPARATOR_HEIGHT: f32 = 13.0;
+
+const DIALOG_WIDTH: f32 = 420.0;
+/// Space between a pop-up and the edge of the page.
+const DIALOG_MARGIN: f32 = 16.0;
+/// Space between the edge of a pop-up and what is in it.
+const DIALOG_PADDING: f32 = 20.0;
+const HEADING_HEIGHT: f32 = 20.0;
+pub(crate) const MESSAGE_LINE: f32 = 20.0;
+/// Longer messages scroll.
+const MAX_MESSAGE_HEIGHT: f32 = 240.0;
+const DIALOG_BUTTON_WIDTH: f32 = 96.0;
+
+/// A page's pop-up. Only the text in it is the page's.
+#[derive(Debug, Clone)]
+pub struct DialogView {
+    pub rect: Rect,
+    /// The page, which can't be used meanwhile.
+    pub page: Rect,
+    pub heading: String,
+    /// Where the message shows.
+    pub message: Rect,
+    pub scroll: f32,
+    pub max_scroll: f32,
+    pub field: Option<Rect>,
+    pub ok: Rect,
+    pub cancel: Option<Rect>,
+}
 
 /// One line of the list, before it is laid out.
 #[derive(Debug, Clone, Copy)]
@@ -112,7 +143,88 @@ fn first_line(lines: &[Line<'_>], scroll: f32) -> usize {
     lines.len().saturating_sub(1)
 }
 
+/// The width of a pop-up's text in a window.
+pub(crate) fn dialog_text_width(window: f32, bolt: bool) -> f32 {
+    let covered = if bolt { theme::AI_PANEL_WIDTH } else { 0.0 };
+    let most = (window - covered - 2.0 * DIALOG_MARGIN).max(DIALOG_BUTTON_WIDTH * 3.0);
+    DIALOG_WIDTH.min(most) - 2.0 * DIALOG_PADDING
+}
+
+/// Who asks, in Blitz's own words. A long name loses its start, as its end tells whose it is.
+pub(crate) fn dialog_heading(site: &str, width: f32, text: &mut TextEngine) -> String {
+    let site = if site.is_empty() { "This page" } else { site };
+    let whole = format!("{site} says");
+    if text.width(&whole, STATUS_TEXT) <= width {
+        return whole;
+    }
+    site.char_indices()
+        .map(|(at, _)| format!("…{} says", &site[at..]))
+        .find(|shorter| text.width(shorter, STATUS_TEXT) <= width)
+        .unwrap_or(whole)
+}
+
 impl Scene {
+    pub(super) fn place_dialog(&mut self, state: &UiState) {
+        let Some(dialog) = &state.dialog else {
+            return;
+        };
+        let page = self.visible_page();
+        let inner = dialog.width;
+        let field_height = if dialog.has_field { 44.0 + 12.0 } else { 0.0 };
+        let around = DIALOG_PADDING + HEADING_HEIGHT + 10.0 + 14.0 + field_height + 44.0 + 14.0;
+        let total = dialog.lines.len() as f32 * MESSAGE_LINE;
+        let room = (page.h - 2.0 * DIALOG_MARGIN - around).clamp(MESSAGE_LINE, MAX_MESSAGE_HEIGHT);
+        let shown = total.min(room);
+
+        let (w, h) = (inner + 2.0 * DIALOG_PADDING, around + shown);
+        let rect = Rect::new(
+            (page.x + (page.w - w) / 2.0).round(),
+            (page.y + ((page.h - h) / 3.0).max(DIALOG_MARGIN)).round(),
+            w,
+            h,
+        );
+        let left = rect.x + DIALOG_PADDING;
+        let top = rect.y + DIALOG_PADDING + HEADING_HEIGHT + 10.0;
+        let message = Rect::new(left, top, inner, shown);
+        let mut y = message.bottom() + 14.0;
+        // The surface, so that nothing reaches the page.
+        self.regions.push(Region {
+            target: None,
+            rect: page,
+            role: Role::AlertDialog,
+            label: dialog.heading.clone(),
+            enabled: true,
+            selected: None,
+        });
+        let field = dialog.has_field.then(|| Rect::new(left, y, inner, 44.0));
+        if let Some(field) = field {
+            self.add(Target::DialogField, field, Role::TextInput, "Your answer");
+            y += field_height;
+        }
+        let button = |place: f32| {
+            let right = rect.right() - DIALOG_PADDING - place * (DIALOG_BUTTON_WIDTH + 8.0);
+            Rect::new(right - DIALOG_BUTTON_WIDTH, y, DIALOG_BUTTON_WIDTH, 44.0)
+        };
+        let ok = button(if dialog.has_cancel { 1.0 } else { 0.0 });
+        self.add(Target::DialogOk, ok, Role::Button, "OK");
+        let cancel = dialog.has_cancel.then(|| button(0.0));
+        if let Some(cancel) = cancel {
+            self.add(Target::DialogCancel, cancel, Role::Button, "Cancel");
+        }
+        let max_scroll = total - shown;
+        self.dialog = Some(DialogView {
+            rect,
+            page,
+            heading: dialog.heading.clone(),
+            message,
+            scroll: dialog.scroll.clamp(0.0, max_scroll),
+            max_scroll,
+            field,
+            ok,
+            cancel,
+        });
+    }
+
     pub(super) fn place_dropdown(
         &mut self,
         model: &UiModel,

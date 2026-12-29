@@ -4,6 +4,8 @@ pub mod dns;
 #[cfg(feature = "servo-backend")]
 mod holding;
 pub mod page;
+#[cfg(feature = "servo-backend")]
+mod popups;
 pub mod servo_backend;
 
 use std::collections::HashMap;

@@ -24,7 +24,7 @@ monochrome dark palette and driven by `blitz-runtime`.
 - `scene/chats.rs`, `paint/chats.rs` — the saved chats, shown in place of the conversation.
 - `chat.rs`, `state/chat.rs` — the connect form, what the panel asks of the model (`ChatCommand`), and what comes back (`ChatEvent`).
 - `scene/context.rs`, `state/context.rs` — right-click menus: what each one offers, where it opens, and focus while it is open. Shift+F10 and the Menu key open them too.
-- `scene/page_controls.rs`, `state/page_controls.rs` — the list of a web page’s dropdown. Only the choices in view are laid out, as a page decides how many there are.
+- `scene/page_controls.rs`, `state/page_controls.rs` — what web pages ask for: the list of a dropdown, and pop-ups. Only the choices and lines in view are drawn, as a page decides how many there are.
 - `scene/connect.rs` — layout of the connect form.
 - `voice.rs` — voice input state, its commands, and attachments.
 - `butterfly.rs` — how the ASCII butterfly and the voice waveform move in each state.
@@ -40,6 +40,7 @@ monochrome dark palette and driven by `blitz-runtime`.
   - `bolt.rs` — animated butterfly, agents with their cursors, steps, files, and the approval card.
   - `connect.rs` — the form that connects a model.
   - `expenses.rs` — the sample expenses page and the agents' cursors on it.
+  - `page_controls.rs` — pop-ups of web pages, over the page only.
   - `composer.rs` — 1–5 line chat bar, attachments, and the mic that stretches into a voice pill.
 
 ## Run it
@@ -78,7 +79,8 @@ Scenes: `new-tab`, `narrow`, `typing-address`, `typing-search`, `menu`, `search-
 `downloads-empty`, `downloads`, `folder`, `more-bookmarks`, `edit`, `shield`, `shield-paused`,
 `ai-disconnected`, `ai`, `ai-one-tab`, `ai-two-tabs`, `ai-reading`, `ai-answer`, `ai-error`,
 `expenses`, `bolt-moving`, `bolt-working`, `bolt-approval`, `bolt-paused`, `bolt-finished`, `bolt-listening`,
-`bolt-transcribing`, `bolt-attachments`, `bolt-mic-problem`, `page-error`, `page`.
+`bolt-transcribing`, `bolt-attachments`, `bolt-mic-problem`, `page-error`, `page`,
+`page-dropdown`, `page-dialog`.
 
 Right-click scenes: `right-tab`, `right-bookmark`, `right-field`, `right-page`, `right-corner`.
 

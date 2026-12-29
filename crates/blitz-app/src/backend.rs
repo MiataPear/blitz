@@ -249,7 +249,6 @@ impl Backend {
     }
 
     /// See [`WebEngine::answer_dialog`].
-    #[allow(dead_code)] // Pop-ups will be answered.
     pub fn answer_dialog(&mut self, id: ControlId, answer: DialogAnswer) {
         if let Some(engine) = self.engine_mut() {
             engine.answer_dialog(id, answer);

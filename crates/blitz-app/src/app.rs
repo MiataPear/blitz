@@ -16,8 +16,8 @@ use blitz_runtime::blitz_engine::ViewportRect;
 #[cfg(feature = "capture")]
 use blitz_ui::AgentEvent;
 use blitz_ui::{
-    AgentCommand, Artwork, ContextMenu, Key as UiKey, MIN_WINDOW, Modifiers, Target, Ui, UiCommand,
-    VoiceCommand, WindowCommand, access_tree, target_for_node,
+    AgentCommand, Artwork, ContextMenu, Key as UiKey, MIN_WINDOW, Modifiers, PageDialog, Target,
+    Ui, UiCommand, VoiceCommand, WindowCommand, access_tree, target_for_node,
 };
 use chrono::Timelike;
 use winit::application::ApplicationHandler;
@@ -105,6 +105,8 @@ pub struct App {
     backend: Backend,
     ui: Ui,
     assistant: blitz_assistant::Assistant,
+    /// Pop-ups of web pages that wait to be shown, in the order they came up.
+    dialogs: Vec<PageDialog>,
     /// Something changed that is not on screen yet.
     stale: bool,
     /// Whether input methods may see what is typed. They may not see keys.
@@ -148,6 +150,7 @@ impl App {
             backend,
             ui: Ui::new(),
             assistant: chat::assistant(proxy.clone()),
+            dialogs: Vec::new(),
             stale: false,
             ime_allowed: true,
             proxy,
@@ -268,10 +271,13 @@ impl App {
         if size.width == 0 || size.height == 0 {
             return;
         }
+        self.choose_dialog();
         let model = &self.backend.model;
         let (width, height) = (size.width as f32 / scale, size.height as f32 / scale);
+        let had_dialog = self.ui.scene().dialog.is_some();
         self.ui.layout(width, height, model);
-        if self.settle_dropdown() {
+        let dialog_changed = self.ui.scene().dialog.is_some() != had_dialog;
+        if self.settle_dropdown() || dialog_changed {
             self.backend.set_page_focused(self.page_owns_keyboard());
         }
         let Some(shell) = self.shell.as_mut() else {
@@ -667,7 +673,10 @@ impl App {
 
     /// Whether typing goes to the web page instead of the interface.
     fn page_owns_keyboard(&self) -> bool {
-        self.page_is_live() && self.ui.focused().is_none() && self.ui.state.open_popover().is_none()
+        self.page_is_live()
+            && self.ui.focused().is_none()
+            && self.ui.state.open_popover().is_none()
+            && self.ui.scene().dialog.is_none()
     }
 
     fn pointer_moved(&mut self, position: PhysicalPosition<f64>) {
@@ -846,6 +855,13 @@ impl App {
         };
         if event.repeat && key == Some(UiKey::ContextMenu) {
             return; // Holding the key would open and close the menu over and over.
+        }
+        // A key still held from the page, or from the pop-up before, must not answer this one.
+        let answers = matches!(key, Some(UiKey::Enter | UiKey::Escape | UiKey::Space));
+        let focused = self.ui.focused().filter(|target| target.is_in_dialog());
+        let types_space = key == Some(UiKey::Space) && focused == Some(Target::DialogField);
+        if event.repeat && answers && focused.is_some() && !types_space {
+            return;
         }
         // The page gets everything but the browser's own shortcuts.
         if self.page_owns_keyboard() {

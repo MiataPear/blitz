@@ -1,14 +1,20 @@
-//! The list of a page's dropdown: opening it, moving through it, and what it answers.
+//! What a page asks for: the list of its dropdown, and its pop-ups. How they take input, and what
+//! they answer.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use blitz_runtime::blitz_core::TabId;
-use blitz_runtime::blitz_core::page::ControlId;
+use blitz_runtime::blitz_core::page::{
+    ControlId, DialogAnswer, DialogKind, MAX_DIALOG_CHARS, plain_words,
+};
 
 use super::{Key, PageCommand, PopoverKind, Ui, UiCommand};
 use crate::geometry::Rect;
 use crate::model::{PageDropdown, UiModel};
-use crate::scene::{Target, page_controls};
+use crate::scene::{READING_TEXT, Target, page_controls};
+
+/// How long a pop-up ignores keys and clicks after it came up. They were meant for the page.
+const DIALOG_REST: Duration = Duration::from_millis(500);
 
 /// What the open list needs beside the dropdown itself.
 #[derive(Debug, Clone)]
@@ -221,5 +227,172 @@ impl Ui {
         // The rows now stand for other choices.
         self.focus = None;
         true
+    }
+}
+
+/// The pop-up on screen.
+#[derive(Debug, Clone)]
+pub(crate) struct DialogState {
+    id: ControlId,
+    /// Width of the text that `heading` and `lines` are laid out for.
+    pub(crate) width: f32,
+    pub(crate) heading: String,
+    message: String,
+    pub(crate) lines: Vec<String>,
+    pub(crate) scroll: f32,
+    pub(crate) has_field: bool,
+    pub(crate) has_cancel: bool,
+    /// When it came up or got the keyboard, or something meant for the page last arrived after that.
+    since: Instant,
+}
+
+impl DialogState {
+    /// The page's message, as far as it is shown.
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl Ui {
+    /// Take up [`UiModel::dialog`] if its tab is showing, before a frame is laid out.
+    pub(super) fn sync_dialog(&mut self, window: f32, model: &UiModel) {
+        let shown = model
+            .dialog
+            .as_ref()
+            .filter(|dialog| Some(dialog.tab) == model.active_tab);
+        let before = self.state.dialog.as_ref().map(|dialog| dialog.id);
+        if shown.map(|dialog| dialog.id) != before {
+            // Nothing begun on one pop-up may go on to the next.
+            if self.is_in_dialog() {
+                self.blur();
+            }
+            self.pressed = self.pressed.filter(|target| !target.is_in_dialog());
+            self.state.dialog_answer.clear();
+            self.state.dialog = shown.map(|dialog| {
+                if let DialogKind::Prompt { value } = &dialog.kind {
+                    self.state.dialog_answer.set(value.as_str());
+                }
+                DialogState {
+                    id: dialog.id,
+                    width: 0.0,
+                    heading: String::new(),
+                    message: plain_words(&dialog.message, MAX_DIALOG_CHARS),
+                    lines: Vec::new(),
+                    scroll: 0.0,
+                    has_field: matches!(dialog.kind, DialogKind::Prompt { .. }),
+                    has_cancel: dialog.kind != DialogKind::Alert,
+                    since: Instant::now(),
+                }
+            });
+        }
+        let width = page_controls::dialog_text_width(window, self.state.ai_open);
+        if let (Some(dialog), Some(shown)) = (&mut self.state.dialog, shown)
+            && dialog.width.to_bits() != width.to_bits()
+        {
+            dialog.width = width;
+            dialog.heading = page_controls::dialog_heading(&shown.site, width, &mut self.text);
+            let message = &dialog.message;
+            let lines = if message.is_empty() {
+                Vec::new()
+            } else {
+                self.text.wrap(message, READING_TEXT, width)
+            };
+            dialog.lines = lines
+                .into_iter()
+                .map(|line| message[line].trim_end().to_string())
+                .collect();
+        }
+    }
+
+    /// Give the pop-up the keyboard, unless something of Blitz's own has it.
+    pub(super) fn focus_dialog(&mut self) {
+        if self.focus.is_some() || self.state.popover.is_some() {
+            return;
+        }
+        let Some(dialog) = &mut self.state.dialog else {
+            return;
+        };
+        let now = Instant::now();
+        dialog.since = now;
+        self.focus = Some(if dialog.has_field {
+            Target::DialogField
+        } else {
+            Target::DialogOk
+        });
+        self.focus_visible = false;
+        self.caret_since = now;
+    }
+
+    /// Whether the pop-up has the keyboard.
+    pub(super) fn is_in_dialog(&self) -> bool {
+        self.focus.is_some_and(Target::is_in_dialog)
+    }
+
+    /// Whether the pop-up came up only just now, so that input was not meant for it. Someone who is
+    /// still typing means the page too, so each time makes it start over.
+    pub(super) fn dialog_is_new(&mut self, now: Instant) -> bool {
+        let Some(dialog) = &mut self.state.dialog else {
+            return false;
+        };
+        let new = now.saturating_duration_since(dialog.since) < DIALOG_REST;
+        if new {
+            dialog.since = dialog.since.max(now);
+        }
+        new
+    }
+
+    /// A key meant for the pop-up, or `None` if it is one for anything else.
+    pub(super) fn dialog_key(&mut self, key: Key, now: Instant) -> Option<Vec<UiCommand>> {
+        if !self.is_in_dialog() || self.state.popover.is_some() {
+            return None;
+        }
+        if self.dialog_is_new(now) {
+            return Some(Vec::new());
+        }
+        let page = self.scene.dialog.as_ref().map_or(0.0, |d| d.message.h) * 0.85;
+        let by = match key {
+            Key::Enter => {
+                return Some(self.answer_dialog(self.focus != Some(Target::DialogCancel)));
+            }
+            Key::Escape => return Some(self.answer_dialog(false)),
+            Key::Up => -page_controls::MESSAGE_LINE,
+            Key::Down => page_controls::MESSAGE_LINE,
+            Key::PageUp => -page,
+            Key::PageDown => page,
+            _ => return None,
+        };
+        self.scroll_dialog(by);
+        Some(Vec::new())
+    }
+
+    pub(super) fn answer_dialog(&self, ok: bool) -> Vec<UiCommand> {
+        let Some(dialog) = &self.state.dialog else {
+            return Vec::new();
+        };
+        let answer = if ok {
+            let text = self.state.dialog_answer.text().to_string();
+            DialogAnswer::Ok(dialog.has_field.then_some(text))
+        } else {
+            DialogAnswer::Cancel
+        };
+        let id = dialog.id;
+        vec![UiCommand::Page(PageCommand::Answer { id, answer })]
+    }
+
+    fn scroll_dialog(&mut self, by: f32) -> bool {
+        let (Some(dialog), Some(view)) = (&mut self.state.dialog, &self.scene.dialog) else {
+            return false;
+        };
+        let to = (view.scroll + by).clamp(0.0, view.max_scroll);
+        dialog.scroll = to;
+        (to - view.scroll).abs() >= 0.5
+    }
+
+    pub(super) fn scroll_dialog_under_pointer(&mut self, by: f32) -> bool {
+        let (x, y) = self.pointer;
+        let dialog = self.scene.dialog.as_ref();
+        self.state.popover.is_none()
+            && dialog.is_some_and(|dialog| dialog.rect.contains(x, y))
+            && self.scroll_dialog(by)
     }
 }

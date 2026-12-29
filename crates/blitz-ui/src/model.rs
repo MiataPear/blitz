@@ -1,7 +1,7 @@
 //! Read-only data the chrome draws, assembled by the app from the backend each time it changes.
 
 use blitz_runtime::blitz_config::SearchEngine;
-use blitz_runtime::blitz_core::page::{Choice, ControlId};
+use blitz_runtime::blitz_core::page::{Choice, ControlId, DialogKind};
 use blitz_runtime::blitz_core::{TabId, TabState};
 use blitz_runtime::blitz_storage::{Bookmark, Chat, HistoryEntry};
 use blitz_runtime::{BrowserSnapshot, TabSnapshot};
@@ -63,6 +63,17 @@ pub struct PageDropdown {
     pub several: bool,
 }
 
+/// A page's pop-up that waits for an answer, over that page only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageDialog {
+    pub id: ControlId,
+    pub tab: TabId,
+    /// The host that asks, as the engine knows it. Empty if there is none.
+    pub site: String,
+    pub kind: DialogKind,
+    pub message: String,
+}
+
 /// Platform layout for custom borderless window buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WindowControlsStyle {
@@ -109,6 +120,8 @@ pub struct UiModel {
     pub expenses: Option<ExpensesPage>,
     /// The page's dropdown that Blitz is showing, if any.
     pub dropdown: Option<PageDropdown>,
+    /// A page's pop-up. It shows while its tab does.
+    pub dialog: Option<PageDialog>,
     pub window_controls: WindowControlsStyle,
     /// `true` once the engine draws the page area itself.
     pub engine_paints_page: bool,

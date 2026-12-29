@@ -16,6 +16,7 @@ const ROOT: NodeId = NodeId(0);
 const STATUS: NodeId = NodeId(2);
 const CLOCK: NodeId = NodeId(4);
 const MENU: NodeId = NodeId(6);
+const DIALOG: NodeId = NodeId(8);
 
 /// Stable node id for a target, so screen readers can track a control across frames.
 fn node_id(target: Target) -> NodeId {
@@ -42,6 +43,7 @@ pub fn access_tree(ui: &Ui, model: &UiModel, scale: f64) -> TreeUpdate {
     let mut children = Vec::new();
     // A right-click menu or a dropdown's list is on top, so everything after it is one of its rows.
     let mut menu: Option<(&Region, Vec<NodeId>)> = None;
+    let mut in_dialog = Vec::new();
     for region in &ui.scene().regions {
         let Some(target) = region.target else {
             if matches!(region.role, Role::Menu | Role::ListBox) {
@@ -61,9 +63,20 @@ pub fn access_tree(ui: &Ui, model: &UiModel, scale: f64) -> TreeUpdate {
         let id = node_id(target);
         match &mut menu {
             Some((_, rows)) => rows.push(id),
+            None if target.is_in_dialog() => in_dialog.push(id),
             None => children.push(id),
         }
         nodes.push((id, describe(ui, region, target, scale)));
+    }
+    if let (Some(view), Some(dialog)) = (&ui.scene().dialog, &ui.state.dialog) {
+        let mut node = Node::new(Role::AlertDialog);
+        node.set_label(view.heading.clone());
+        node.set_description(dialog.message().to_string());
+        node.set_live(Live::Polite);
+        node.set_bounds(bounds(view.rect, scale));
+        node.set_children(in_dialog);
+        children.push(DIALOG);
+        nodes.push((DIALOG, node));
     }
     if let Some((region, rows)) = menu {
         let mut node = Node::new(region.role);

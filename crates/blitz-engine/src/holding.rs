@@ -112,6 +112,11 @@ impl Holding {
         self.opening.borrow_mut().insert(view, url);
     }
 
+    /// Whether Blitz is opening a page in a WebView.
+    pub fn is_opening(&self, view: WebViewId) -> bool {
+        self.opening.borrow().contains_key(&view)
+    }
+
     /// Note that a WebView's history changed. Returns whether that is because Blitz opened a page.
     pub fn arrived(&self, view: WebViewId, url: &Url) -> bool {
         self.stop_wanting(view, url);

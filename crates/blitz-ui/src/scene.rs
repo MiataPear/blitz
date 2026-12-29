@@ -38,6 +38,7 @@ pub use chats::{ChatList, ChatRow};
 pub use connect::{ConnectField, ConnectView};
 pub use context::{ContextMenu, FieldAction};
 pub use expenses::ExpensesView;
+pub use page_controls::DialogView;
 
 pub const LABEL: TextStyle = TextStyle::new(Face::Medium, 13.0);
 pub const ADDRESS_TEXT: TextStyle = TextStyle::new(Face::Regular, 14.0);
@@ -143,13 +144,29 @@ pub enum Target {
     ConnectCancel,
     Prompt,
     Send,
+    /// The parts of a page's pop-up.
+    DialogField,
+    DialogOk,
+    DialogCancel,
 }
 
 impl Target {
     /// Text fields take typed input and show a white outline while focused.
     #[must_use]
     pub const fn is_field(self) -> bool {
-        matches!(self, Self::Address | Self::Search | Self::Prompt) || self.is_connect_field()
+        matches!(
+            self,
+            Self::Address | Self::Search | Self::Prompt | Self::DialogField
+        ) || self.is_connect_field()
+    }
+
+    /// Parts of a page's pop-up.
+    #[must_use]
+    pub const fn is_in_dialog(self) -> bool {
+        matches!(
+            self,
+            Self::DialogField | Self::DialogOk | Self::DialogCancel
+        )
     }
 
     /// Fields of the form that connects a model.
@@ -394,6 +411,7 @@ pub struct Scene {
     pub overflow_bookmarks: Vec<(String, String, String)>,
     pub start: Option<StartPage>,
     pub expenses: Option<ExpensesView>,
+    pub dialog: Option<DialogView>,
     pub suggestions: Option<SuggestionsView>,
     pub ai: Option<AiPanel>,
     pub popover: Option<PopoverView>,
@@ -459,6 +477,8 @@ impl Scene {
             let visible = scene.visible_page();
             scene.expenses = Some(ExpensesView::build(tab.id, visible, page, text));
         }
+        // Above the page, and below all that is Blitz's own.
+        scene.place_dialog(state);
         if state.ai_open {
             scene.place_ai(model, state, text);
         }
@@ -517,6 +537,11 @@ impl Scene {
             let rect = field.map(|field| field.rect).unwrap_or_default();
             let x = rect.x + connect::LABEL_WIDTH;
             return (x, rect.right() - 14.0 - x, READING_TEXT);
+        }
+        if target == Target::DialogField {
+            let field = self.dialog.as_ref().and_then(|dialog| dialog.field);
+            let rect = field.unwrap_or_default().inset(14.0);
+            return (rect.x, rect.w, READING_TEXT);
         }
         if target == Target::Search {
             let search = self.start.as_ref().map(|s| s.search).unwrap_or_default();

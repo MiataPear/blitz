@@ -8,6 +8,7 @@ mod composer;
 mod connect;
 mod expenses;
 mod page;
+mod page_controls;
 mod popovers;
 
 use std::time::Instant;
@@ -206,6 +207,9 @@ pub(crate) struct Painter<'a, R: Renderer> {
 impl<R: Renderer> Painter<'_, R> {
     fn frame(&mut self) {
         self.page();
+        if let Some(dialog) = &self.scene.dialog {
+            self.dialog(dialog);
+        }
         self.tab_strip();
         self.toolbar();
         self.bookmarks();

@@ -39,8 +39,8 @@ pub use chat::{ChatCommand, ChatEvent, ConnectForm, ConnectRequest, ConnectStatu
 pub use cursor::{PageCursor, TRAVEL};
 pub use expenses::{EXPENSES_URL, ExpensesPage};
 pub use model::{
-    DownloadItem, DownloadState, NEW_TAB_URL, PageDropdown, PageError, Protection, UiModel,
-    WindowControlsStyle,
+    DownloadItem, DownloadState, NEW_TAB_URL, PageDialog, PageDropdown, PageError, Protection,
+    UiModel, WindowControlsStyle,
 };
 pub use paint::Artwork;
 pub use scene::{ContextMenu, FieldAction, MIN_WINDOW, Target};

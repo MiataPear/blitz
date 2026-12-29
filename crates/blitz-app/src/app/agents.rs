@@ -2,9 +2,9 @@
 
 use std::time::Instant;
 
-use blitz_runtime::blitz_core::page::PageNews;
+use blitz_runtime::blitz_core::page::{ControlId, PageNews};
 use blitz_ui::geometry::Rect;
-use blitz_ui::{PageCommand, PageDropdown, PopoverKind};
+use blitz_ui::{PageCommand, PageDialog, PageDropdown, PopoverKind};
 
 use super::App;
 
@@ -20,11 +20,12 @@ impl App {
                     chosen,
                     several,
                 } => {
-                    let free = self
-                        .ui
-                        .state
-                        .open_popover()
-                        .is_none_or(|open| open == PopoverKind::PageDropdown);
+                    let free = self.backend.model.dialog.is_none()
+                        && self
+                            .ui
+                            .state
+                            .open_popover()
+                            .is_none_or(|open| open == PopoverKind::PageDropdown);
                     let shown = self.backend.model.active_tab == Some(tab) && self.page_is_live();
                     if !(free && shown) {
                         self.backend.answer_dropdown(id, None);
@@ -43,7 +44,21 @@ impl App {
                     }
                     self.ui.open_dropdown(&self.backend.model, Instant::now());
                 }
+                PageNews::Dialog {
+                    tab,
+                    id,
+                    site,
+                    kind,
+                    message,
+                } => self.dialogs.push(PageDialog {
+                    id,
+                    tab,
+                    site,
+                    kind,
+                    message,
+                }),
                 PageNews::ControlGone { id, .. } => {
+                    self.forget_dialog(id);
                     self.backend
                         .model
                         .dropdown
@@ -60,6 +75,32 @@ impl App {
                 self.backend.model.dropdown.take_if(|one| one.id == id);
                 self.backend.answer_dropdown(id, chosen);
             }
+            PageCommand::Answer { id, answer } => {
+                self.forget_dialog(id);
+                self.backend.answer_dialog(id, answer);
+            }
+        }
+    }
+
+    fn forget_dialog(&mut self, id: ControlId) {
+        self.dialogs.retain(|dialog| dialog.id != id);
+        self.backend.model.dialog.take_if(|one| one.id == id);
+    }
+
+    /// Put up the first pop-up of the tab that is showing. Those of other tabs wait.
+    pub(super) fn choose_dialog(&mut self) {
+        let model = &mut self.backend.model;
+        self.dialogs
+            .retain(|dialog| model.tabs.iter().any(|tab| tab.id == dialog.tab));
+        let shows = |dialog: &PageDialog| Some(dialog.tab) == model.active_tab;
+        if model.dialog.as_ref().is_some_and(shows) {
+            return;
+        }
+        let next = self.dialogs.iter().position(shows);
+        let next = next.map(|at| self.dialogs.remove(at));
+        if let Some(before) = std::mem::replace(&mut model.dialog, next) {
+            // Still the first of its own tab.
+            self.dialogs.insert(0, before);
         }
     }
 

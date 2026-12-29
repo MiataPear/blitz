@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+  <head>
+    <title>Pop-ups</title>
+    <script>
+      const asked = new URLSearchParams(location.search);
+      if (asked.has("now")) {
+        window.early = confirm("While loading");
+      }
+    </script>
+  </head>
+  <body>
+    <p id="out">Nothing yet</p>
+    <button onclick="say(confirm('Delete it?'))">Ask</button>
+    <button onclick="say(alert('Done'))">Tell</button>
+    <button onclick="say(prompt('Your name?', 'Ada'))">Name</button>
+    <button onclick="say(confirm(hostile))">Hostile</button>
+    <button onclick="for (let i = 0; i < 300; i++) alert(i); say('over')">Pester</button>
+    <button onclick="pesterFromFrames()">Pester from frames</button>
+    <button onclick="setTimeout(() => (location = asked.get('next')))">Leave</button>
+    <script>
+      const say = (what) => (document.getElementById("out").textContent = "Got " + what);
+      const hostile = "\u202ekO\u202c\u0007a\u2028b\tc\n" + "word\n".repeat(100000);
+      if (asked.has("now")) say(window.early);
+
+      // Each of these has a script thread of its own.
+      function pesterFromFrames() {
+        for (let i = 0; i < 20; i++) {
+          const frame = document.createElement("iframe");
+          frame.sandbox = "allow-scripts allow-modals";
+          frame.srcdoc = "<script>alert('from a frame')<" + "/script>";
+          document.body.append(frame);
+        }
+      }
+    </script>
+  </body>
+</html>

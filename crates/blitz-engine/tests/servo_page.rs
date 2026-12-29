@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use blitz_core::TabId;
 use blitz_core::page::{
-    Choice, ControlId, HeldId, HeldWhat, Item, ItemKind, ItemRef, PageAction, PageAnswer,
-    PageFailure, PageKey, PageNews, PageReading, PageRect, PageRequest, RequestId, Seen, Submits,
+    Choice, ControlId, DialogAnswer, DialogKind, HeldId, HeldWhat, Item, ItemKind, ItemRef,
+    PageAction, PageAnswer, PageFailure, PageKey, PageNews, PageReading, PageRect, PageRequest,
+    RequestId, Seen, Submits,
 };
 use blitz_engine::servo::{
     Code, DevicePoint, EventLoopWaker, ImeEvent, InputEvent, Key, KeyState, KeyboardEvent,
@@ -462,6 +463,12 @@ fn pages_in_servo() {
     a_list_opened_by_key_touches_nothing_but_its_dropdown(&mut browser);
     a_list_opened_by_key_is_dropped_when_it_is_stale(&mut browser);
     a_page_can_not_make_blitz_press_anything(&mut browser);
+    pop_ups_are_reported_and_answered(&mut browser);
+    a_pop_up_names_the_site_that_asked(&mut browser);
+    hostile_pop_ups_are_cut_and_cleaned(&mut browser);
+    leaving_a_page_answers_its_pop_up(&mut browser);
+    a_pestering_page_can_be_left(&mut browser);
+    a_waiting_pop_up_holds_up_nothing_else(&mut browser);
     closing_the_browser_refuses_what_is_held(browser);
 }
 
@@ -1896,7 +1903,275 @@ fn a_page_can_not_make_blitz_press_anything(browser: &mut Browser) {
     assert!(!events.iter().any(dropdown), "{events:?}");
 }
 
+struct PopUp {
+    id: ControlId,
+    site: String,
+    kind: DialogKind,
+    message: String,
+}
+
+fn pop_up(event: &EngineEvent) -> Option<PopUp> {
+    match event {
+        EngineEvent::Page(PageNews::Dialog {
+            tab: TAB,
+            id,
+            site,
+            kind,
+            message,
+        }) => Some(PopUp {
+            id: *id,
+            site: site.clone(),
+            kind: kind.clone(),
+            message: message.clone(),
+        }),
+        _ => None,
+    }
+}
+
+impl Browser {
+    /// The host and port of this site.
+    fn host(&self) -> String {
+        self.site.replace("http://", "")
+    }
+
+    /// Click a button that raises a pop-up.
+    fn raise(&mut self, button: &str) -> PopUp {
+        self.click_by_hand(button);
+        self.wait("a pop-up", pop_up)
+    }
+
+    /// Let a page load that a pop-up held up.
+    fn wait_for_rest(&mut self) {
+        let loaded = EngineEvent::LoadStatusChanged {
+            tab_id: TAB,
+            loading: false,
+        };
+        self.wait("the rest of the page", |event| {
+            (*event == loaded).then_some(())
+        });
+    }
+
+    fn wait_for_gone(&mut self, wanted: ControlId) {
+        self.wait("the pop-up to go", |event| {
+            let gone = EngineEvent::Page(PageNews::ControlGone {
+                tab: TAB,
+                id: wanted,
+            });
+            (*event == gone).then_some(())
+        });
+    }
+}
+
+fn pop_ups_are_reported_and_answered(browser: &mut Browser) {
+    browser.engine.set_guarded(TAB, false);
+    browser.open("dialogs.html");
+    let asked = browser.raise("Ask");
+    assert_eq!(asked.site, browser.host());
+    assert_eq!(asked.kind, DialogKind::Confirm);
+    assert_eq!(asked.message, "Delete it?");
+    // What is asked of the page meanwhile is answered once it goes on.
+    let read = browser.send(PageRequest::Read { from: 0 });
+    browser.stay_quiet();
+    browser
+        .engine
+        .answer_dialog(asked.id, DialogAnswer::Ok(None));
+    let answer = browser.answer_to(read);
+    assert!(
+        matches!(&answer, PageAnswer::Read(page) if page.text.contains("Got true")),
+        "{answer:?}"
+    );
+    // It is answered only once.
+    browser.engine.answer_dialog(asked.id, DialogAnswer::Cancel);
+    browser.wait_to_read("Got true");
+
+    let asked = browser.raise("Ask");
+    browser.engine.answer_dialog(asked.id, DialogAnswer::Cancel);
+    browser.wait_to_read("Got false");
+
+    let told = browser.raise("Tell");
+    assert_eq!(told.kind, DialogKind::Alert);
+    browser.engine.answer_dialog(told.id, DialogAnswer::Cancel);
+    browser.wait_to_read("Got undefined");
+
+    for (answer, got) in [
+        (DialogAnswer::Ok(Some("Ada!".to_string())), "Got Ada!"),
+        (DialogAnswer::Cancel, "Got null"),
+        (DialogAnswer::Ok(None), "Got Ada"),
+    ] {
+        let named = browser.raise("Name");
+        let value = "Ada".to_string();
+        assert_eq!(named.kind, DialogKind::Prompt { value });
+        browser.engine.answer_dialog(named.id, answer);
+        browser.wait_to_read(got);
+    }
+}
+
+fn a_pop_up_names_the_site_that_asked(browser: &mut Browser) {
+    // Raised while its page is still taking over from another one, it must not get that one's name.
+    let (here, there) = (browser.site.clone(), browser.other_site.clone());
+    let mut from = here.clone();
+    for _ in 0..6 {
+        let to = if from == here { &there } else { &here };
+        let next = format!("{to}/dialogs.html%3Fnow");
+        let url = format!("{from}/dialogs.html?next={next}");
+        browser.engine.navigate(TAB, &url).expect("a navigation");
+        browser.wait_for_load("the first page");
+        let asked = browser.raise("Leave");
+        assert_eq!(asked.message, "While loading");
+        let own = to.replace("http://", "");
+        assert!(
+            asked.site == own || asked.site.is_empty(),
+            "{} for {own}",
+            asked.site
+        );
+        browser
+            .engine
+            .answer_dialog(asked.id, DialogAnswer::Ok(None));
+        browser.wait_for_rest();
+        browser.wait_to_read("Got true");
+        // Once it is in place there is no doubt.
+        let again = browser.raise("Ask");
+        assert!(again.site == own || again.site == asked.site);
+        browser.engine.answer_dialog(again.id, DialogAnswer::Cancel);
+        browser.wait_to_read("Got false");
+        from.clone_from(to);
+    }
+
+    // The same page once more has the same name, also while loading.
+    browser.open("dialogs.html");
+    let url = format!("{here}/dialogs.html?now");
+    browser.engine.navigate(TAB, &url).expect("a navigation");
+    let asked = browser.wait("a pop-up", pop_up);
+    assert_eq!(asked.site, browser.host());
+    browser.engine.reload(TAB, &url).expect("a reload");
+    browser.wait_for_gone(asked.id);
+    let again = browser.wait("the pop-up of the new page", pop_up);
+    assert_eq!(again.site, browser.host());
+    browser
+        .engine
+        .answer_dialog(again.id, DialogAnswer::Ok(None));
+    browser.wait_for_rest();
+    browser.wait_to_read("Got true");
+
+    let page = "data:text/html,<title>No site</title><button onclick=\"confirm('Who?')\">Ask";
+    browser.engine.navigate(TAB, page).expect("a navigation");
+    browser.wait_for_load("a page without a site");
+    let asked = browser.raise("Ask");
+    assert_eq!(asked.site, "");
+    browser.engine.answer_dialog(asked.id, DialogAnswer::Cancel);
+}
+
+fn hostile_pop_ups_are_cut_and_cleaned(browser: &mut Browser) {
+    browser.open("dialogs.html");
+    let asked = browser.raise("Hostile");
+    let start = "kOa\nb c\nword\nword";
+    assert!(asked.message.starts_with(start), "{:?}", asked.message);
+    assert_eq!(asked.message.chars().count(), 1_000);
+    browser.engine.answer_dialog(asked.id, DialogAnswer::Cancel);
+    browser.wait_to_read("Got false");
+
+    // Frames can ask all at once, but not without end.
+    browser.click_by_hand("Pester from frames");
+    let mut raised = 0;
+    browser.wait("a few pop-ups", |event| {
+        raised += usize::from(pop_up(event).is_some());
+        (raised == 8).then_some(())
+    });
+    let more = browser.spin_for(QUIET);
+    assert!(!more.iter().any(|event| pop_up(event).is_some()));
+    browser.open("form.html");
+}
+
+fn leaving_a_page_answers_its_pop_up(browser: &mut Browser) {
+    browser.open("dialogs.html");
+    let asked = browser.raise("Ask");
+    let url = format!("{}/form.html", browser.site);
+    browser.engine.navigate(TAB, &url).expect("a navigation");
+    browser.wait_for_gone(asked.id);
+    browser.wait_to_read("Where should it go?");
+
+    browser.open("dialogs.html");
+    let asked = browser.raise("Ask");
+    browser.engine.stop(TAB);
+    browser.wait_for_gone(asked.id);
+    browser.wait_to_read("Got false");
+    // Stopping is not for ever.
+    let asked = browser.raise("Ask");
+
+    browser.engine.destroy_webview(TAB);
+    browser.wait_for_gone(asked.id);
+    browser
+        .engine
+        .answer_dialog(asked.id, DialogAnswer::Ok(None));
+    browser.stay_quiet();
+    browser.open("form.html");
+}
+
+fn a_pestering_page_can_be_left(browser: &mut Browser) {
+    let sites = [browser.site.clone(), browser.other_site.clone()];
+    for site in sites {
+        browser.open("dialogs.html");
+        browser.raise("Pester");
+        let url = format!("{site}/form.html");
+        browser.engine.navigate(TAB, &url).expect("a navigation");
+        let started = Instant::now();
+        let mut there = false;
+        while !there {
+            assert!(started.elapsed() < PATIENCE, "stuck behind a pop-up");
+            for event in browser.spin() {
+                assert!(pop_up(&event).is_none(), "one more pop-up");
+                let title = "Send a parcel".to_string();
+                there |= event == EngineEvent::TitleChanged { tab_id: TAB, title };
+            }
+        }
+        browser.wait_to_read("Where should it go?");
+    }
+
+    browser.open("dialogs.html");
+    browser.raise("Pester");
+    browser.engine.stop(TAB);
+    browser.wait_to_read("Got over");
+}
+
+fn a_waiting_pop_up_holds_up_nothing_else(browser: &mut Browser) {
+    const NEW: TabId = TabId(6);
+    browser.open("dialogs.html");
+    let asked = browser.raise("Ask");
+    let read = browser.send(PageRequest::Read { from: 0 });
+
+    let url = format!("{}/form.html", browser.other_site);
+    let made = browser.engine.create_webview(NEW, &url, VIEW);
+    made.expect("a web view");
+    browser.wait("the other tab", |event| {
+        let loaded = EngineEvent::LoadStatusChanged {
+            tab_id: NEW,
+            loading: false,
+        };
+        (*event == loaded).then_some(())
+    });
+    browser.engine.destroy_webview(NEW);
+    browser.engine.set_active_tab(Some(TAB));
+
+    // The page can't answer, so Blitz does in the end.
+    assert_eq!(browser.answer_to(read), failed(PageFailure::NotReady));
+    browser
+        .engine
+        .answer_dialog(asked.id, DialogAnswer::Ok(None));
+    browser.wait_to_read("Got true");
+}
+
 fn closing_the_browser_refuses_what_is_held(mut browser: Browser) {
+    // A pop-up waits in another tab meanwhile, which must not keep the browser from closing.
+    const ASKING: TabId = TabId(7);
+    let url = format!("{}/dialogs.html?now", browser.site);
+    let made = browser.engine.create_webview(ASKING, &url, VIEW);
+    made.expect("a web view");
+    browser.wait("a pop-up", |event| {
+        let news =
+            matches!(event, EngineEvent::Page(PageNews::Dialog { tab, .. }) if *tab == ASKING);
+        news.then_some(())
+    });
+    browser.engine.set_active_tab(Some(TAB));
     browser.open_guarded();
     click(&mut browser, "Send");
     browser.next_held(TAB);
