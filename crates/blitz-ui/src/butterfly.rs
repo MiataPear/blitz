@@ -2,10 +2,12 @@
 
 use std::time::Duration;
 
+use crate::wings::GLYPHS;
+
 /// Redraw interval while it moves: about 12 frames a second suits character art.
 pub const FRAME: Duration = Duration::from_millis(83);
 
-/// Characters from lightest to heaviest.
+/// The waveform's characters from lightest to heaviest.
 const RAMP: [char; 9] = ['.', ':', '-', '=', '+', '*', '#', '%', '@'];
 
 /// What the butterfly expresses.
@@ -77,14 +79,15 @@ impl Mood {
     }
 }
 
-/// Move a character along the ramp. The body's strokes stay as they are.
+/// Make a wing character lighter or heavier. Others stay as they are.
 fn shift(original: char, by: i32) -> char {
-    let Some(at) = RAMP.iter().position(|c| *c == original) else {
+    let ramp = &GLYPHS[..RAMP.len()];
+    let Some(at) = ramp.iter().position(|c| char::from(*c) == original) else {
         return original;
     };
     let last = RAMP.len() - 1;
     let moved = at.saturating_add_signed(by as isize).min(last);
-    RAMP[moved]
+    char::from(ramp[moved])
 }
 
 /// Characters for one waveform column, top to bottom, for a loudness in `0.0..=1.0`.

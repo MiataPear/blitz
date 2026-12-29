@@ -19,6 +19,7 @@ pub mod clock;
 pub mod cursor;
 pub mod expenses;
 pub mod field;
+mod flock;
 pub mod geometry;
 pub mod icons;
 pub mod model;
@@ -29,6 +30,7 @@ pub mod state;
 pub mod text;
 pub mod theme;
 pub mod voice;
+mod wings;
 
 pub use access::{access_tree, target_for_node};
 pub use agent::{

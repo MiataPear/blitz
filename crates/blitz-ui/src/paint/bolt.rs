@@ -1,19 +1,20 @@
 //! Bolt's butterfly and the tasks its agents work on.
 
-use femtovg::{Color, LineJoin, Paint, Renderer};
+use femtovg::{Color, LineJoin, Paint, Path, Renderer};
 
 use crate::agent::{Agent, CursorStyle, Step, StepState, Task, TaskStatus};
 use crate::butterfly::Mood;
 use crate::geometry::{Corner, Rect};
 use crate::icons::Icon;
 use crate::paint::expenses::cursor_path;
-use crate::paint::{BODY_COLUMNS, BUTTERFLY, BUTTERFLY_COLUMNS, CELL, Painter};
+use crate::paint::{CELL, Painter};
 use crate::scene::{
     AiPanel, BODY_TEXT, CAPTION_TEXT, LABEL, MESSAGE_TEXT, READING_LINE, READING_TEXT, Target,
     TaskView,
 };
 use crate::text::{Face, TextStyle};
-use crate::theme::{self, mix};
+use crate::theme::{self, mix, with_alpha};
+use crate::wings::portrait;
 
 impl<R: Renderer> Painter<'_, R> {
     /// Draw the butterfly one character at a time, so characters can ripple as the wings fold.
@@ -28,37 +29,52 @@ impl<R: Renderer> Painter<'_, R> {
         let still = self.ui.state.reduced_motion;
         let time = if still { 0.0 } else { self.ui.bolt_time };
         let wings = self.ui.bolt_wings.unwrap_or_else(|| mood.still_wings());
-        let style = TextStyle::new(Face::Mono, view.size);
-        let (cell_w, cell_h) = (CELL.0 * view.size, CELL.1 * view.size);
-        let middle_row = BUTTERFLY.len() as f32 / 2.0;
+        // Small characters show more of the wings; below this size they turn to mush.
+        let size = (view.size * 0.06).max(3.4);
+        let style = TextStyle::new(Face::Mono, size);
+        let (cell_w, cell_h) = (CELL.0 * size, CELL.1 * size);
+        // An odd number of columns puts the body in the middle.
+        let columns = (view.size / cell_w / 2.0).round() * 2.0 - 1.0;
+        let rows = (view.size / cell_h).round();
+        let left = view.cx - columns / 2.0 * cell_w;
         let mut letter = [0_u8; 4];
+        // The fill behind the characters, in a few shades so each is a single shape.
+        let mut fills: [Path; 6] = std::array::from_fn(|_| Path::new());
+        let mut shown = Vec::new();
 
-        for (row, line) in BUTTERFLY.iter().enumerate() {
-            let top = view.top + row as f32 * cell_h;
-            for (column, original) in line.chars().enumerate() {
-                if original == ' ' {
-                    continue;
-                }
-                // Wings fold towards the edges of the body, which keeps its width.
-                let column = column as f32;
-                let folded = if column < BODY_COLUMNS.0 {
-                    BODY_COLUMNS.0 - (BODY_COLUMNS.0 - column) * wings
-                } else if column >= BODY_COLUMNS.1 {
-                    BODY_COLUMNS.1 + (column - BODY_COLUMNS.1) * wings
-                } else {
-                    column
-                };
-                let x = view.cx + (folded - BUTTERFLY_COLUMNS / 2.0) * cell_w;
-                let distance = (column - BUTTERFLY_COLUMNS / 2.0)
-                    .hypot((row as f32 - middle_row) * CELL.1 / CELL.0);
-                let (shown, glow) = if still && mood != Mood::Asking {
-                    (original, 0.0)
-                } else {
-                    mood.cell(original, distance, time)
-                };
-                let color = mix(theme::DECOR_BUTTERFLY, theme::ACCENT_MAIN, glow);
-                self.text(shown.encode_utf8(&mut letter), style, color, x, top);
+        for mark in portrait(columns as usize, rows as usize, wings) {
+            let (column, row) = (mark.column as f32, mark.row as f32);
+            let (x, top) = (left + column * cell_w, view.top + row * cell_h);
+            // Measured in the 31 columns the moods are made for.
+            let distance = ((column + 0.5 - columns / 2.0) * cell_w)
+                .hypot((row + 0.5 - rows / 2.0) * cell_h)
+                * 31.0
+                / view.size;
+            let (mut glyph, glow) = if still && mood != Mood::Asking {
+                (mark.glyph, 0.0)
+            } else {
+                mood.cell(mark.glyph, distance, time)
+            };
+            if !mark.on_wing {
+                glyph = mark.glyph;
             }
+            let calm = mark.light.sqrt() * 0.85;
+            let bright = (0.72 + 0.28 * mark.light - calm).max(0.0);
+            let light = calm + bright * glow;
+            let shade = (light * fills.len() as f32) as usize;
+            if mark.solid {
+                fills[shade.min(5)].rect(x, top, cell_w, cell_h);
+            }
+            shown.push((glyph, light, x, top));
+        }
+        for (shade, fill) in fills.iter().enumerate() {
+            let light = (shade as f32 + 0.5) / 6.0;
+            let paint = Paint::color(with_alpha(theme::ACCENT_MAIN, light * light * 0.6));
+            self.canvas.fill_path(fill, &paint.with_anti_alias(false));
+        }
+        for (glyph, light, x, top) in shown {
+            let color = with_alpha(theme::ACCENT_MAIN, light);
+            self.text(glyph.encode_utf8(&mut letter), style, color, x, top);
         }
     }
 

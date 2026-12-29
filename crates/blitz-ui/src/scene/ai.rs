@@ -33,11 +33,10 @@ const CHIP_LABEL_WIDTH: f32 = 150.0;
 /// Rows of attachments shown before they scroll.
 const CHIP_ROWS_SHOWN: usize = 2;
 
-const INTRO_BUTTERFLY: f32 = 6.25;
-const PERCHED_BUTTERFLY: f32 = 4.0;
-/// Size of the small butterfly.
-const PERCHED_WIDTH: f32 = 31.0 * 0.6 * PERCHED_BUTTERFLY;
-const PERCHED_HEIGHT: f32 = 12.0 * 1.04 * PERCHED_BUTTERFLY;
+/// Height and width of the butterfly above the heading.
+const INTRO_BUTTERFLY: f32 = 80.0;
+/// Height and width of the one that works beside the chat bar.
+const PERCHED_BUTTERFLY: f32 = 52.0;
 
 /// Wrapped text at a fixed position.
 #[derive(Debug, Clone, Default)]
@@ -55,7 +54,7 @@ pub struct HeaderButton {
     pub label: &'static str,
 }
 
-/// Where the butterfly sits, and its character size.
+/// Where the butterfly sits, and its height, which is also its width.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ButterflyView {
     pub cx: f32,
@@ -460,11 +459,10 @@ impl AiPanel {
         }
         title.top = top;
         self.heading = Some(title);
-        let height = 12.0 * 1.04 * INTRO_BUTTERFLY;
-        top -= 20.0 + height;
+        top -= 20.0 + INTRO_BUTTERFLY;
         if top >= limit {
             self.butterfly = Some(ButterflyView {
-                cx: x + 58.0,
+                cx: x + INTRO_BUTTERFLY / 2.0,
                 top,
                 size: INTRO_BUTTERFLY,
                 in_conversation: false,
@@ -582,13 +580,13 @@ impl AiPanel {
         if state.ai_status.is_composing() {
             // The butterfly stands beside the status, which moves to its middle.
             self.butterfly = Some(ButterflyView {
-                cx: self.conversation.x + PERCHED_WIDTH / 2.0,
+                cx: self.conversation.x + PERCHED_BUTTERFLY / 2.0,
                 top: y - 32.0,
                 size: PERCHED_BUTTERFLY,
                 in_conversation: true,
             });
-            self.status_y = Some(y - 32.0 + (PERCHED_HEIGHT - READING_LINE) / 2.0);
-            y += PERCHED_HEIGHT - 16.0;
+            self.status_y = Some(y - 32.0 + (PERCHED_BUTTERFLY - READING_LINE) / 2.0);
+            y += PERCHED_BUTTERFLY - 16.0;
         }
         for notice in &state.ai_notices {
             y = self.place_notice(notice, text, y);
@@ -823,9 +821,9 @@ impl Scene {
         panel.place_docked_tabs(model, state, text);
         bottom = bottom.min(panel.docked_strip.y);
         if !state.tasks.is_empty() {
-            let top = panel.composer.y - PERCHED_HEIGHT + 3.0;
+            let top = panel.composer.y - PERCHED_BUTTERFLY + 1.0;
             panel.butterfly = Some(ButterflyView {
-                cx: panel.composer.right() - 14.0 - PERCHED_WIDTH / 2.0,
+                cx: panel.composer.right() - 14.0 - PERCHED_BUTTERFLY / 2.0,
                 top,
                 size: PERCHED_BUTTERFLY,
                 in_conversation: false,

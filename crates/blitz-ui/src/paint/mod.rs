@@ -9,6 +9,7 @@ mod connect;
 mod expenses;
 mod page;
 mod popovers;
+mod wallpaper;
 
 use std::time::Instant;
 
@@ -19,6 +20,7 @@ use femtovg::{
 use crate::geometry::{Corner, Rect, rounded_rect, rounded_rect_corners};
 use crate::icons::{Icon, IconSet};
 use crate::model::UiModel;
+use crate::paint::wallpaper::GlyphSheet;
 use crate::scene::{BODY_TEXT, LABEL, Scene, Target, TooltipView};
 use crate::state::Ui;
 use crate::text::{Face, TextStyle};
@@ -39,38 +41,8 @@ pub(crate) const BUTTERFLY: [&str; 12] = [
     "    :+.                 .+:    ",
 ];
 pub(crate) const BUTTERFLY_COLUMNS: f32 = 31.0;
-/// Columns 13 to 18 are the body; the wings fold towards them.
-pub(crate) const BODY_COLUMNS: (f32, f32) = (13.0, 18.0);
 /// IBM Plex Mono advances 0.6 em per character, and Figma sets the art at 1.04 line height.
 pub(crate) const CELL: (f32, f32) = (0.6, 1.04);
-
-pub(crate) struct Butterfly {
-    pub(crate) size: f32,
-    /// Centre on the 1440 x 758 start page.
-    pub(crate) center: (f32, f32),
-    pub(crate) degrees: f32,
-    pub(crate) opacity: f32,
-}
-
-const fn butterfly(size: f32, center: (f32, f32), degrees: f32, opacity: f32) -> Butterfly {
-    Butterfly {
-        size,
-        center,
-        degrees,
-        opacity,
-    }
-}
-
-/// Positions from the "ASCII wallpaper / still" layer.
-pub(crate) const BUTTERFLIES: [Butterfly; 7] = [
-    butterfly(18.3, (172.5, 198.6), -17.0, 0.93),
-    butterfly(13.44, (1190.6, 157.2), 21.0, 0.85),
-    butterfly(11.04, (1075.9, 676.7), -19.0, 0.62),
-    butterfly(8.75, (220.5, 655.2), 15.0, 0.57),
-    butterfly(6.25, (589.4, 78.8), 15.0, 0.24),
-    butterfly(8.1, (1402.1, 446.7), -17.0, 0.30),
-    butterfly(4.0, (95.4, 435.2), -14.0, 0.31),
-];
 
 /// Cached ASCII clock texture rendered once per minute at the active display scale.
 #[derive(Debug)]
@@ -84,19 +56,15 @@ pub(crate) struct ClockImage {
 #[derive(Debug, Default)]
 pub struct Artwork {
     pub(crate) icons: IconSet,
-    pub(crate) butterflies: Vec<ImageId>,
-    butterfly_scale: f32,
+    pub(crate) glyphs: Option<GlyphSheet>,
     pub(crate) clock: Option<ClockImage>,
 }
 
 impl Artwork {
-    /// Free pre-rendered wallpaper textures when the window is occluded or on a live page.
+    /// Free the wallpaper's characters when the window is occluded or on a live page.
     pub fn release_wallpaper<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
-        if !self.butterflies.is_empty() {
-            for image in self.butterflies.drain(..) {
-                canvas.delete_image(image);
-            }
-            self.butterfly_scale = 0.0;
+        if let Some(glyphs) = self.glyphs.take() {
+            canvas.delete_image(glyphs.image);
         }
     }
 
@@ -113,45 +81,19 @@ impl Artwork {
         self.release_clock(canvas);
     }
 
-    /// Render each butterfly once, upright, capped at 3x to minimize GPU texture VRAM.
+    /// Render the wallpaper's characters once, and fit the butterflies to the page.
     fn prepare<R: Renderer>(&mut self, canvas: &mut Canvas<R>, ui: &mut Ui, scale: f32) {
-        let scale = (scale * 1.5).min(3.0);
-        if self.butterflies.len() == BUTTERFLIES.len()
-            && self.butterfly_scale.to_bits() == scale.to_bits()
+        if !self
+            .glyphs
+            .as_ref()
+            .is_some_and(|glyphs| glyphs.fits(scale))
         {
-            return;
+            self.release_wallpaper(canvas);
+            self.glyphs = GlyphSheet::new(canvas, ui, scale);
         }
-        self.release_wallpaper(canvas);
-        self.butterfly_scale = scale;
-        for art in &BUTTERFLIES {
-            let width = (BUTTERFLY_COLUMNS * CELL.0 * art.size * scale).ceil() as usize;
-            let height = (BUTTERFLY.len() as f32 * CELL.1 * art.size * scale).ceil() as usize;
-            let flags = ImageFlags::FLIP_Y | ImageFlags::PREMULTIPLIED;
-            let Ok(image) = canvas.create_image_empty(width, height, PixelFormat::Rgba8, flags)
-            else {
-                return;
-            };
-            canvas.save();
-            canvas.reset();
-            canvas.set_render_target(RenderTarget::Image(image));
-            canvas.clear_rect(
-                0,
-                0,
-                width as u32,
-                height as u32,
-                Color::rgbaf(0.0, 0.0, 0.0, 0.0),
-            );
-            canvas.scale(scale, scale);
-            let style = TextStyle::new(Face::Mono, art.size);
-            let offset = (art.size * CELL.1 - style.line_height()) / 2.0;
-            for (row, line) in BUTTERFLY.iter().enumerate() {
-                let top = row as f32 * art.size * CELL.1 + offset;
-                ui.text
-                    .draw(canvas, line, style, theme::DECOR_BUTTERFLY, 0.0, top);
-            }
-            canvas.set_render_target(RenderTarget::Screen);
-            canvas.restore();
-            self.butterflies.push(image);
+        if let Some(glyphs) = &self.glyphs {
+            let page = ui.scene.page;
+            ui.flock.resize((page.w, page.h), glyphs.cell());
         }
     }
 

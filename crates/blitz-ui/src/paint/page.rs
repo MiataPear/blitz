@@ -6,7 +6,7 @@ use crate::clock;
 use crate::geometry::{Corner, Rect};
 use crate::icons::Icon;
 use crate::model::{SHORTCUTS, host};
-use crate::paint::{BODY_COLUMNS, BUTTERFLIES, BUTTERFLY, BUTTERFLY_COLUMNS, CELL, Painter};
+use crate::paint::Painter;
 use crate::scene::{HEADING_TEXT, LABEL, READING_TEXT, SEARCH_TEXT, StartPage, Target};
 use crate::text::TextStyle;
 use crate::theme;
@@ -70,7 +70,7 @@ impl<R: Renderer> Painter<'_, R> {
 
     fn start_page(&mut self, start: &StartPage) {
         if self.ui.state.wallpaper {
-            self.wallpaper();
+            self.wallpaper(start);
         }
         self.clock(start.clock);
 
@@ -171,52 +171,6 @@ impl<R: Renderer> Painter<'_, R> {
                 }
             }
             x += digit.width * scale;
-        }
-    }
-
-    fn wallpaper(&mut self) {
-        let page = self.scene.page;
-        let time = self.ui.wallpaper_time;
-        // Spread out on wide windows; on narrow ones keep the art centred and let it crop.
-        let spread = (page.w / 1440.0).max(1.0);
-        for (index, (art, image)) in BUTTERFLIES.iter().zip(&self.art.butterflies).enumerate() {
-            let phase = time * (1.1 + index as f32 * 0.07);
-            let fold = 1.0 - 0.16 * (1.0 - (phase * 2.0).cos());
-            let drift = (phase * 0.5).sin() * art.size * 0.45;
-            let width = BUTTERFLY_COLUMNS * CELL.0 * art.size;
-            let height = BUTTERFLY.len() as f32 * CELL.1 * art.size;
-            let cell = CELL.0 * art.size;
-            let body_half = (BODY_COLUMNS.1 - BODY_COLUMNS.0) / 2.0 * cell;
-            let wing = BODY_COLUMNS.0 * cell;
-            let cx = page.center().0 + (art.center.0 - 720.0) * spread;
-            let cy = page.y + art.center.1 * page.h / 758.0 + drift;
-
-            self.canvas.save();
-            self.canvas.translate(cx, cy);
-            self.canvas.rotate(art.degrees.to_radians());
-            let top = -height / 2.0;
-            // Each strip samples the same texture, stretched so its inner edge meets the body.
-            let mut strip = |x: f32, w: f32, image_x: f32, image_w: f32| {
-                let mut path = Path::new();
-                path.rect(x, top, w, height);
-                let paint = Paint::image(*image, image_x, top, image_w, height, 0.0, art.opacity)
-                    .with_anti_alias(false);
-                self.canvas.fill_path(&path, &paint);
-            };
-            strip(-body_half, body_half * 2.0, -width / 2.0, width);
-            strip(
-                -body_half - wing * fold,
-                wing * fold,
-                -body_half - wing * fold,
-                width * fold,
-            );
-            strip(
-                body_half,
-                wing * fold,
-                body_half - BODY_COLUMNS.1 * cell * fold,
-                width * fold,
-            );
-            self.canvas.restore();
         }
     }
 

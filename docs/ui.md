@@ -27,16 +27,19 @@ monochrome dark palette and driven by `blitz-runtime`.
 - `scene/context.rs`, `state/context.rs` — right-click menus: what each one offers, where it opens, and focus while it is open. Shift+F10 and the Menu key open them too.
 - `scene/connect.rs` — layout of the connect form.
 - `voice.rs` — voice input state, its commands, and attachments.
-- `butterfly.rs` — how the ASCII butterfly and the voice waveform move in each state.
+- `butterfly.rs` — how Bolt's ASCII butterfly and the voice waveform move in each state.
+- `wings.rs` — what the butterflies look like, on the new tab page and beside Bolt.
+- `flock.rs` — the butterflies on the new tab page: how they fly, and which character goes where. This and `wings.rs` are adapted from the MIT-licensed [ascii-animals](https://github.com/DesignerStephen1/ascii-animals); keep `licenses/ascii-animals-MIT.txt` with them.
 - `cursor.rs` — the agents' cursors: travel, click, pause, and fade. Agents name a page element; `Scene::page_element` says where it is.
 - `expenses.rs`, `scene/expenses.rs` — the sample expenses page the demo works on.
 - `access.rs` — AccessKit tree built from `Scene::regions`.
 - `paint/` — modular FemtoVG painters:
   - `mod.rs` — `Artwork`, `Ui::paint`, shared `Painter` primitives, checkbox, switch, buttons, tooltip, drop shadow, and single-line fields.
   - `chrome.rs` — tabs (including loading/sleeping/narrow/AI-shared states), toolbar, address bar, bookmarks bar, and `More bookmarks`.
-  - `page.rs` — start page (neutral butterflies, the clock from `clock.rs` drawn with the butterflies' characters, 56 px search bar, shortcuts, wallpaper controls), error page, and placeholder page.
+  - `page.rs` — start page (the clock from `clock.rs` drawn with the butterflies' characters, 56 px search bar, shortcuts, wallpaper controls), error page, and placeholder page.
   - `popovers.rs` — suggestions dropdown, menus/panels, ad blocker monochrome card with rolling digits, and downloads empty/active rows.
   - `ai.rs` — Bolt side panel, disconnected state, inline tab checklist, staggered contextual chips, conversation (bubbles, quote cards, actions, notices), docked angled tabs, and tab flight arc.
+  - `wallpaper.rs` — paints the butterflies from `flock.rs`.
   - `bolt.rs` — animated butterfly, agents with their cursors, steps, files, and the approval card.
   - `connect.rs` — the form that connects a model.
   - `expenses.rs` — the sample expenses page and the agents' cursors on it.
@@ -153,8 +156,9 @@ wants them; browser shortcuts and right-click menus stay with Blitz.
 ## Performance rules
 
 - The event loop sleeps unless something is moving. `Ui::next_frame` says when to wake up.
-- Each wallpaper butterfly is rendered to a texture once, then animated as three textured quads.
-- The wallpaper runs at 30 fps and stops when the window loses focus, when motion is paused, and
+- The wallpaper's characters are rendered to one small texture. Each frame draws them as one batch of quads per brightness, at most 32, however many characters there are.
+- Butterflies dim behind the clock and shortcuts, and scatter from a click on the empty page.
+- The wallpaper runs at 20 fps and stops when the window loses focus, when motion is paused, and
   with "Reduce motion" on.
 - Bolt's butterfly runs at 12 fps and stops when the window loses focus, while it waits for your
   OK, and while a task is paused. While the model is writing it keeps moving in the

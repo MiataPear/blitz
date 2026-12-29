@@ -16,6 +16,7 @@ use crate::butterfly::{self, Mood};
 use crate::chat::{ChatCommand, ConnectForm, ConnectStatus};
 use crate::cursor::PageCursor;
 use crate::field::{Motion, TextField};
+use crate::flock::Flock;
 use crate::geometry::Rect;
 use crate::model::{BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, SHORTCUTS, UiModel, site_icon, tab_title};
 use crate::motion::{self, Easing, RollingCounter, TabFlight, Transition};
@@ -23,8 +24,9 @@ use crate::scene::{ContextMenu, PROMPT_TEXT, RowAction, Scene, Target, ai_chips,
 use crate::text::TextEngine;
 use crate::voice::{Attachment, VoiceCommand, VoiceInput, VoicePhase};
 
-/// Wallpaper frame interval. The motion is slow, so 30 fps is smooth and halves the GPU work.
-const WALLPAPER_FRAME: Duration = Duration::from_millis(33);
+/// Wallpaper frame interval: 20 fps. The butterflies move in whole characters, and showing a frame
+/// costs far more than drawing them does.
+const WALLPAPER_FRAME: Duration = Duration::from_millis(50);
 const CARET_BLINK: Duration = Duration::from_millis(530);
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
 
@@ -438,7 +440,8 @@ pub struct Ui {
     tooltip_target: Option<Target>,
     tooltip_since: Option<Instant>,
     tooltip_warm_until: Option<Instant>,
-    pub(crate) wallpaper_time: f32,
+    /// The butterflies on the new tab page.
+    pub(crate) flock: Flock,
     wallpaper_tick: Option<Instant>,
     pub(crate) voice_motion: Transition,
     /// Agents' cursors, at most one each.
@@ -495,7 +498,7 @@ impl Ui {
             tooltip_target: None,
             tooltip_since: None,
             tooltip_warm_until: None,
-            wallpaper_time: 0.0,
+            flock: Flock::default(),
             wallpaper_tick: None,
             voice_motion: Transition::at(0.0),
             cursors: Vec::new(),
@@ -683,7 +686,7 @@ impl Ui {
         if self.wallpaper_playing() {
             if let Some(last) = self.wallpaper_tick {
                 let step = now.saturating_duration_since(last).as_secs_f32();
-                self.wallpaper_time += step.min(0.1);
+                self.flock.advance(step);
             }
             self.wallpaper_tick = Some(now);
         } else {
@@ -1019,6 +1022,10 @@ impl Ui {
 
         if region.is_none() {
             self.blur();
+            if self.wallpaper_playing() && self.scene.visible_page().contains(x, y) {
+                let page = self.scene.page;
+                self.flock.startle(x - page.x, y - page.y);
+            }
             if self.scene.title_bar.contains(x, y) {
                 return vec![UiCommand::Window(if clicks == 2 && !after_control {
                     WindowCommand::ToggleMaximize
