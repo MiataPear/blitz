@@ -2,11 +2,13 @@
 
 use femtovg::{Paint, Path, Renderer};
 
+use crate::clock;
 use crate::geometry::{Corner, Rect};
 use crate::icons::Icon;
 use crate::model::{SHORTCUTS, host};
 use crate::paint::{BODY_COLUMNS, BUTTERFLIES, BUTTERFLY, BUTTERFLY_COLUMNS, CELL, Painter};
-use crate::scene::{CLOCK_TEXT, HEADING_TEXT, LABEL, READING_TEXT, SEARCH_TEXT, StartPage, Target};
+use crate::scene::{HEADING_TEXT, LABEL, READING_TEXT, SEARCH_TEXT, StartPage, Target};
+use crate::text::TextStyle;
 use crate::theme;
 
 impl<R: Renderer> Painter<'_, R> {
@@ -20,9 +22,12 @@ impl<R: Renderer> Painter<'_, R> {
             self.start_page(start);
         } else if let Some(err) = &scene.page_error {
             self.error_page(page, &err.host, &err.detail);
+        } else if let (Some(view), Some(page)) = (&scene.expenses, &self.model.expenses) {
+            self.expenses_page(view, page);
         } else if !self.model.engine_paints_page {
             self.page_placeholder(page);
         }
+        self.page_cursors();
         self.canvas.restore();
     }
 
@@ -67,12 +72,10 @@ impl<R: Renderer> Painter<'_, R> {
         if self.ui.state.wallpaper {
             self.wallpaper();
         }
-        let cx = self.scene.page.center().0;
-        let clock = self.model.clock.clone();
-        self.text_centered(&clock, CLOCK_TEXT, theme::TEXT_CLOCK, cx, start.clock_top);
+        self.clock(start.clock);
 
         let search = start.search;
-        let focused = self.ui.focus == Some(Target::Search);
+        let focused = self.ui.editing() == Some(Target::Search);
         let (border, width) = if focused {
             (theme::ACCENT_MAIN, 2.0)
         } else if self.hovered(Target::Search) {
@@ -134,6 +137,29 @@ impl<R: Renderer> Painter<'_, R> {
             self.text_centered(shortcut.label, LABEL, color, rect.center().0, top);
         }
         self.wallpaper_controls(start.controls);
+    }
+
+    /// Figma component: `Blitz / Clock digit`.
+    fn clock(&mut self, rect: Rect) {
+        let time = self.model.clock.as_str();
+        let scale = rect.w / clock::width(time).max(1.0);
+        let style = TextStyle {
+            size: clock::DIGIT_TEXT.size * scale,
+            ..clock::DIGIT_TEXT
+        };
+        // Rows sit closer together than the font's own line height, so centre each in its row.
+        let lift = (clock::ROW_HEIGHT * scale - style.line_height().round()) / 2.0;
+        let mut x = rect.x;
+        for digit in clock::digits(time) {
+            for (row, letters) in digit.rows.iter().enumerate() {
+                if !letters.is_empty() {
+                    let top = (digit.top + row as f32 * clock::ROW_HEIGHT) * scale + lift;
+                    let left = x + digit.left * scale;
+                    self.text(letters, style, theme::TEXT_CLOCK, left, rect.y + top);
+                }
+            }
+            x += digit.width * scale;
+        }
     }
 
     fn wallpaper(&mut self) {

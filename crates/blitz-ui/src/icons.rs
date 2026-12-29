@@ -68,6 +68,9 @@ icons! {
     Notes => "notes-16",
     NotesLarge => "notes-28",
     Type => "type-16",
+    Attach => "attach",
+    Mic => "mic",
+    Flag => "flag",
 }
 
 #[derive(Debug)]

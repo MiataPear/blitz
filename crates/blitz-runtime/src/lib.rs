@@ -287,6 +287,11 @@ impl<E: WebEngine> BrowserController<E> {
         self.cache.get(&key.to_string()).map(Vec::as_slice)
     }
 
+    /// The profile's storage, for features that keep data of their own.
+    pub const fn storage_mut(&mut self) -> &mut Storage {
+        &mut self.storage
+    }
+
     /// List all persisted bookmarks from SQLite.
     pub fn list_bookmarks(&self) -> Result<Vec<Bookmark>, RuntimeError> {
         Ok(self.storage.list_bookmarks()?)

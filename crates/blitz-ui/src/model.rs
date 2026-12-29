@@ -1,9 +1,11 @@
 //! Read-only data the chrome draws, assembled by the app from the backend each time it changes.
 
 use blitz_runtime::blitz_core::{TabId, TabState};
-use blitz_runtime::blitz_storage::{Bookmark, HistoryEntry};
+use blitz_runtime::blitz_storage::{Bookmark, Chat, HistoryEntry};
 use blitz_runtime::{BrowserSnapshot, TabSnapshot};
 
+use crate::chat::ModelInfo;
+use crate::expenses::ExpensesPage;
 use crate::icons::Icon;
 
 /// URL of the native start page. The backend treats `about:` URLs as opaque, so it round-trips.
@@ -61,11 +63,23 @@ pub struct UiModel {
     pub protection: Protection,
     /// `false` until an AI model backend is connected.
     pub ai_connected: bool,
+    /// The model Bolt chats with, if people connected one themselves.
+    pub assistant: Option<ModelInfo>,
+    /// Saved chats, the most recently used first.
+    pub chats: Vec<Chat>,
+    /// The saved chat being shown, if it is one.
+    pub chat: Option<i64>,
+    /// `true` when something can run tasks, so messages start or steer one. Otherwise they chat.
+    pub agents_ready: bool,
+    /// `true` when this build can record speech and turn it into text.
+    pub voice_ready: bool,
     /// Local time as `HH:MM`.
     pub clock: String,
     /// Current Unix timestamp in seconds, used for History day grouping.
     pub now_unix_secs: i64,
     pub maximized: bool,
+    /// Contents of the sample page, when there is one.
+    pub expenses: Option<ExpensesPage>,
     /// `true` once the engine draws the page area itself.
     pub engine_paints_page: bool,
 }
@@ -80,6 +94,14 @@ impl UiModel {
     #[must_use]
     pub fn active(&self) -> Option<&TabSnapshot> {
         self.tab(self.active_tab?)
+    }
+
+    /// Name of the chat being shown.
+    #[must_use]
+    pub fn chat_title(&self) -> Option<&str> {
+        let id = self.chat?;
+        let chat = self.chats.iter().find(|chat| chat.id == id)?;
+        Some(&chat.title)
     }
 
     #[must_use]

@@ -1,0 +1,20 @@
+[package]
+name = "blitz-assistant"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bolt's connection to a model behind an OpenAI-compatible endpoint."
+publish = false
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Builds OpenSSL in, so releases can be cross-compiled and don't depend on the system's version.
+native-tls.workspace = true
+
+[dependencies]
+keyring.workspace = true
+serde_json.workspace = true
+ureq.workspace = true

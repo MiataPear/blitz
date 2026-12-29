@@ -68,7 +68,7 @@ impl<R: Renderer> Painter<'_, R> {
                 }
             }
 
-            // Shared with Blitz AI white sparkle badge.
+            // Shared with Bolt's white sparkle badge.
             if tab.shared_with_ai {
                 let badge = if tab.selected {
                     (
@@ -314,7 +314,7 @@ impl<R: Renderer> Painter<'_, R> {
 
     fn address(&mut self) {
         let rect = self.scene.address;
-        let focused = self.ui.focus == Some(Target::Address);
+        let focused = self.ui.editing() == Some(Target::Address);
         let (border, width) = if focused {
             (theme::ACCENT_MAIN, 2.0)
         } else if self.hovered(Target::Address) {

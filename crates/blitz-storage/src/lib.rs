@@ -44,6 +44,28 @@ pub struct SavedSessionTab {
     pub position: i64,
 }
 
+/// A saved chat, without its messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chat {
+    pub id: i64,
+    pub title: String,
+    /// `false` while the title is only a stand-in taken from the first message.
+    pub named: bool,
+    /// When its last message was sent, in Unix seconds.
+    pub updated_at: i64,
+}
+
+/// One message of a saved chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub from_user: bool,
+    pub text: String,
+    /// What was sent about shared tabs along with it.
+    pub tabs: String,
+    /// A question that was stopped before any answer came.
+    pub stopped: bool,
+}
+
 /// Persistent storage handle backed by SQLite via `rusqlite`.
 #[derive(Debug)]
 pub struct Storage {
@@ -74,6 +96,7 @@ impl Storage {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA secure_delete = ON;
             PRAGMA cache_size = -2000;
             PRAGMA temp_store = MEMORY;
             ",
@@ -113,6 +136,23 @@ impl Storage {
                 pinned     INTEGER NOT NULL DEFAULT 0,
                 scroll_y   REAL NOT NULL DEFAULT 0.0
             );
+
+            CREATE TABLE IF NOT EXISTS chats (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                title      TEXT NOT NULL,
+                named      INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                chat_id   INTEGER NOT NULL REFERENCES chats (id) ON DELETE CASCADE,
+                position  INTEGER NOT NULL,
+                from_user INTEGER NOT NULL,
+                text      TEXT NOT NULL,
+                tabs      TEXT NOT NULL DEFAULT '',
+                stopped   INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, position)
+            ) WITHOUT ROWID;
             ",
         )?;
         Ok(())
@@ -294,6 +334,94 @@ impl Storage {
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
+
+    /// Start a chat under a stand-in title. Returns its id.
+    pub fn create_chat(&self, title: &str, now: i64) -> Result<i64, StorageError> {
+        self.conn.execute(
+            "INSERT INTO chats (title, updated_at) VALUES (?1, ?2)",
+            params![title, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Replace a chat's messages. `sent_at` moves it to the top of the list.
+    pub fn save_chat(
+        &mut self,
+        id: i64,
+        messages: &[ChatMessage],
+        sent_at: Option<i64>,
+    ) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE chats SET updated_at = COALESCE(?2, updated_at) WHERE id = ?1",
+            params![id, sent_at],
+        )?;
+        tx.execute("DELETE FROM chat_messages WHERE chat_id = ?1", params![id])?;
+        for (message, position) in messages.iter().zip(0_i64..) {
+            tx.execute(
+                "INSERT INTO chat_messages (chat_id, position, from_user, text, tabs, stopped)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    id,
+                    position,
+                    message.from_user,
+                    message.text,
+                    message.tabs,
+                    message.stopped
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Give a chat its real title.
+    pub fn name_chat(&self, id: i64, title: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE chats SET title = ?2, named = 1 WHERE id = ?1",
+            params![id, title],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a chat and its messages.
+    pub fn delete_chat(&self, id: i64) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM chats WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Every chat, the most recently used first.
+    pub fn list_chats(&self) -> Result<Vec<Chat>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, named, updated_at FROM chats ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Chat {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                named: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// A chat's messages, oldest first.
+    pub fn load_chat(&self, id: i64) -> Result<Vec<ChatMessage>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT from_user, text, tabs, stopped FROM chat_messages WHERE chat_id = ?1 ORDER BY position",
+        )?;
+        let rows = stmt.query_map(params![id], |row| {
+            Ok(ChatMessage {
+                from_user: row.get(0)?,
+                text: row.get(1)?,
+                tabs: row.get(2)?,
+                stopped: row.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
 }
 
 #[cfg(test)]
@@ -344,6 +472,38 @@ mod tests {
         let recent = storage.recent_history(10).expect("recent");
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].url, "https://example.com");
+    }
+
+    #[test]
+    fn chats_are_kept_named_and_deleted_with_their_messages() {
+        let mut storage = Storage::open_in_memory().expect("open in-memory db");
+        let message = |from_user, text: &str| ChatMessage {
+            from_user,
+            text: text.to_string(),
+            tabs: String::new(),
+            stopped: false,
+        };
+        let first = storage.create_chat("Why is the", 10).expect("create");
+        let second = storage.create_chat("Hello", 20).expect("create");
+        let messages = [message(true, "Why?"), message(false, "Because.")];
+        storage.save_chat(first, &messages, Some(30)).expect("save");
+        storage.name_chat(first, "Blue skies").expect("name");
+        storage.save_chat(first, &messages, None).expect("save");
+
+        let chats = storage.list_chats().expect("list");
+        let ids: Vec<i64> = chats.iter().map(|chat| chat.id).collect();
+        assert_eq!(ids, [first, second], "the last one used comes first");
+        assert_eq!(
+            (chats[0].title.as_str(), chats[0].named),
+            ("Blue skies", true)
+        );
+        assert_eq!(chats[0].updated_at, 30);
+        assert!(!chats[1].named);
+        assert_eq!(storage.load_chat(first).expect("load"), messages);
+
+        storage.delete_chat(first).expect("delete");
+        assert_eq!(storage.list_chats().expect("list").len(), 1);
+        assert!(storage.load_chat(first).expect("load").is_empty());
     }
 
     #[test]

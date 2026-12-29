@@ -5,7 +5,11 @@ mod app;
 mod backend;
 #[cfg(feature = "capture")]
 mod capture;
+#[cfg(feature = "capture")]
+mod demo;
 mod gl;
+#[cfg(feature = "capture")]
+mod picker;
 
 use std::error::Error;
 

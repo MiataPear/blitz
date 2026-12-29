@@ -11,14 +11,17 @@ use std::time::{Duration, Instant};
 
 use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_config::BlitzConfig;
+use blitz_runtime::blitz_storage::Chat;
 use blitz_ui::{
-    AiNotice, AiQuote, AiStatus, DownloadItem, DownloadState, Message, NEW_TAB_URL, PageError,
-    PopoverKind, Protection, Target, Ui,
+    AgentEvent, AiNotice, AiQuote, AiStatus, ConnectStatus, DownloadItem, DownloadState,
+    EXPENSES_URL, ExpensesPage, Message, ModelInfo, NEW_TAB_URL, PageError, PopoverKind,
+    Protection, Target, Ui,
 };
 use femtovg::Canvas;
 use femtovg::renderer::OpenGl;
 
 use crate::backend::{Backend, in_memory};
+use crate::demo::{self, Cue, PageChange, SAMPLE_TASK};
 
 /// Tabs in the main Figma frame.
 const TABS: [(&str, &str); 6] = [
@@ -115,12 +118,30 @@ impl Capture {
                 });
             }
         }
+        if self.works_on_expenses() {
+            backend.dispatch(BrowserCommand::OpenTab {
+                url: EXPENSES_URL.to_string(),
+                title: Some("Expense drafts".to_string()),
+                activate: true,
+            });
+            backend.model.expenses = Some(ExpensesPage::default());
+        }
+        backend.model.ai_connected = true;
+        backend.model.agents_ready = true;
+        backend.model.voice_ready = cfg!(feature = "voice");
         backend
+    }
+
+    /// Whether the session has the sample page for Bolt's agents.
+    fn works_on_expenses(&self) -> bool {
+        self.file.is_none() || self.scene.starts_with("bolt-") || self.scene == "expenses"
     }
 
     /// Put the interface into the requested scene.
     pub fn stage(&self, ui: &mut Ui, backend: &mut Backend) {
         if self.file.is_none() {
+            // One click on Send starts the sample task, once a tab is shared.
+            ui.state.prompt.set(SAMPLE_TASK);
             return;
         }
         // Far enough back that every transition has already finished.
@@ -129,8 +150,9 @@ impl Capture {
             .unwrap_or_else(Instant::now);
         let tab = match self.scene.as_str() {
             "typing-address" | "address" => 2,
-            "page" | "page-error" | "ai-one-tab" | "ai-two-tabs" | "ai-reading" | "ai-answer"
-            | "ai-error" => 1,
+            "page" | "right-page" | "page-error" | "ai-one-tab" | "ai-two-tabs" | "ai-reading"
+            | "ai-answer" | "ai-error" => 1,
+            _ if self.works_on_expenses() => backend.model.tabs.len() - 1,
             _ => 0,
         };
         let id = backend.model.tabs[tab].id;
@@ -144,6 +166,7 @@ impl Capture {
             trackers_blocked: 12,
         };
         model.ai_connected = self.scene != "ai-disconnected";
+        model.voice_ready = true;
         ui.state.motion_paused = false;
         ui.layout(self.size.0 as f32, self.size.1 as f32, model);
 
@@ -181,6 +204,10 @@ impl Capture {
                     detail: "Check your internet connection or try again in a moment.".to_string(),
                 });
             }
+            "expenses" => {}
+            scene if scene.starts_with("right-") => stage_right_click(ui, model, past, scene),
+            scene if scene.starts_with("bolt-") => stage_bolt(ui, model, past, scene),
+            scene if scene.starts_with("chat") => stage_chat(ui, model, past, scene),
             scene => stage_ai(ui, model, past, scene),
         }
     }
@@ -190,6 +217,29 @@ impl Capture {
         let file = self.file.as_ref()?;
         Some(write_png(canvas, file))
     }
+}
+
+/// Right-click something, or a corner of the page to see the menu turn around.
+fn stage_right_click(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &str) {
+    let page = ui.scene().page;
+    let middle = |ui: &Ui, target| {
+        let region = ui.scene().region(target);
+        region.map_or((0.0, 0.0), |region| region.rect.center())
+    };
+    let (x, y) = match scene {
+        "right-tab" => middle(ui, Target::Tab(model.tabs[1].id)),
+        "right-bookmark" => middle(ui, Target::Bookmark(0)),
+        "right-field" => {
+            ui.focus_on(Target::Address, false, model, past);
+            ui.text_input("typejournal", model, past);
+            ui.layout(ui.scene().size.0, ui.scene().size.1, model);
+            middle(ui, Target::Address)
+        }
+        "right-corner" => (page.right() - 20.0, page.bottom() - 90.0),
+        _ => (page.x + 200.0, page.y + 120.0),
+    };
+    ui.pointer_moved(x, y, past);
+    ui.right_click(model, past);
 }
 
 fn stage_history(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant) {
@@ -254,7 +304,9 @@ fn stage_ai(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &s
             model.ai_connected = false;
             ui.set_ai_open(true, past);
         }
-        "ai" => ui.set_ai_open(true, past),
+        "ai" => {
+            ui.set_ai_open(true, past);
+        }
         "ai-one-tab" => {
             ui.set_ai_open(true, past);
             ui.state.shared_tabs = vec![model.tabs[1].id];
@@ -272,6 +324,7 @@ fn stage_ai(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &s
                 quote: None,
                 follow_up: None,
                 show_actions: false,
+                ..Message::default()
             });
             ui.state.ai_status = AiStatus::Reading;
         }
@@ -285,6 +338,7 @@ fn stage_ai(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &s
                     quote: None,
                     follow_up: None,
                     show_actions: false,
+                    ..Message::default()
                 },
                 Message {
                     from_user: false,
@@ -297,6 +351,7 @@ fn stage_ai(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &s
                     }),
                     follow_up: Some("In the Blitz issues tab, Inter 3.19 is pinned specifically to keep metrics aligned with the design.".to_string()),
                     show_actions: true,
+                    ..Message::default()
                 },
             ];
             ui.state.ai_status = AiStatus::Idle;
@@ -310,6 +365,7 @@ fn stage_ai(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &s
                 quote: None,
                 follow_up: None,
                 show_actions: false,
+                ..Message::default()
             });
             ui.state.ai_notices = vec![
                 AiNotice::TabClosed {
@@ -318,6 +374,179 @@ fn stage_ai(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &s
                 },
                 AiNotice::ConnectionLost,
             ];
+        }
+        _ => {}
+    }
+}
+
+/// Bolt with a model people connected themselves.
+fn stage_chat(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &str) {
+    model.agents_ready = false;
+    let connecting = scene.starts_with("chat-connect");
+    model.ai_connected = !connecting;
+    ui.set_ai_open(true, past);
+    if connecting {
+        let form = &mut ui.state.connect;
+        form.address.set("https://api.example.com/v1");
+        form.key.set("sample-key-0123456789");
+        form.model.set("sample-large");
+        if scene == "chat-connect-checking" {
+            form.status = ConnectStatus::Checking;
+        } else if scene == "chat-connect-failed" {
+            let why = "Your key was refused. \
+                       Check that it is right and still active, then enter it again.";
+            form.status = ConnectStatus::Failed(why.to_string());
+        }
+        return;
+    }
+    model.assistant = Some(ModelInfo {
+        address: "https://api.example.com/v1".to_string(),
+        model: "sample-large".to_string(),
+        has_key: true,
+        models: vec!["sample-large".to_string(), "sample-small".to_string()],
+    });
+    ui.state.shared_tabs = vec![model.tabs[1].id];
+    let message = |from_user, text: &str| Message {
+        from_user,
+        text: text.to_string(),
+        show_actions: !from_user,
+        ..Message::default()
+    };
+    let question = message(true, "Why do small sizes need wider letters?");
+    let answer = "At small sizes there are few pixels for each letter, so tight shapes blur \
+                  together. Wider letters and open counters keep them apart.";
+    match scene {
+        "chat" => ui.state.conversation = vec![question, message(false, answer)],
+        "chat-waiting" => {
+            ui.state.conversation = vec![question];
+            ui.state.ai_status = AiStatus::Waiting;
+        }
+        "chat-writing" => {
+            ui.state.conversation = vec![question, message(false, "At small sizes there are few")];
+            ui.state.conversation[1].show_actions = false;
+            ui.state.ai_status = AiStatus::Writing;
+        }
+        "chat-failed" => {
+            ui.state.conversation = vec![question];
+            ui.state.ai_notices = vec![AiNotice::Failed {
+                title: "Your key was refused".to_string(),
+                detail: "Check that it is right and still active, then enter it again.".to_string(),
+                needs_edit: true,
+            }];
+        }
+        "chats" | "chats-delete" | "chat-named" => {
+            let hours = |n: i64| model.now_unix_secs - n * 3600;
+            model.chats = [
+                ("Wider letters at small sizes", 0),
+                ("Planning a weekend in Đà Lạt", 2),
+                ("Comparing three standing desks for a small room", 26),
+                ("Rust lifetimes", 30),
+                ("Email to the landlord", 80),
+            ]
+            .into_iter()
+            .zip(1..)
+            .map(|((title, ago), id)| Chat {
+                id,
+                title: title.to_string(),
+                named: true,
+                updated_at: hours(ago),
+            })
+            .collect();
+            model.chat = Some(1);
+            ui.state.conversation = vec![question, message(false, answer)];
+            ui.state.chats_open = scene != "chat-named";
+            ui.state.deleting_chat = (scene == "chats-delete").then_some(2);
+        }
+        "chat-menu" => ui.open_popover(PopoverKind::Assistant, past),
+        _ => {}
+    }
+}
+
+fn settle(ui: &mut Ui, model: &blitz_ui::UiModel, size: (f32, f32)) {
+    ui.layout(size.0, size.1, model);
+}
+
+/// Bolt with the demo's task in the state the scene names.
+fn stage_bolt(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &str) {
+    ui.set_ai_open(true, past);
+    let tab = model.tabs[model.tabs.len() - 1].id;
+    ui.state.shared_tabs = vec![tab];
+    let size = ui.scene().size;
+    match scene {
+        "bolt-listening" | "bolt-transcribing" => {
+            settle(ui, model, size);
+            let started = past.checked_sub(Duration::from_secs(3)).unwrap_or(past);
+            ui.activate(Target::AiMic, model, started);
+            for n in 0..64_u8 {
+                // Two short phrases with a breath between them.
+                let phrase = (f32::from(n) / 64.0 * std::f32::consts::TAU).sin().abs();
+                ui.voice_level(phrase * (0.55 + 0.45 * (f32::from(n) * 1.9).sin()));
+            }
+            if scene == "bolt-transcribing" {
+                ui.voice_transcribing();
+            }
+            return;
+        }
+        "bolt-attachments" => {
+            ui.attach(vec![
+                "Travel policy.pdf".into(),
+                "Receipts October to December.zip".into(),
+                "Limits.xlsx".into(),
+            ]);
+            ui.state.prompt.set(SAMPLE_TASK);
+            return;
+        }
+        "bolt-mic-problem" => {
+            settle(ui, model, size);
+            ui.activate(Target::AiMic, model, past);
+            ui.voice_failed("No microphone found. Plug one in, then try again.", past);
+            return;
+        }
+        _ => {}
+    }
+
+    ui.state.prompt.set(SAMPLE_TASK);
+    ui.attach(vec!["Travel policy.pdf".into()]);
+    settle(ui, model, size);
+    ui.activate(Target::Send, model, past);
+    let play = |ui: &mut Ui, model: &mut blitz_ui::UiModel, cues: Vec<_>, at: Instant| {
+        for (_, cue) in cues {
+            match cue {
+                Cue::Agent(event) => ui.agent_event(event, at),
+                Cue::Page(change) => change.apply(model.expenses.get_or_insert_default()),
+            }
+        }
+        settle(ui, model, size);
+    };
+    let mut cues = demo::work(tab);
+    match scene {
+        // Exporter has just set off for its last category, and Verifier has found the flight.
+        "bolt-working" => {
+            let flagged = |(_, cue): &_| *cue == Cue::Page(PageChange::Flagged(1));
+            let found = cues.iter().position(flagged).unwrap_or_default();
+            cues.truncate(found + 2);
+            play(ui, model, cues, past);
+        }
+        // Both cursors part of the way to where they are going, and one that just clicked.
+        "bolt-moving" => {
+            let click = cues.iter().rposition(|(_, cue)| {
+                matches!(cue, Cue::Agent(AgentEvent::Point { element, .. }) if element == "total")
+            });
+            let rest = cues.split_off(click.unwrap_or_default());
+            play(ui, model, cues, past);
+            let now = Instant::now();
+            let moving = now.checked_sub(Duration::from_millis(200)).unwrap_or(now);
+            play(ui, model, rest.into_iter().take(1).collect(), moving);
+        }
+        _ => play(ui, model, cues, past),
+    }
+    match scene {
+        "bolt-paused" => {
+            ui.activate(Target::AiDecline, model, past);
+        }
+        "bolt-finished" => {
+            ui.activate(Target::AiApprove, model, past);
+            play(ui, model, demo::submit(tab), past);
         }
         _ => {}
     }

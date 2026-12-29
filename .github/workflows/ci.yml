@@ -18,10 +18,14 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install audio headers for voice input
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Clippy with the demo and voice input
+        run: cargo clippy -p blitz-app --all-targets --features capture,voice -- -D warnings
 
   test-matrix:
     name: Build & Test (${{ matrix.os }})
@@ -34,8 +38,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.92.0
       - uses: Swatinem/rust-cache@v2
+      - name: Install audio headers for voice input
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
+      - name: Test the app with the demo and voice input
+        run: cargo test -p blitz-app --features capture,voice
       - name: Run headless backend smoke check
         run: cargo run -p blitz-runtime -- --smoke
       - name: Build Windows release binary

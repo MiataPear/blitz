@@ -83,7 +83,7 @@ pub const TITLE_BAR_HEIGHT: f32 = 48.0;
 pub const TOOLBAR_HEIGHT: f32 = 56.0;
 pub const BOOKMARKS_HEIGHT: f32 = 38.0;
 pub const AI_PANEL_WIDTH: f32 = 380.0;
-/// Below this window width, Blitz AI covers the page instead of squeezing it.
+/// Below this window width, Bolt covers the page instead of squeezing it.
 pub const AI_OVERLAY_BREAKPOINT: f32 = 1000.0;
 /// Minimum interactive target size (44 px).
 pub const TARGET_MIN: f32 = 44.0;

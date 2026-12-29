@@ -1,4 +1,4 @@
-//! Blitz AI side panel, docked angled tabs, message box, quote/notice cards, and arc flight.
+//! Bolt's side panel: start view, conversation, notices, docked angled tabs, and arc flight.
 
 use femtovg::{Color, LineCap, Paint, Path, Renderer};
 
@@ -9,11 +9,12 @@ use crate::icons::Icon;
 use crate::motion;
 use crate::paint::Painter;
 use crate::scene::{
-    AiPanel, BODY_TEXT, CAPTION_TEXT, LABEL, MESSAGE_TEXT, PANEL_HEADING, PANEL_TITLE, PROMPT_TEXT,
-    READING_LINE, READING_TEXT, Target,
+    AiPanel, BODY_TEXT, CAPTION_TEXT, LABEL, MESSAGE_TEXT, PANEL_HEADING, PANEL_TITLE,
+    READING_LINE, READING_TEXT, Target, TextBlock,
 };
-use crate::state::{AiStatus, PROMPT_LINE, first_visible_line, line_of};
-use crate::theme::{self, with_alpha};
+use crate::state::AiStatus;
+use crate::text::TextStyle;
+use crate::theme;
 
 impl<R: Renderer> Painter<'_, R> {
     pub(crate) fn ai_panel(&mut self, panel: &AiPanel) {
@@ -36,75 +37,93 @@ impl<R: Renderer> Painter<'_, R> {
         self.canvas.set_global_alpha(progress);
         self.canvas.translate(shift, 0.0);
 
-        // Header (60 px).
+        // Header (60 px). Bolt's name makes room for the chat's.
+        let lift = if panel.chat_title.is_some() { 9.0 } else { 0.0 };
         self.text(
-            "Blitz AI",
+            "Bolt",
             PANEL_TITLE,
             theme::TEXT_PRIMARY,
             rect.x + 20.0,
-            rect.y + 19.0,
+            rect.y + 19.0 - lift,
         );
-        if let Some(clear) = panel.clear {
-            let color = if self.hovered(Target::AiClearChat) {
+        if let Some(title) = &panel.chat_title {
+            let color = theme::TEXT_MUTED;
+            self.text(title, CAPTION_TEXT, color, rect.x + 20.0, rect.y + 34.0);
+        }
+        if let Some(menu) = panel.menu {
+            let color = if self.hovered(Target::AiMenu) {
                 theme::TEXT_PRIMARY
             } else {
                 theme::TEXT_SECONDARY
             };
-            self.text_centered("Clear chat", LABEL, color, clear.center().0, clear.y + 14.0);
+            let (x, y) = (menu.right() - 26.0, menu.center().1 - 1.0 - lift);
+            self.line([(x, y), (x + 4.0, y + 4.0)], 1.5, color);
+            self.line([(x + 4.0, y + 4.0), (x + 8.0, y)], 1.5, color);
+        }
+        for button in &panel.header_buttons {
+            let color = if self.hovered(button.target) {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            };
+            let (cx, top) = (button.rect.center().0, button.rect.y + 14.0);
+            self.text_centered(button.label, LABEL, color, cx, top);
         }
         self.close_icon_button(Target::CloseAi, panel.close);
 
-        let has_conversation =
-            !self.ui.state.conversation.is_empty() || !self.ui.state.ai_notices.is_empty();
-
-        if !panel.connected {
-            self.ai_not_connected(panel);
-        } else if !has_conversation {
-            self.ai_start(panel);
-        } else {
+        if let Some(heading) = &panel.heading {
+            self.text_block(heading, PANEL_HEADING, theme::TEXT_PRIMARY, 28.0);
+        }
+        if let Some(intro) = &panel.intro {
+            self.text_block(intro, READING_TEXT, theme::TEXT_SECONDARY, READING_LINE);
+        }
+        if let Some(form) = &panel.connect {
+            self.connect_form(form);
+            self.butterfly(panel, false);
+            self.canvas.restore();
+            return;
+        }
+        if let Some(list) = &panel.chats {
+            self.chat_list(list, panel.conversation);
+        } else if self.ui.state.has_conversation() {
             self.ai_conversation(panel);
+        } else {
+            self.ai_start(panel);
         }
-
-        if panel.connected {
-            self.ai_docked_tabs(panel);
+        self.ai_docked_tabs(panel);
+        if let Some(note) = &panel.note {
+            self.text_block(note, CAPTION_TEXT, theme::TEXT_PRIMARY, 18.0);
         }
+        self.approval_card(panel);
         self.ai_message_box(panel);
+        self.butterfly(panel, false);
         self.canvas.restore();
     }
 
-    fn ai_not_connected(&mut self, panel: &AiPanel) {
-        let bottom = panel.composer.y - 20.0;
-        let x = panel.rect.x + 20.0;
-        let max_w = panel.rect.w - 40.0;
-
-        let title = "Blitz AI isn’t connected yet";
-        let body =
-            "It needs a model before it can answer. Until then, nothing you type here is sent.";
-        let body_lines = self.ui.text.wrap(body, READING_TEXT, max_w);
-        let body_h = body_lines.len() as f32 * READING_LINE;
-        let body_y = bottom - body_h;
-        let title_y = body_y - 8.0 - 28.0;
-        let butterfly_y = title_y - 20.0 - 78.0;
-
-        self.static_butterfly(x + 58.0, butterfly_y, theme::DECOR_BUTTERFLY);
-        self.text(title, PANEL_HEADING, theme::TEXT_PRIMARY, x, title_y);
-        for (row, range) in body_lines.iter().enumerate() {
-            self.text(
-                body[range.clone()].trim_end(),
-                READING_TEXT,
-                theme::TEXT_SECONDARY,
-                x,
-                body_y + row as f32 * READING_LINE,
-            );
+    /// Draw wrapped lines `line_height` apart.
+    pub(crate) fn text_block(
+        &mut self,
+        block: &TextBlock,
+        style: TextStyle,
+        color: Color,
+        line_height: f32,
+    ) {
+        for (row, line) in block.lines.iter().enumerate() {
+            let top = block.top + row as f32 * line_height;
+            self.text(line, style, color, block.x, top);
         }
     }
 
     fn ai_start(&mut self, panel: &AiPanel) {
         if let Some(q_top) = panel.question_top {
             self.text(
-                "Which tabs can Blitz AI read?",
-                PANEL_HEADING,
-                theme::TEXT_PRIMARY,
+                if self.model.agents_ready {
+                    "Which tabs can Bolt use?"
+                } else {
+                    "Which tabs should Bolt know about?"
+                },
+                BODY_TEXT,
+                theme::TEXT_SECONDARY,
                 panel.rect.x + 20.0,
                 q_top,
             );
@@ -211,10 +230,12 @@ impl<R: Renderer> Painter<'_, R> {
             .intersect_scissor(area.x, area.y, area.w, area.h);
 
         let messages = self.ui.state.conversation.clone();
+        self.tasks(panel);
         let mut y = area.y;
 
         for (index, message) in messages.iter().enumerate() {
             let layout = panel.message_layouts.get(index);
+            y = layout.map_or(y, |l| l.top);
             if message.from_user {
                 let lines = self.ui.text.wrap(&message.text, MESSAGE_TEXT, 256.0);
                 let mut widest = 0.0_f32;
@@ -242,6 +263,13 @@ impl<R: Renderer> Painter<'_, R> {
                         bubble.x + 14.0,
                         bubble.y + 10.0 + row as f32 * READING_LINE,
                     );
+                }
+                if !message.attachments.is_empty() {
+                    let names = format!("With {}", message.attachments.join(", "));
+                    let names = self.ui.text.fit(&names, CAPTION_TEXT, area.w - 24.0);
+                    let left = area.right() - self.ui.text.width(&names, CAPTION_TEXT);
+                    let top = bubble.bottom() + 6.0;
+                    self.text(&names, CAPTION_TEXT, theme::TEXT_SECONDARY, left, top);
                 }
                 y += bubble_h + 16.0;
             } else {
@@ -308,7 +336,11 @@ impl<R: Renderer> Painter<'_, R> {
 
                 if message.show_actions {
                     self.text(
-                        "AI can get things wrong. Check the page.",
+                        if message.quote.is_some() {
+                            "AI can get things wrong. Check the page."
+                        } else {
+                            "AI can get things wrong."
+                        },
                         CAPTION_TEXT,
                         theme::TEXT_MUTED,
                         area.x,
@@ -317,9 +349,6 @@ impl<R: Renderer> Painter<'_, R> {
                     let copy_rect = layout
                         .and_then(|l| l.copy_rect)
                         .unwrap_or_else(|| Rect::new(area.x - 12.0, y + 18.0, 84.0, 44.0));
-                    let retry_rect = layout
-                        .and_then(|l| l.retry_rect)
-                        .unwrap_or_else(|| Rect::new(copy_rect.right(), y + 18.0, 106.0, 44.0));
                     let copied = self
                         .ui
                         .copied_until
@@ -347,6 +376,10 @@ impl<R: Renderer> Painter<'_, R> {
                         copy_rect.y + 14.0,
                     );
 
+                    y = copy_rect.y + 52.0;
+                    let Some(retry_rect) = layout.and_then(|l| l.retry_rect) else {
+                        continue;
+                    };
                     if self.hovered(Target::AiRetry(index)) {
                         self.shape(
                             retry_rect,
@@ -367,7 +400,6 @@ impl<R: Renderer> Painter<'_, R> {
                         retry_rect.x + 36.0,
                         retry_rect.y + 14.0,
                     );
-                    y = copy_rect.y + 52.0;
                 }
             }
         }
@@ -399,19 +431,20 @@ impl<R: Renderer> Painter<'_, R> {
                     status_y + 2.0,
                 );
             }
-            AiStatus::Writing => {
-                let angle = self.spinner_angle();
-                self.icon_rotated(
-                    Icon::Loading,
-                    Rect::new(area.x, status_y + 4.0, 16.0, 16.0),
-                    angle,
-                    Some(theme::TEXT_SECONDARY),
-                );
+            AiStatus::Waiting | AiStatus::Writing => {
+                self.butterfly(panel, true);
+                let beside = panel
+                    .butterfly
+                    .map_or(area.x, |b| 2.0 * b.cx - area.x + 12.0);
                 self.text(
-                    "Writing an answer",
+                    if panel.status == AiStatus::Waiting {
+                        "Thinking"
+                    } else {
+                        "Writing an answer"
+                    },
                     READING_TEXT,
                     theme::TEXT_SECONDARY,
-                    area.x + 26.0,
+                    beside,
                     status_y + 2.0,
                 );
             }
@@ -471,7 +504,7 @@ impl<R: Renderer> Painter<'_, R> {
     }
 
     fn ai_docked_tabs(&mut self, panel: &AiPanel) {
-        let focused = self.ui.focus == Some(Target::Prompt);
+        let focused = self.ui.editing() == Some(Target::Prompt);
         for (index, docked) in panel.docked_tabs.iter().enumerate() {
             let tab_rect = Rect::new(docked.rect.x, docked.rect.y + 3.0, docked.rect.w, 41.0);
             if docked.tab_id.is_none() && !docked.overflow {
@@ -573,123 +606,6 @@ impl<R: Renderer> Painter<'_, R> {
                     Some(theme::TEXT_PRIMARY),
                 );
             });
-        }
-    }
-
-    fn ai_message_box(&mut self, panel: &AiPanel) {
-        let rect = panel.composer;
-        let focused = panel.connected && self.ui.focus == Some(Target::Prompt);
-        let has_tabs = panel.connected && !self.ui.state.shared_tabs.is_empty();
-        let radii = if has_tabs {
-            [
-                4.0,
-                theme::RADIUS_ADDRESS,
-                theme::RADIUS_ADDRESS,
-                theme::RADIUS_ADDRESS,
-            ]
-        } else {
-            [theme::RADIUS_ADDRESS; 4]
-        };
-        let fill = if panel.connected {
-            theme::SURFACE_TOOLBAR
-        } else {
-            theme::SURFACE_PANEL
-        };
-        self.shape_corners(rect, radii, Corner::Round, fill);
-        if focused {
-            self.border_corners(rect, radii, Corner::Round, theme::ACCENT_MAIN, 2.0);
-        }
-
-        if panel.connected {
-            let placeholder = match self.ui.state.shared_tabs.len() {
-                0 => "Ask about a tab",
-                1 if !self.ui.state.conversation.is_empty() => "Ask a follow-up",
-                1 => "Ask about this tab",
-                _ => "Ask about these tabs",
-            };
-            self.ai_prompt(panel.prompt, focused, placeholder);
-        } else {
-            self.text(
-                "Sending is off for now",
-                READING_TEXT,
-                theme::TEXT_MUTED,
-                panel.prompt.x,
-                panel.prompt.y,
-            );
-        }
-
-        // Send / Stop button (`Blitz / AI send`).
-        let send = panel.send;
-        let is_answering = matches!(panel.status, AiStatus::Reading | AiStatus::Writing);
-        let (cx, cy) = send.center();
-        let hovered = self.hovered(Target::Send);
-        let pressed = self.pressed(Target::Send);
-        let scale = self.press_scale(Target::Send);
-        self.scaled((cx, cy), scale, |p| {
-            if is_answering {
-                p.circle(cx, cy, 18.0, theme::SURFACE_CONTROL);
-                p.icon(
-                    Icon::Stop,
-                    Rect::centered(cx, cy, 16.0, 16.0),
-                    Some(theme::TEXT_PRIMARY),
-                );
-            } else if panel.send_ready {
-                p.circle(cx, cy, 18.0, theme::ACCENT_MAIN);
-                if pressed {
-                    p.circle(cx, cy, 18.0, Color::rgbaf(0.0, 0.0, 0.0, 0.18));
-                } else if hovered {
-                    p.circle(cx, cy, 18.0, Color::rgbaf(0.0, 0.0, 0.0, 0.08));
-                }
-                p.icon(
-                    Icon::ArrowUp,
-                    Rect::centered(cx, cy, 16.0, 16.0),
-                    Some(theme::ICON_ON_ACCENT),
-                );
-            } else {
-                p.circle(cx, cy, 18.0, theme::SURFACE_CONTROL);
-                p.icon(
-                    Icon::ArrowUp,
-                    Rect::centered(cx, cy, 16.0, 16.0),
-                    Some(theme::TEXT_MUTED),
-                );
-            }
-        });
-    }
-
-    fn ai_prompt(&mut self, area: Rect, focused: bool, placeholder: &str) {
-        let field = self.ui.state.prompt.clone();
-        let shown = field.display();
-        if shown.is_empty() {
-            self.text(
-                placeholder,
-                PROMPT_TEXT,
-                theme::TEXT_SECONDARY,
-                area.x,
-                area.y,
-            );
-        }
-        let lines = self.ui.text.wrap(&shown, PROMPT_TEXT, area.w);
-        let caret = field.caret() + field.preedit().len();
-        let caret_line = line_of(&lines, caret);
-        let first = first_visible_line(caret_line);
-        let selection = field.selection();
-        for (row, range) in lines.iter().skip(first).take(5).enumerate() {
-            let index = first + row;
-            let top = area.y + row as f32 * PROMPT_LINE;
-            let text = &shown[range.clone()];
-            let line = self.ui.text.line(text, PROMPT_TEXT);
-            let from = selection.start.clamp(range.start, range.end) - range.start;
-            let to = selection.end.clamp(range.start, range.end) - range.start;
-            if focused && from < to && field.preedit().is_empty() {
-                let (from, to) = (line.caret_x(from), line.caret_x(to));
-                let highlight = Rect::new(area.x + from, top - 1.0, to - from, PROMPT_LINE);
-                self.rect(highlight, with_alpha(theme::ACCENT_MAIN, 0.25));
-            }
-            self.text(text, PROMPT_TEXT, theme::TEXT_PRIMARY, area.x, top);
-            if focused && index == caret_line && self.ui.caret_visible(self.now) {
-                let x = area.x + line.caret_x(caret - range.start);
-                self.rect(Rect::new(x, top, 1.5, 18.0), theme::ACCENT_MAIN);
-            }
         }
     }
 

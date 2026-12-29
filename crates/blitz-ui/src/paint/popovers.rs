@@ -393,7 +393,12 @@ impl<R: Renderer> Painter<'_, R> {
                         self.site_icon(icon, x, rect.y + 14.0);
                         x += 24.0;
                     }
-                    self.text(&row.label, LABEL, theme::TEXT_PRIMARY, x, rect.y + 14.0);
+                    let color = if row.enabled {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    self.text(&row.label, LABEL, color, x, rect.y + 14.0);
                     if let Some(on) = row.switch {
                         let switch = Rect::new(rect.right() - 46.0, rect.y + 13.0, 32.0, 18.0);
                         self.switch(switch, if on { 1.0 } else { 0.0 });

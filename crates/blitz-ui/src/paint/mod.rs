@@ -1,7 +1,12 @@
 //! Painting for the browser chrome, organized into component modules matching the Figma file.
 
 mod ai;
+mod bolt;
+mod chats;
 mod chrome;
+mod composer;
+mod connect;
+mod expenses;
 mod page;
 mod popovers;
 
@@ -132,7 +137,9 @@ impl Ui {
         now: Instant,
     ) {
         self.advance_wallpaper(now);
+        self.advance_butterfly(now);
         self.tick(model, now);
+        self.sync_cursors(now);
         if !self.popover_motion.is_active(now) {
             self.closing = None;
         }
@@ -358,8 +365,12 @@ impl<R: Renderer> Painter<'_, R> {
     }
 
     pub(crate) fn spinner_angle(&self) -> f32 {
+        if self.ui.state.reduced_motion {
+            return 0.0;
+        }
         // One full rotation per second while loading/reading.
-        (self.now.elapsed().as_secs_f32() * std::f32::consts::TAU) % std::f32::consts::TAU
+        let since = self.now.saturating_duration_since(self.ui.started);
+        since.subsec_millis() as f32 / 1000.0 * std::f32::consts::TAU
     }
 
     pub(crate) fn static_butterfly(&mut self, cx: f32, top: f32, color: Color) {
@@ -587,8 +598,8 @@ impl<R: Renderer> Painter<'_, R> {
         caret_h: f32,
     ) {
         let (left, room, style) = self.scene.field_text(target);
-        let field = self.ui.field(target).clone();
-        let focused = self.ui.focus == Some(target);
+        let field = self.ui.shown_field(target);
+        let focused = self.ui.editing() == Some(target);
         let shown = field.display();
         if shown.is_empty() {
             self.text(placeholder, style, theme::TEXT_PLACEHOLDER, left, top);

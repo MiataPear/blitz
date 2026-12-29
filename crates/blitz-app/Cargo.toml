@@ -16,18 +16,23 @@ path = "src/main.rs"
 [features]
 default = []
 # Sample session (`--demo`) and one-frame screenshots (`--capture`) for design review.
-capture = ["dep:png"]
+capture = ["dep:png", "dep:rfd"]
+# Voice input. Builds with it contain tinyasr and must follow GPL-3.0-or-later.
+voice = ["dep:blitz-voice"]
 
 [dependencies]
 accesskit.workspace = true
 accesskit_winit.workspace = true
 arboard.workspace = true
+blitz-assistant.workspace = true
 blitz-runtime.workspace = true
 blitz-ui.workspace = true
+blitz-voice = { workspace = true, optional = true }
 chrono.workspace = true
 femtovg.workspace = true
 glutin.workspace = true
 glutin-winit.workspace = true
 png = { workspace = true, optional = true }
 raw-window-handle.workspace = true
+rfd = { workspace = true, optional = true }
 winit.workspace = true

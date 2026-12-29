@@ -3,20 +3,39 @@
 //! Taffy places the bands of the window. Positions inside each band come from the Figma frames
 //! in "Browser Studies — Split B" (`Desktop`, `Components`, `Foundations`).
 
+mod ai;
+mod chats;
+mod connect;
+mod context;
+mod expenses;
+
 use accesskit::Role;
+use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_core::TabId;
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use taffy::prelude::*;
 
+use crate::clock;
+use crate::expenses::EXPENSES_URL;
 use crate::geometry::Rect;
 use crate::icons::Icon;
 use crate::model::{
     DownloadState, NEW_TAB_URL, PageError, SHORTCUTS, UiModel, display_url, host, site_icon,
     tab_title,
 };
-use crate::state::{AiNotice, AiStatus, PopoverKind, UiState};
+use crate::state::{PopoverKind, UiState};
 use crate::text::{Face, TextEngine, TextStyle};
 use crate::theme;
+
+pub use ai::{
+    AiMessageLayout, AiNoticeView, AiPanel, ApprovalView, AttachmentChip, ButterflyView,
+    HeaderButton, TaskView, TextBlock,
+};
+pub(crate) use chats::can_list_chats;
+pub use chats::{ChatList, ChatRow};
+pub use connect::{ConnectField, ConnectView};
+pub use context::{ContextMenu, FieldAction};
+pub use expenses::ExpensesView;
 
 pub const LABEL: TextStyle = TextStyle::new(Face::Medium, 13.0);
 pub const ADDRESS_TEXT: TextStyle = TextStyle::new(Face::Regular, 14.0);
@@ -28,7 +47,6 @@ pub const SECTION_TEXT: TextStyle = TextStyle::new(Face::Mono, 11.0);
 pub const PANEL_TITLE: TextStyle = TextStyle::new(Face::SemiBold, 18.0);
 pub const PANEL_HEADING: TextStyle = TextStyle::new(Face::Medium, 22.0).tracked(-0.22);
 pub const HEADING_TEXT: TextStyle = TextStyle::new(Face::Medium, 28.0);
-pub const CLOCK_TEXT: TextStyle = TextStyle::new(Face::Medium, 84.0).tracked(-4.0);
 pub const STATUS_TEXT: TextStyle = TextStyle::new(Face::SemiBold, 15.0);
 pub const PROMPT_TEXT: TextStyle = READING_TEXT;
 pub const MESSAGE_TEXT: TextStyle = READING_TEXT;
@@ -51,6 +69,8 @@ const DRAG_STRIP: f32 = 44.0;
 const ROW_HEIGHT: f32 = 44.0;
 const DOWNLOAD_ROW_HEIGHT: f32 = 64.0;
 const MAX_LIST_ROWS: usize = 10;
+/// Longer lists of models are left out of the menu; people type the name instead.
+const MAX_MODELS: usize = 7;
 
 /// Anything the pointer, keyboard, or a screen reader can act on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,7 +104,14 @@ pub enum Target {
     Row(usize),
     DownloadAction(usize),
     CloseAi,
-    AiClearChat,
+    AiNewChat,
+    /// Show the saved chats, or go back to the current one.
+    AiChats,
+    /// A saved chat, by its place in `UiModel::chats`.
+    AiChat(usize),
+    /// Ask whether to delete a saved chat, or keep it after all.
+    AiDeleteChat(usize),
+    AiConfirmDelete(usize),
     AiTabCheck(TabId),
     AiSuggestion(usize),
     AiDockedTab(usize),
@@ -94,6 +121,24 @@ pub enum Target {
     AiRetry(usize),
     AiNoticeAction(usize, usize),
     AddTab,
+    /// Pause the running task, or resume it.
+    AiPause,
+    AiStop,
+    AiApprove,
+    AiDecline,
+    /// A file made by a task: task index, then file index.
+    AiTaskFile(usize, usize),
+    AiAttach,
+    AiRemoveAttachment(usize),
+    AiMic,
+    AiVoiceCancel,
+    /// Bolt's name, which opens the model menu.
+    AiMenu,
+    ConnectAddress,
+    ConnectKey,
+    ConnectModel,
+    Connect,
+    ConnectCancel,
     Prompt,
     Send,
 }
@@ -102,12 +147,21 @@ impl Target {
     /// Text fields take typed input and show a white outline while focused.
     #[must_use]
     pub const fn is_field(self) -> bool {
-        matches!(self, Self::Address | Self::Search | Self::Prompt)
+        matches!(self, Self::Address | Self::Search | Self::Prompt) || self.is_connect_field()
+    }
+
+    /// Fields of the form that connects a model.
+    #[must_use]
+    pub const fn is_connect_field(self) -> bool {
+        matches!(
+            self,
+            Self::ConnectAddress | Self::ConnectKey | Self::ConnectModel
+        )
     }
 }
 
 /// What choosing a popover row does.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RowAction {
     NewTab,
     ShowHistory,
@@ -123,6 +177,17 @@ pub enum RowAction {
     CancelDownload(u64),
     OpenDownload(u64),
     RetryDownload(u64),
+    UseModel(String),
+    EditConnection,
+    Disconnect,
+    /// Things the browser does without help from the interface.
+    Run(Vec<BrowserCommand>),
+    Copy(String),
+    /// Share a tab and show Bolt's panel, or stop sharing it.
+    ShareWithBolt(TabId),
+    Edit(Target, FieldAction),
+    EditStartPage,
+    ToggleMotion,
 }
 
 /// One row of a list popover or section header/separator.
@@ -144,6 +209,8 @@ pub struct Row {
     pub checkbox: Option<bool>,
     /// Switch state (used for boolean settings).
     pub switch: Option<bool>,
+    /// `false` shows the row in gray and skips it.
+    pub enabled: bool,
     pub action: RowAction,
 }
 
@@ -222,13 +289,13 @@ pub struct BarItem {
 /// New tab page positions.
 #[derive(Debug, Clone, Default)]
 pub struct StartPage {
-    pub clock_top: f32,
+    pub clock: Rect,
     pub search: Rect,
     pub shortcuts: Vec<Rect>,
     pub controls: Rect,
 }
 
-/// A docked tab sitting on top of the Blitz AI message box.
+/// A docked tab sitting on top of the Bolt message box.
 #[derive(Debug, Clone)]
 pub struct DockedTab {
     pub rect: Rect,
@@ -268,52 +335,6 @@ pub struct AiQuoteView {
     pub tab_id: Option<TabId>,
     pub tab_title: String,
     pub icon: Icon,
-}
-
-/// Precomputed hit areas for one conversation message inside the AI panel.
-#[derive(Debug, Clone, Default)]
-pub struct AiMessageLayout {
-    pub quote: Option<AiQuoteView>,
-    pub copy_rect: Option<Rect>,
-    pub retry_rect: Option<Rect>,
-}
-
-/// A rendered AI notice card.
-#[derive(Debug, Clone)]
-pub struct AiNoticeView {
-    pub rect: Rect,
-    pub title: String,
-    pub body: String,
-    pub actions: Vec<(Rect, String)>,
-}
-
-/// AI panel positions.
-#[derive(Debug, Clone, Default)]
-pub struct AiPanel {
-    pub rect: Rect,
-    pub overlay: bool,
-    pub header: Rect,
-    pub clear: Option<Rect>,
-    pub close: Rect,
-    pub connected: bool,
-    pub question_top: Option<f32>,
-    pub check_rows: Vec<AiCheckRow>,
-    pub hint_rect: Option<Rect>,
-    pub hint_text: &'static str,
-    pub chips: Vec<AiChip>,
-    pub conversation: Rect,
-    pub message_layouts: Vec<AiMessageLayout>,
-    pub notice_views: Vec<AiNoticeView>,
-    pub status_y: Option<f32>,
-    pub docked_strip: Rect,
-    pub docked_tabs: Vec<DockedTab>,
-    pub add_tab: Option<Rect>,
-    pub composer: Rect,
-    pub prompt: Rect,
-    pub send: Rect,
-    pub send_ready: bool,
-    pub status: AiStatus,
-    pub ai_notices: Vec<AiNotice>,
 }
 
 /// The open popover.
@@ -363,6 +384,7 @@ pub struct Scene {
     pub more_bookmarks: Option<Rect>,
     pub overflow_bookmarks: Vec<(String, String, String)>,
     pub start: Option<StartPage>,
+    pub expenses: Option<ExpensesView>,
     pub suggestions: Option<SuggestionsView>,
     pub ai: Option<AiPanel>,
     pub popover: Option<PopoverView>,
@@ -414,7 +436,7 @@ impl Scene {
         scene.place_toolbar(model, state);
         scene.place_bookmarks(model, text);
         if model.on_new_tab_page() {
-            scene.place_start_page(state);
+            scene.place_start_page(model, state);
         } else if let Some(err) = &model.page_error {
             scene.page_error = Some(err.clone());
             let (cx, cy) = scene.page.center();
@@ -422,6 +444,11 @@ impl Scene {
             let retry = Rect::centered(cx, cy + 72.0, btn_w.max(99.0), 44.0);
             scene.retry_button = Some(retry);
             scene.add(Target::RetryPage, retry, Role::Button, "Try again");
+        } else if let Some(page) = &model.expenses
+            && let Some(tab) = model.active().filter(|tab| tab.url == EXPENSES_URL)
+        {
+            let visible = scene.visible_page();
+            scene.expenses = Some(ExpensesView::build(tab.id, visible, page, text));
         }
         if state.ai_open {
             scene.place_ai(model, state, text);
@@ -433,6 +460,26 @@ impl Scene {
             scene.place_suggestions(model, state, text);
         }
         scene
+    }
+
+    /// The part of the page that Bolt's panel does not cover.
+    #[must_use]
+    pub fn visible_page(&self) -> Rect {
+        let covered = self.ai.as_ref().filter(|ai| ai.overlay);
+        let covered = covered.map_or(0.0, |ai| ai.rect.w);
+        Rect {
+            w: self.page.w - covered,
+            ..self.page
+        }
+    }
+
+    /// Where an element of a tab's page is, if that page is showing.
+    ///
+    /// Only the sample page answers today. The engine will answer for real pages.
+    #[must_use]
+    pub fn page_element(&self, tab: TabId, name: &str) -> Option<Rect> {
+        let page = self.expenses.as_ref().filter(|page| page.tab == tab)?;
+        page.element(name)
     }
 
     /// Topmost interactive region under a point.
@@ -449,6 +496,13 @@ impl Scene {
     /// Left edge, width, and style of the text inside a single-line field.
     #[must_use]
     pub fn field_text(&self, target: Target) -> (f32, f32, TextStyle) {
+        if target.is_connect_field() {
+            let form = self.ai.as_ref().and_then(|ai| ai.connect.as_ref());
+            let field = form.and_then(|form| form.fields.iter().find(|f| f.target == target));
+            let rect = field.map(|field| field.rect).unwrap_or_default();
+            let x = rect.x + connect::LABEL_WIDTH;
+            return (x, rect.right() - 14.0 - x, READING_TEXT);
+        }
         if target == Target::Search {
             let search = self.start.as_ref().map(|s| s.search).unwrap_or_default();
             (search.x + 59.0, search.w - 86.0, SEARCH_TEXT)
@@ -489,7 +543,7 @@ impl Scene {
                 },
                 None,
             ),
-            Target::Ai => ("Blitz AI".to_string(), Some(AI_KEYS)),
+            Target::Ai => ("Bolt".to_string(), Some(AI_KEYS)),
             Target::Downloads => ("Downloads".to_string(), Some(DOWNLOADS_KEYS)),
             Target::Menu => ("More options".to_string(), None),
             Target::NewTab => ("New tab".to_string(), Some(NEW_TAB_KEYS)),
@@ -621,7 +675,7 @@ impl Scene {
                 a11y_label.push_str(", sleeping");
             }
             if shared_with_ai {
-                a11y_label.push_str(", shared with Blitz AI");
+                a11y_label.push_str(", shared with Bolt");
             }
             self.tabs.push(TabItem {
                 id: tab.id,
@@ -743,7 +797,7 @@ impl Scene {
         };
         for (index, (target, label)) in [
             (Target::Shield, shield),
-            (Target::Ai, "Blitz AI"),
+            (Target::Ai, "Bolt"),
             (Target::Downloads, "Downloads"),
             (Target::Menu, "More options"),
         ]
@@ -867,7 +921,7 @@ impl Scene {
         }
     }
 
-    fn place_start_page(&mut self, state: &UiState) {
+    fn place_start_page(&mut self, model: &UiModel, state: &UiState) {
         let page = self.page;
         // Figma's page is 758 px tall. Taller windows push the block down, shorter ones pull it up.
         let shift = ((page.h - 758.0) * 0.4).max(-140.0);
@@ -907,8 +961,18 @@ impl Scene {
             "Edit new tab page",
         );
 
+        // The clock only shrinks on pages too narrow for it.
+        let clock_w = clock::width(&model.clock);
+        let scale = ((page.w - 48.0) / clock_w.max(1.0)).clamp(0.0, 1.0);
+        let clock = Rect::new(
+            cx - clock_w * scale / 2.0,
+            page.y + 166.0 + shift + clock::HEIGHT * (1.0 - scale) / 2.0,
+            clock_w * scale,
+            clock::HEIGHT * scale,
+        );
+
         self.start = Some(StartPage {
-            clock_top: page.y + 176.0 + shift,
+            clock,
             search,
             shortcuts,
             controls,
@@ -1087,403 +1151,6 @@ impl Scene {
         });
     }
 
-    fn place_ai(&mut self, model: &UiModel, state: &UiState, text: &mut TextEngine) {
-        let Some(panel) = self.ai.as_mut() else {
-            return;
-        };
-        let rect = panel.rect;
-        panel.header = rect.child(0.0, 0.0, rect.w, 60.0);
-        panel.close = rect.child(rect.w - 50.0, 8.0, 44.0, 44.0);
-        panel.connected = model.ai_connected;
-        panel.status = state.ai_status;
-        panel.ai_notices.clone_from(&state.ai_notices);
-
-        let has_conversation = !state.conversation.is_empty() || !state.ai_notices.is_empty();
-        if model.ai_connected && has_conversation {
-            let clear_w = (text.width("Clear chat", LABEL) + 24.0).ceil();
-            panel.clear = Some(rect.child(rect.w - 50.0 - clear_w, 8.0, clear_w, 44.0));
-        }
-
-        // Dynamic message box height (1..=5 lines of 21px + padding, min 56px).
-        let box_w = rect.w - 40.0;
-        let prompt_max_w = box_w - 16.0 - 6.0 - 4.0 - 44.0;
-        let prompt_lines = text.wrap(&state.prompt.display(), PROMPT_TEXT, prompt_max_w);
-        let visible_lines = prompt_lines.len().clamp(1, 5);
-        let composer_h = (visible_lines as f32 * READING_LINE + 35.0).max(56.0);
-        let composer_y = rect.bottom() - 20.0 - composer_h;
-        panel.composer = Rect::new(rect.x + 20.0, composer_y, box_w, composer_h);
-        panel.prompt = panel
-            .composer
-            .child(16.0, 12.0, prompt_max_w, composer_h - 23.0);
-        panel.send = panel
-            .composer
-            .child(box_w - 50.0, composer_h - 50.0, 44.0, 44.0);
-        panel.send_ready = model.ai_connected
-            && !state.prompt.text().trim().is_empty()
-            && !state.shared_tabs.is_empty();
-
-        // Docked tabs strip sitting right on top of the message box.
-        panel.docked_strip = Rect::new(panel.composer.x, panel.composer.y - 44.0, box_w, 44.0);
-        let is_reading = matches!(state.ai_status, AiStatus::Reading | AiStatus::Writing);
-
-        if model.ai_connected {
-            let mut dx = panel.docked_strip.x + 10.0;
-            let dy = panel.docked_strip.y;
-            let shared = &state.shared_tabs;
-            match shared.len() {
-                0 => {
-                    panel.docked_tabs.push(DockedTab {
-                        rect: Rect::new(dx, dy, 150.0, 44.0),
-                        tab_id: None,
-                        remove: None,
-                        icon: None,
-                        label: "No tabs picked".to_string(),
-                        full_title: "No tabs picked".to_string(),
-                        icon_only: false,
-                        overflow: false,
-                        reading: false,
-                    });
-                }
-                1 => {
-                    let id = shared[0];
-                    if let Some(tab) = model.tab(id) {
-                        let w = 196.0;
-                        let title = tab_title(tab);
-                        let fitted = text.fit(title, LABEL, 126.0);
-                        panel.docked_tabs.push(DockedTab {
-                            rect: Rect::new(dx, dy, w, 44.0),
-                            tab_id: Some(id),
-                            remove: Some(Rect::new(dx + w - 44.0, dy, 44.0, 44.0)),
-                            icon: Some(site_icon(&tab.url)),
-                            label: fitted,
-                            full_title: title.to_string(),
-                            icon_only: false,
-                            overflow: false,
-                            reading: is_reading,
-                        });
-                        dx += w;
-                    }
-                    panel.add_tab = Some(Rect::new(dx, dy, 44.0, 44.0));
-                }
-                2 => {
-                    let w = 143.0;
-                    for &id in shared {
-                        if let Some(tab) = model.tab(id) {
-                            let title = tab_title(tab);
-                            let fitted = text.fit(title, LABEL, 79.0);
-                            panel.docked_tabs.push(DockedTab {
-                                rect: Rect::new(dx, dy, w, 44.0),
-                                tab_id: Some(id),
-                                remove: Some(Rect::new(dx + w - 44.0, dy, 44.0, 44.0)),
-                                icon: Some(site_icon(&tab.url)),
-                                label: fitted,
-                                full_title: title.to_string(),
-                                icon_only: false,
-                                overflow: false,
-                                reading: is_reading,
-                            });
-                            dx += w;
-                        }
-                    }
-                    panel.add_tab = Some(Rect::new(dx, dy, 44.0, 44.0));
-                }
-                n => {
-                    let show_count = if n > 5 { 4 } else { n };
-                    for &id in &shared[..show_count] {
-                        if let Some(tab) = model.tab(id) {
-                            let title = tab_title(tab);
-                            panel.docked_tabs.push(DockedTab {
-                                rect: Rect::new(dx, dy, 48.0, 44.0),
-                                tab_id: Some(id),
-                                remove: None,
-                                icon: Some(site_icon(&tab.url)),
-                                label: String::new(),
-                                full_title: title.to_string(),
-                                icon_only: true,
-                                overflow: false,
-                                reading: is_reading,
-                            });
-                            dx += 48.0;
-                        }
-                    }
-                    if n > 5 {
-                        let extra = n - 4;
-                        panel.docked_tabs.push(DockedTab {
-                            rect: Rect::new(dx, dy, 48.0, 44.0),
-                            tab_id: None,
-                            remove: None,
-                            icon: None,
-                            label: format!("+{extra}"),
-                            full_title: format!("{extra} more shared tabs"),
-                            icon_only: false,
-                            overflow: true,
-                            reading: false,
-                        });
-                        dx += 48.0;
-                    }
-                    panel.add_tab = Some(Rect::new(dx, dy, 44.0, 44.0));
-                }
-            }
-        }
-
-        // Content area above the docked tab strip.
-        let content_top = rect.y + 60.0;
-        let content_bottom = if model.ai_connected {
-            panel.docked_strip.y
-        } else {
-            panel.composer.y
-        };
-        panel.conversation = Rect::new(
-            rect.x + 20.0,
-            content_top + 8.0,
-            box_w,
-            (content_bottom - content_top - 16.0).max(0.0),
-        );
-
-        if model.ai_connected && !has_conversation {
-            let hint_h = 56.0;
-            let hint_y = content_bottom - hint_h;
-            panel.hint_rect = Some(Rect::new(rect.x, hint_y, rect.w, hint_h));
-            let chips = ai_chips(state.shared_tabs.len());
-            if chips.is_empty() {
-                panel.hint_text = "It sees nothing until you pick a tab.";
-            } else {
-                let mut cx = rect.x + 20.0;
-                for label in chips {
-                    let w = (text.width(label, LABEL) + 28.0).ceil();
-                    panel.chips.push(AiChip {
-                        rect: Rect::new(cx, hint_y + 8.0, w, 44.0),
-                        label: (*label).to_string(),
-                    });
-                    cx += w + 8.0;
-                }
-            }
-
-            let open_tabs: Vec<_> = model
-                .tabs
-                .iter()
-                .filter(|t| t.url != NEW_TAB_URL)
-                .take(6)
-                .collect();
-            let list_h = open_tabs.len() as f32 * ROW_HEIGHT;
-            let mut ry = hint_y - list_h;
-            panel.question_top = Some(ry - 8.0 - 28.0);
-            for tab in open_tabs {
-                let row_rect = Rect::new(rect.x + 6.0, ry, rect.w - 12.0, ROW_HEIGHT);
-                let host_str = host(&tab.url).to_string();
-                let host_w = text.width(&host_str, LABEL);
-                let title_room = (row_rect.w - 28.0 - 26.0 - 24.0 - host_w - 8.0).max(60.0);
-                let title = text.fit(tab_title(tab), LABEL, title_room);
-                panel.check_rows.push(AiCheckRow {
-                    tab_id: tab.id,
-                    rect: row_rect,
-                    icon: site_icon(&tab.url),
-                    title,
-                    host: host_str,
-                    checked: state.shared_tabs.contains(&tab.id),
-                });
-                ry += ROW_HEIGHT;
-            }
-        } else if model.ai_connected && has_conversation {
-            let area = panel.conversation;
-            let mut y = area.y;
-            for message in &state.conversation {
-                let mut layout = AiMessageLayout::default();
-                if message.from_user {
-                    let lines = text.wrap(&message.text, MESSAGE_TEXT, 256.0);
-                    let bubble_h = lines.len() as f32 * READING_LINE + 20.0;
-                    y += bubble_h + 16.0;
-                } else {
-                    let lines = text.wrap(&message.text, MESSAGE_TEXT, area.w);
-                    y += lines.len() as f32 * READING_LINE + 16.0;
-
-                    if let Some(quote) = &message.quote {
-                        let qlines = text.wrap(&quote.quote, READING_TEXT, area.w - 32.0);
-                        let card_h = 14.0 + qlines.len() as f32 * READING_LINE + 10.0 + 16.0 + 12.0;
-                        let card = Rect::new(area.x, y, area.w, card_h);
-                        layout.quote = Some(AiQuoteView {
-                            rect: card,
-                            quote: quote.quote.clone(),
-                            tab_id: quote.tab_id,
-                            tab_title: quote.tab_title.clone(),
-                            icon: site_icon(&quote.url),
-                        });
-                        y += card_h + 16.0;
-                    }
-
-                    if let Some(follow) = &message.follow_up {
-                        let flines = text.wrap(follow, MESSAGE_TEXT, area.w);
-                        y += flines.len() as f32 * READING_LINE + 16.0;
-                    }
-
-                    if message.show_actions {
-                        y += 18.0;
-                        let copy_rect = Rect::new(area.x - 12.0, y, 84.0, 44.0);
-                        let retry_rect = Rect::new(copy_rect.right(), y, 106.0, 44.0);
-                        layout.copy_rect = Some(copy_rect);
-                        layout.retry_rect = Some(retry_rect);
-                        y += 52.0;
-                    }
-                }
-                panel.message_layouts.push(layout);
-            }
-
-            if panel.status != AiStatus::Idle {
-                panel.status_y = Some(y);
-                y += 32.0;
-            }
-
-            for notice in &panel.ai_notices {
-                let (title, body, actions): (String, &str, &[&str]) = match notice {
-                    AiNotice::TabClosed { title, .. } => (
-                        format!("You closed {title}"),
-                        "Blitz AI answered from the tab that is still open.",
-                        &["Open it again"],
-                    ),
-                    AiNotice::SignedOut { title, .. } => (
-                        format!("Couldn’t read {title}"),
-                        "That tab is asking you to sign in. Sign in there, then try again.",
-                        &["Go to the tab", "Try again"],
-                    ),
-                    AiNotice::ConnectionLost => (
-                        "The answer stopped halfway".to_string(),
-                        "The connection dropped. What arrived is still here.",
-                        &["Try again"],
-                    ),
-                };
-                let body_lines = text.wrap(body, READING_TEXT, area.w - 32.0);
-                let card_h = 14.0 + 21.0 + body_lines.len() as f32 * READING_LINE + 44.0 + 8.0;
-                let card = Rect::new(area.x, y, area.w, card_h);
-                let mut ax = card.x + 16.0;
-                let ay = card.bottom() - 32.0;
-                let mut action_views = Vec::new();
-                for action in actions {
-                    let aw = text.width(action, LABEL).ceil();
-                    let hit = Rect::new(ax - 6.0, ay - 12.0, aw + 12.0, 40.0);
-                    action_views.push((hit, (*action).to_string()));
-                    ax += aw + 20.0;
-                }
-                panel.notice_views.push(AiNoticeView {
-                    rect: card,
-                    title,
-                    body: body.to_string(),
-                    actions: action_views,
-                });
-                y += card_h + 12.0;
-            }
-        }
-
-        // Register interactive regions in tab order.
-        let panel = panel.clone();
-        self.regions.push(Region {
-            target: None,
-            rect,
-            role: Role::Pane,
-            label: "Blitz AI".to_string(),
-            enabled: true,
-            selected: None,
-        });
-        if let Some(clear) = panel.clear {
-            self.add(Target::AiClearChat, clear, Role::Button, "Clear chat");
-        }
-        self.add(Target::CloseAi, panel.close, Role::Button, "Close Blitz AI");
-        for row in &panel.check_rows {
-            self.add(
-                Target::AiTabCheck(row.tab_id),
-                row.rect,
-                Role::CheckBox,
-                format!("Share {}, {}", row.title, row.host),
-            );
-            self.set_last(true, Some(row.checked));
-        }
-        for (index, chip) in panel.chips.iter().enumerate() {
-            self.add(
-                Target::AiSuggestion(index),
-                chip.rect,
-                Role::Button,
-                chip.label.clone(),
-            );
-        }
-        let conv_clip = panel.conversation;
-        let clip_visible = |r: Rect| -> Option<Rect> {
-            let x = r.x.max(conv_clip.x - 16.0);
-            let y = r.y.max(conv_clip.y);
-            let right = r.right().min(conv_clip.right() + 16.0);
-            let bottom = r.bottom().min(conv_clip.bottom());
-            (right > x && bottom > y).then(|| Rect::new(x, y, right - x, bottom - y))
-        };
-        for (index, msg_layout) in panel.message_layouts.iter().enumerate() {
-            if let Some(quote) = &msg_layout.quote
-                && quote.tab_id.is_some()
-                && let Some(rect) = clip_visible(quote.rect)
-            {
-                self.add(
-                    Target::AiQuote(index),
-                    rect,
-                    Role::Button,
-                    format!("Open source tab {}", quote.tab_title),
-                );
-            }
-            if let Some(copy) = msg_layout.copy_rect.and_then(clip_visible) {
-                self.add(Target::AiCopy(index), copy, Role::Button, "Copy answer");
-            }
-            if let Some(retry) = msg_layout.retry_rect.and_then(clip_visible) {
-                self.add(Target::AiRetry(index), retry, Role::Button, "Try again");
-            }
-        }
-        for (notice_idx, notice) in panel.notice_views.iter().enumerate() {
-            for (action_idx, (action_rect, label)) in notice.actions.iter().enumerate() {
-                if let Some(rect) = clip_visible(*action_rect) {
-                    self.add(
-                        Target::AiNoticeAction(notice_idx, action_idx),
-                        rect,
-                        Role::Button,
-                        label.clone(),
-                    );
-                }
-            }
-        }
-        for (index, docked) in panel.docked_tabs.iter().enumerate() {
-            if docked.tab_id.is_some() || docked.overflow || state.shared_tabs.is_empty() {
-                self.add(
-                    Target::AiDockedTab(index),
-                    docked.rect,
-                    Role::Button,
-                    docked.full_title.clone(),
-                );
-            }
-            if let (Some(tab_id), Some(remove)) = (docked.tab_id, docked.remove) {
-                self.add(
-                    Target::AiRemoveTab(tab_id),
-                    remove,
-                    Role::Button,
-                    format!("Stop sharing {}", docked.full_title),
-                );
-            }
-        }
-        if let Some(add) = panel.add_tab {
-            self.add(Target::AddTab, add, Role::Button, "Add tab");
-        }
-        self.add(
-            Target::Prompt,
-            panel.composer,
-            Role::MultilineTextInput,
-            if model.ai_connected {
-                "Ask Blitz AI"
-            } else {
-                "Sending is off for now"
-            },
-        );
-        self.set_last(model.ai_connected, None);
-        self.add(
-            Target::Send,
-            panel.send,
-            Role::Button,
-            if is_reading { "Stop" } else { "Send" },
-        );
-        self.set_last(panel.send_ready || is_reading, None);
-    }
-
     fn place_popover(
         &mut self,
         kind: PopoverKind,
@@ -1634,7 +1301,9 @@ impl Scene {
                 .map(|s| s.controls)
                 .or_else(|| self.region(Target::EditStartPage).map(|r| r.rect)),
             PopoverKind::TabPicker => self.region(Target::AddTab).map(|r| r.rect),
+            PopoverKind::Assistant => self.region(Target::AiMenu).map(|r| r.rect),
             PopoverKind::Shield => self.region(Target::Shield).map(|r| r.rect),
+            PopoverKind::Context(_) => Some(state.menu_anchor),
         }
         .unwrap_or_else(|| Rect::new(width - 45.0, below_toolbar, 44.0, 44.0));
 
@@ -1652,14 +1321,19 @@ impl Scene {
             self.bookmarks_bar
                 .map_or(below_toolbar, |b| b.bottom() - 4.0)
         } else {
-            below_toolbar.min((height - h - 8.0).max(8.0))
+            let top = if kind == PopoverKind::Assistant {
+                anchor_rect.bottom()
+            } else {
+                below_toolbar
+            };
+            top.min((height - h - 8.0).max(8.0))
         };
 
         let x = match kind {
             PopoverKind::Menu | PopoverKind::History | PopoverKind::MoreBookmarks => {
                 width - w - 12.0
             }
-            PopoverKind::Folder(_) => anchor_rect.x,
+            PopoverKind::Folder(_) | PopoverKind::Assistant => anchor_rect.x,
             PopoverKind::EditStartPage => self
                 .start
                 .as_ref()
@@ -1675,6 +1349,11 @@ impl Scene {
             anchor_rect.center().0.clamp(rect.x, rect.right()),
             if opens_up { rect.bottom() } else { rect.y },
         );
+        let (rect, origin) = if matches!(kind, PopoverKind::Context(_)) {
+            self.beside(anchor_rect, w, h)
+        } else {
+            (rect, origin)
+        };
 
         let close = has_header.then(|| rect.child(w - 52.0, 8.0, 44.0, 44.0));
         let mut view = PopoverView {
@@ -1724,7 +1403,7 @@ impl Scene {
                         (row.rect.w - leading - detail_w - trailing).max(40.0),
                     );
                     self.add(Target::Row(index), row.rect, role, row.label.clone());
-                    self.set_last(true, checked);
+                    self.set_last(row.enabled, checked);
                     view.rows.push(row.clone());
                     ey += ROW_HEIGHT;
                 }
@@ -1738,7 +1417,11 @@ impl Scene {
         self.regions.push(Region {
             target: None,
             rect: view.rect,
-            role: Role::Dialog,
+            role: if matches!(view.kind, PopoverKind::Context(_)) {
+                Role::Menu
+            } else {
+                Role::Dialog
+            },
             label: view.title.clone(),
             enabled: true,
             selected: None,
@@ -1773,6 +1456,7 @@ fn popover_spec(
             icon,
             checkbox,
             switch,
+            enabled: true,
             action,
         })
     };
@@ -1934,6 +1618,15 @@ fn popover_spec(
                 ),
             ],
         },
+        PopoverKind::Context(menu) => context::spec(menu, model, state),
+        PopoverKind::Assistant => PopoverSpec {
+            has_header: false,
+            title: "Bolt’s model".to_string(),
+            subtitle: "",
+            empty: "",
+            width: 300.0,
+            entries: model_menu(model),
+        },
         PopoverKind::TabPicker => {
             let entries = model
                 .tabs
@@ -1954,13 +1647,47 @@ fn popover_spec(
             PopoverSpec {
                 has_header: true,
                 title: "Share tabs".to_string(),
-                subtitle: "Blitz AI sees only the tabs you check.",
+                subtitle: "Bolt sees only the tabs you check.",
                 empty: "Open a page first, then share it here.",
                 width: 352.0,
                 entries,
             }
         }
     }
+}
+
+/// The models to choose from, when they fit, and what else can be done with the connection.
+fn model_menu(model: &UiModel) -> Vec<PopoverEntry> {
+    let Some(info) = &model.assistant else {
+        return Vec::new();
+    };
+    let row = |label: &str, checkbox, action| {
+        PopoverEntry::Row(Row {
+            rect: Rect::default(),
+            label: label.to_string(),
+            detail: String::new(),
+            icon: None,
+            checkbox,
+            switch: None,
+            enabled: true,
+            action,
+        })
+    };
+    let mut names = vec![info.model.as_str()];
+    if info.models.len() <= MAX_MODELS {
+        names.extend(info.models.iter().map(String::as_str));
+        names.sort_unstable();
+        names.dedup();
+    }
+    let mut entries = vec![PopoverEntry::Section("Model".to_string())];
+    entries.extend(names.into_iter().map(|name| {
+        let used = Some(name == info.model);
+        row(name, used, RowAction::UseModel(name.to_string()))
+    }));
+    entries.push(PopoverEntry::Separator);
+    entries.push(row("Edit connection", None, RowAction::EditConnection));
+    entries.push(row("Disconnect", None, RowAction::Disconnect));
+    entries
 }
 
 fn history_group_and_time(visited_at: i64, now_unix: i64) -> (String, String) {

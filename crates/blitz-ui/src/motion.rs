@@ -11,6 +11,8 @@ pub const ENTER: Duration = Duration::from_millis(180);
 pub const EXIT: Duration = Duration::from_millis(140);
 /// Elements travelling between two visible positions.
 pub const MOVE: Duration = Duration::from_millis(220);
+/// The mic stretching into the voice pill and back.
+pub const VOICE_MORPH: Duration = Duration::from_millis(280);
 /// Toolbar press feedback.
 pub const PRESS: Duration = Duration::from_millis(80);
 /// Only the changed digit rolls over this duration.
@@ -270,7 +272,15 @@ mod tests {
 
     #[test]
     fn every_ui_animation_stays_under_300_ms() {
-        for duration in [ENTER, EXIT, MOVE, PRESS, DIGIT_ROLL, STAGGER_MAX] {
+        for duration in [
+            ENTER,
+            EXIT,
+            MOVE,
+            VOICE_MORPH,
+            PRESS,
+            DIGIT_ROLL,
+            STAGGER_MAX,
+        ] {
             assert!(duration < Duration::from_millis(300));
         }
     }

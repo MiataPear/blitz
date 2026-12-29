@@ -8,6 +8,8 @@ members = [
     "crates/blitz-runtime",
     "crates/blitz-ui",
     "crates/blitz-app",
+    "crates/blitz-assistant",
+    "crates/blitz-voice",
 ]
 
 [workspace.package]
@@ -45,13 +47,29 @@ taffy = { version = "0.17", default-features = false, features = ["std", "taffy_
 unicode-segmentation = "1"
 winit = "0.30"
 
+# Voice (only in builds with the `voice` feature; tinyasr is GPL-3.0-or-later)
+cpal = "0.18"
+flate2 = "1"
+tinyasr = "=0.1.0"
+
+# Bolt's model connection. TLS and key storage are the operating system's own.
+keyring = { version = "3.6", default-features = false, features = ["windows-native", "apple-native", "async-secret-service", "async-io", "crypto-rust"] }
+serde_json = "1"
+native-tls = { version = "0.2", features = ["vendored"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+
+# System file picker
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
 # Internal Workspace Crates
+blitz-assistant = { path = "crates/blitz-assistant" }
 blitz-config = { path = "crates/blitz-config" }
 blitz-storage = { path = "crates/blitz-storage" }
 blitz-core = { path = "crates/blitz-core" }
 blitz-engine = { path = "crates/blitz-engine" }
 blitz-runtime = { path = "crates/blitz-runtime" }
 blitz-ui = { path = "crates/blitz-ui" }
+blitz-voice = { path = "crates/blitz-voice" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
@@ -66,6 +84,13 @@ missing_panics_doc = "allow"
 cast_precision_loss = "allow"
 cast_possible_truncation = "allow"
 cast_sign_loss = "allow"
+
+# Speech recognition is unusably slow without optimization, even while developing.
+[profile.dev.package.tinyasr]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

@@ -13,6 +13,7 @@ const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf")
 const INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
 const INTER_SEMI_BOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
 const PLEX_MONO: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");
+const PLEX_MONO_SEMI_BOLD: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-SemiBold.ttf");
 
 /// Shaped lines kept before the cache is dropped and rebuilt.
 const MAX_CACHED_LINES: usize = 512;
@@ -24,12 +25,16 @@ pub enum Face {
     Medium,
     SemiBold,
     Mono,
+    /// Only covers Latin text. Used by the clock.
+    MonoSemiBold,
 }
 
 impl Face {
     const fn family(self) -> &'static str {
         match self {
             Self::Mono => "IBM Plex Mono",
+            // This file names its weight as part of the family.
+            Self::MonoSemiBold => "IBM Plex Mono SemiBold",
             _ => "Inter",
         }
     }
@@ -38,14 +43,14 @@ impl Face {
         match self {
             Self::Regular | Self::Mono => Weight::NORMAL,
             Self::Medium => Weight::MEDIUM,
-            Self::SemiBold => Weight::SEMIBOLD,
+            Self::SemiBold | Self::MonoSemiBold => Weight::SEMIBOLD,
         }
     }
 
     /// Ascent and descent as a fraction of the font size, from each font's `hhea` table.
     const fn vertical_metrics(self) -> (f32, f32) {
         match self {
-            Self::Mono => (1.025, 0.275),
+            Self::Mono | Self::MonoSemiBold => (1.025, 0.275),
             _ => (0.968_75, 0.241_477),
         }
     }
@@ -157,7 +162,13 @@ impl TextEngine {
         let mut db = Database::new();
         let context = TextContext::default();
         let mut registered = HashMap::new();
-        for data in [INTER_REGULAR, INTER_MEDIUM, INTER_SEMI_BOLD, PLEX_MONO] {
+        for data in [
+            INTER_REGULAR,
+            INTER_MEDIUM,
+            INTER_SEMI_BOLD,
+            PLEX_MONO,
+            PLEX_MONO_SEMI_BOLD,
+        ] {
             let ids = db.load_font_source(Source::Binary(std::sync::Arc::new(data)));
             if let (Some(id), Ok(font)) = (
                 ids.first().copied(),
@@ -284,7 +295,7 @@ impl TextEngine {
         let mut lines = Vec::new();
         let mut start = 0;
         let mut end = 0;
-        for word in text.split_word_bounds() {
+        for word in words(text) {
             let next = end + word.len();
             if word.contains('\n') {
                 lines.push(start..next);
@@ -361,6 +372,29 @@ impl TextEngine {
     }
 }
 
+/// Punctuation that belongs to the word before it.
+const fn closes(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '%' | '…' | '’' | '”'
+    )
+}
+
+/// Pieces of `text` that a line may end after: words with their closing punctuation, and spaces.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let mut parts = text.split_word_bound_indices().peekable();
+    std::iter::from_fn(move || {
+        let (start, first) = parts.next()?;
+        let mut end = start + first.len();
+        if !first.contains(char::is_whitespace) {
+            while let Some((at, part)) = parts.next_if(|(_, part)| part.starts_with(closes)) {
+                end = at + part.len();
+            }
+        }
+        Some(&text[start..end])
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,7 +407,8 @@ mod tests {
         // "New tab" is 56 px wide in the address bar (node 35:878).
         let width = engine.width("New tab", TextStyle::new(Face::Regular, 14.0));
         assert!((width - 56.0).abs() < 1.0, "{width}");
-        // The clock is 207 px wide with -4 px tracking (node 39:108).
+        // The plain clock the drawn one is traced from is 207 px wide with -4 px tracking
+        // (node 39:108).
         let clock = engine.width("21:08", TextStyle::new(Face::Medium, 84.0).tracked(-4.0));
         assert!((clock - 207.0).abs() < 2.0, "{clock}");
     }
@@ -386,6 +421,20 @@ mod tests {
         assert!(short.ends_with('…'));
         assert!(engine.width(&short, LABEL) <= 90.0);
         assert_eq!(engine.fit("Notes", LABEL, 2.0), "");
+    }
+
+    #[test]
+    fn punctuation_never_starts_a_line() {
+        let mut engine = TextEngine::new();
+        let text = "Sent (twice), then done. “Really?” Yes, for $400.";
+        assert_eq!(words(text).collect::<String>(), text);
+        // Wide enough for the longest word, so nothing has to split.
+        for width in 80..200_u8 {
+            for line in engine.wrap(text, LABEL, f32::from(width)) {
+                let first = text[line.clone()].chars().next();
+                assert!(!first.is_some_and(closes), "{:?}", &text[line]);
+            }
+        }
     }
 
     #[test]

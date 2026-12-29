@@ -3,14 +3,19 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use accesskit::{
-    Action, Node, NodeId, Rect as AccessRect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
+    Action, Live, Node, NodeId, Rect as AccessRect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
 
+use crate::geometry::Rect;
 use crate::model::UiModel;
 use crate::scene::{Region, Target};
 use crate::state::Ui;
 
 const ROOT: NodeId = NodeId(0);
+/// Control ids are always odd, so this never collides with one.
+const STATUS: NodeId = NodeId(2);
+const CLOCK: NodeId = NodeId(4);
+const MENU: NodeId = NodeId(6);
 
 /// Stable node id for a target, so screen readers can track a control across frames.
 fn node_id(target: Target) -> NodeId {
@@ -35,13 +40,47 @@ pub fn target_for_node(ui: &Ui, id: NodeId) -> Option<Target> {
 pub fn access_tree(ui: &Ui, model: &UiModel, scale: f64) -> TreeUpdate {
     let mut nodes = Vec::new();
     let mut children = Vec::new();
+    // A right-click menu is on top, so everything after it is one of its rows.
+    let mut menu: Option<(&Region, Vec<NodeId>)> = None;
     for region in &ui.scene().regions {
         let Some(target) = region.target else {
+            if region.role == Role::Menu {
+                menu = Some((region, Vec::new()));
+            }
             continue;
         };
+        if let (Target::Search, Some(start)) = (target, &ui.scene().start) {
+            // The clock is drawn from characters, so give its time as plain text.
+            let mut clock = Node::new(Role::Label);
+            clock.set_label("Time");
+            clock.set_value(model.clock.clone());
+            clock.set_bounds(bounds(start.clock, scale));
+            children.push(CLOCK);
+            nodes.push((CLOCK, clock));
+        }
         let id = node_id(target);
-        children.push(id);
+        match &mut menu {
+            Some((_, rows)) => rows.push(id),
+            None => children.push(id),
+        }
         nodes.push((id, describe(ui, region, target, scale)));
+    }
+    if let Some((region, rows)) = menu {
+        let mut node = Node::new(Role::Menu);
+        node.set_label(region.label.clone());
+        node.set_bounds(bounds(region.rect, scale));
+        node.set_children(rows);
+        children.push(MENU);
+        nodes.push((MENU, node));
+    }
+
+    if let Some(text) = ui.state.announcement() {
+        let mut status = Node::new(Role::Status);
+        status.set_label("Bolt");
+        status.set_value(text);
+        status.set_live(Live::Polite);
+        children.push(STATUS);
+        nodes.push((STATUS, status));
     }
 
     let mut root = Node::new(Role::Window);
@@ -58,16 +97,20 @@ pub fn access_tree(ui: &Ui, model: &UiModel, scale: f64) -> TreeUpdate {
     }
 }
 
+fn bounds(rect: Rect, scale: f64) -> AccessRect {
+    let edge = |value: f32| f64::from(value) * scale;
+    AccessRect {
+        x0: edge(rect.x),
+        y0: edge(rect.y),
+        x1: edge(rect.right()),
+        y1: edge(rect.bottom()),
+    }
+}
+
 fn describe(ui: &Ui, region: &Region, target: Target, scale: f64) -> Node {
     let mut node = Node::new(region.role);
     node.set_label(region.label.clone());
-    let edge = |value: f32| f64::from(value) * scale;
-    node.set_bounds(AccessRect {
-        x0: edge(region.rect.x),
-        y0: edge(region.rect.y),
-        x1: edge(region.rect.right()),
-        y1: edge(region.rect.bottom()),
-    });
+    node.set_bounds(bounds(region.rect, scale));
     if region.enabled {
         node.add_action(Action::Click);
         node.add_action(Action::Focus);
@@ -75,7 +118,7 @@ fn describe(ui: &Ui, region: &Region, target: Target, scale: f64) -> Node {
         node.set_disabled();
     }
     if target.is_field() {
-        node.set_value(ui.field(target).text().to_string());
+        node.set_value(ui.shown_field(target).text().to_string());
     }
     if let Some(selected) = region.selected {
         if matches!(region.role, Role::Tab | Role::ListBoxOption) {
