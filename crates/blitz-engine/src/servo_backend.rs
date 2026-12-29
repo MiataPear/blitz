@@ -76,6 +76,9 @@ mod live {
     /// A page decides how many choices a dropdown has, and how long they are. More is left out.
     const MAX_CHOICES: usize = 2000;
     const MAX_LABEL_CHARS: usize = 200;
+    /// How long a page can take to report a dropdown's choices after a key. A healthy one takes
+    /// milliseconds, and a list that turns up later could take a key meant for something else.
+    const LIST_PATIENCE: Duration = Duration::from_secs(1);
 
     static RUSTLS_INIT: Once = Once::new();
 
@@ -151,13 +154,37 @@ mod live {
         Input(bool),
     }
 
-    /// A dropdown that waits to be answered. Dropping the element keeps its value.
+    /// A dropdown that waits to be answered. Dropping it keeps its value.
     struct Dropdown {
         id: ControlId,
         tab: TabId,
-        element: SelectElement,
-        /// How many of its choices were reported.
-        shown: usize,
+        source: Source,
+    }
+
+    /// Who the answer to a [`Dropdown`] goes to.
+    enum Source {
+        /// Servo's own control, for a press on it.
+        Control {
+            element: SelectElement,
+            /// How many of its choices were reported.
+            shown: usize,
+        },
+        /// The page script, for a key.
+        Script {
+            /// What the script remembers the dropdown as.
+            token: u64,
+            /// The choices that can be picked.
+            allowed: Vec<usize>,
+            several: bool,
+        },
+    }
+
+    /// A dropdown's choices as the page script reports them, which is in the page's hands.
+    struct Listed {
+        at: PageRect,
+        choices: Vec<Choice>,
+        chosen: Vec<usize>,
+        several: bool,
     }
 
     struct SharedState {
@@ -182,12 +209,16 @@ mod live {
         ask_again: RefCell<Vec<WebViewId>>,
         dropdowns: RefCell<Vec<Dropdown>>,
         last_control: Cell<u64>,
-        /// Presses and keys on their way that may be for a dropdown, and the tabs they are for.
-        for_dropdown: RefCell<Vec<(InputEventId, TabId)>>,
-        /// Tabs where such input has arrived, and whether none is left on its way.
-        arrived_for_dropdown: RefCell<Vec<(TabId, bool)>>,
-        /// Where to press to open the list that a key asked for.
-        to_press: RefCell<Vec<(TabId, (f32, f32))>>,
+        /// Presses and keys on their way that may be for a dropdown, the tabs they are for, and
+        /// whether each is a key.
+        for_dropdown: RefCell<Vec<(InputEventId, TabId, bool)>>,
+        /// Tabs where such input has arrived, whether none is left on its way, and whether it was
+        /// a key.
+        arrived_for_dropdown: RefCell<Vec<(TabId, bool, bool)>>,
+        /// Page scripts asked for a dropdown's choices, and when.
+        asked_to_list: RefCell<Vec<(u64, TabId, Instant)>>,
+        /// What they answered.
+        listed: RefCell<Vec<(u64, Value)>>,
     }
 
     impl SharedState {
@@ -210,7 +241,8 @@ mod live {
                 last_control: Cell::new(0),
                 for_dropdown: RefCell::new(Vec::new()),
                 arrived_for_dropdown: RefCell::new(Vec::new()),
-                to_press: RefCell::new(Vec::new()),
+                asked_to_list: RefCell::new(Vec::new()),
+                listed: RefCell::new(Vec::new()),
             }
         }
 
@@ -227,30 +259,19 @@ mod live {
         }
 
         /// Report a page's dropdown, in place of any that its tab had before.
-        fn show_dropdown(&self, tab: TabId, element: SelectElement, scale: f32) {
+        fn report_dropdown(&self, tab: TabId, source: Source, listed: Listed) {
             self.drop_dropdowns(|one| one.tab == tab);
             let id = ControlId(self.last_control.get() + 1);
             self.last_control.set(id.0);
-            let choices = choices(element.options());
-            let shown = choices.len();
-            let mut chosen = element.selected_options();
-            chosen.retain(|one| *one < shown);
-            // Servo gives device pixels from the top left of the web view.
-            let rect = element.position();
-            let logical = |pixels: i32| pixels as f32 / scale;
-            let at = PageRect {
-                x: logical(rect.min.x),
-                y: logical(rect.min.y),
-                w: logical(rect.width()),
-                h: logical(rect.height()),
-            };
-            let several = element.allow_select_multiple();
-            self.dropdowns.borrow_mut().push(Dropdown {
-                id,
-                tab,
-                element,
-                shown,
-            });
+            let Listed {
+                at,
+                choices,
+                chosen,
+                several,
+            } = listed;
+            self.dropdowns
+                .borrow_mut()
+                .push(Dropdown { id, tab, source });
             self.push(EngineEvent::Page(PageNews::Dropdown {
                 tab,
                 id,
@@ -259,6 +280,36 @@ mod live {
                 chosen,
                 several,
             }));
+        }
+
+        /// Servo's own dropdown, which a press raises.
+        fn show_dropdown(&self, tab: TabId, element: SelectElement, scale: f32) {
+            let choices = choices(element.options());
+            let shown = choices.len();
+            let mut chosen = element.selected_options();
+            chosen.retain(|one| *one < shown);
+            // Servo gives device pixels from the top left of the web view.
+            let rect = element.position();
+            let logical = |pixels: i32| pixels as f32 / scale;
+            let listed = Listed {
+                at: PageRect {
+                    x: logical(rect.min.x),
+                    y: logical(rect.min.y),
+                    w: logical(rect.width()),
+                    h: logical(rect.height()),
+                },
+                choices,
+                chosen,
+                several: element.allow_select_multiple(),
+            };
+            self.report_dropdown(tab, Source::Control { element, shown }, listed);
+        }
+
+        /// Forget what is on its way to opening a dropdown in `tab`.
+        fn forget_asking(&self, tab: TabId) {
+            self.asked_to_list
+                .borrow_mut()
+                .retain(|(_, one, _)| *one != tab);
         }
 
         /// Let go of the dropdowns that `lost` picks, which keep their values.
@@ -276,7 +327,9 @@ mod live {
         }
 
         fn hide_dropdown(&self, control: EmbedderControlId) {
-            self.drop_dropdowns(|one| one.element.id() == control);
+            self.drop_dropdowns(|one| {
+                matches!(&one.source, Source::Control { element, .. } if element.id() == control)
+            });
         }
 
         /// Servo says nothing of a load that ends by being refused.
@@ -338,10 +391,12 @@ mod live {
                     .push_back(Arrival::Input(arrived));
             }
             let mut for_dropdown = self.for_dropdown.borrow_mut();
-            if let Some(at) = for_dropdown.iter().position(|(one, _)| *one == event) {
-                let (_, tab) = for_dropdown.remove(at);
-                let done = for_dropdown.iter().all(|(_, other)| *other != tab);
-                self.arrived_for_dropdown.borrow_mut().push((tab, done));
+            if let Some(at) = for_dropdown.iter().position(|(one, ..)| *one == event) {
+                let (_, tab, key) = for_dropdown.remove(at);
+                let done = for_dropdown.iter().all(|(_, other, _)| *other != tab);
+                self.arrived_for_dropdown
+                    .borrow_mut()
+                    .push((tab, done, key));
             }
             self.letting_go.borrow_mut().retain(|(up, tab, request)| {
                 if *up == event {
@@ -431,6 +486,7 @@ mod live {
             if let Some(tab_id) = self.shared.tab_for(&webview) {
                 if status == LoadStatus::Started {
                     self.shared.drop_dropdowns(|one| one.tab == tab_id);
+                    self.shared.forget_asking(tab_id);
                     // A new page is in place, and the old one may never answer.
                     self.shared
                         .give_up(&PageFailure::NotReady, |one| one.tab == tab_id);
@@ -679,47 +735,83 @@ mod live {
         pub fn send_input_event(&self, event: InputEvent) {
             if let Some(webview) = self.active_webview() {
                 let listened = may_open_a_dropdown(&event);
-                if listened {
+                if listened.is_some() {
                     // Servo runs a script at once and input later, so this is listening in time.
                     let watch = page::script("watchDropdowns", &json!({}));
                     webview.evaluate_javascript(watch, |_| {});
                 }
                 let sent = webview.notify_input_event(event);
-                if listened && let Some(tab) = self.active_tab {
-                    self.shared.for_dropdown.borrow_mut().push((sent, tab));
+                if let Some(key) = listened
+                    && let Some(tab) = self.active_tab
+                {
+                    self.shared.for_dropdown.borrow_mut().push((sent, tab, key));
                 }
             }
         }
 
-        /// Stop listening for input that has arrived, and open the lists that keys asked for.
-        fn open_dropdowns_by_key(&self) {
-            for (tab, done) in self.shared.arrived_for_dropdown.take() {
+        /// Stop listening for input that has arrived, and ask what a key wants listed. Only a key
+        /// leads to asking: a press raises Servo's own control.
+        fn take_dropdown_input(&self) {
+            for (tab, done, key) in self.shared.arrived_for_dropdown.take() {
                 let Some(webview) = self.views.get(&tab) else {
                     continue;
                 };
-                let take = page::script("takeDropdown", &json!({ "done": done }));
+                if !key {
+                    if done {
+                        let unwatch = page::script("unwatchDropdowns", &json!({}));
+                        webview.evaluate_javascript(unwatch, |_| {});
+                    }
+                    continue;
+                }
+                let token = page::fresh_document();
+                self.shared
+                    .asked_to_list
+                    .borrow_mut()
+                    .push((token, tab, Instant::now()));
+                let take = page::script("takeDropdown", &json!({ "done": done, "token": token }));
                 let shared = Rc::clone(&self.shared);
                 webview.evaluate_javascript(take, move |result| {
-                    let Ok(point) = script_answer(result) else {
-                        return;
-                    };
-                    if let (Some(x), Some(y)) = (point["x"].as_f64(), point["y"].as_f64()) {
-                        shared
-                            .to_press
-                            .borrow_mut()
-                            .push((tab, (x as f32, y as f32)));
-                    }
+                    let value = script_answer(result).unwrap_or_default();
+                    shared.listed.borrow_mut().push((token, value));
                 });
             }
-            for (tab, point) in self.shared.to_press.take() {
-                if self.active_tab == Some(tab)
-                    && let Some(webview) = self.views.get(&tab)
-                {
-                    // Not through `send_input_event`: the dropdown has the keyboard already.
-                    for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
-                        let point = WebViewPoint::Page(point.into());
-                        webview.notify_input_event(mouse_button(action, point));
-                    }
+        }
+
+        /// Show what page scripts listed, if it is still wanted.
+        fn show_listed(&self) {
+            for (token, value) in self.shared.listed.take() {
+                let asked = {
+                    let mut asked = self.shared.asked_to_list.borrow_mut();
+                    asked
+                        .iter()
+                        .position(|(one, ..)| *one == token)
+                        .map(|at| asked.remove(at))
+                };
+                // Not there if its page has gone since.
+                let Some((_, tab, since)) = asked else {
+                    continue;
+                };
+                if since.elapsed() > LIST_PATIENCE || self.active_tab != Some(tab) {
+                    continue;
+                }
+                let size = self.rendering_context.size();
+                let view = (
+                    size.width as f32 / self.scale_factor,
+                    size.height as f32 / self.scale_factor,
+                );
+                if let Some(listed) = listed(&value, view) {
+                    let allowed = listed
+                        .choices
+                        .iter()
+                        .filter(|one| one.enabled || listed.chosen.contains(&one.id))
+                        .map(|one| one.id)
+                        .collect();
+                    let source = Source::Script {
+                        token,
+                        allowed,
+                        several: listed.several,
+                    };
+                    self.shared.report_dropdown(tab, source, listed);
                 }
             }
         }
@@ -933,7 +1025,8 @@ mod live {
             self.shared
                 .for_dropdown
                 .borrow_mut()
-                .retain(|(_, tab)| *tab != tab_id);
+                .retain(|(_, tab, _)| *tab != tab_id);
+            self.shared.forget_asking(tab_id);
             self.shared
                 .give_up(&PageFailure::Asleep, |one| one.tab == tab_id);
         }
@@ -980,15 +1073,29 @@ mod live {
                 };
                 dropdowns.remove(at)
             };
-            let Dropdown {
-                mut element, shown, ..
-            } = dropdown;
             let Some(chosen) = chosen else {
                 return;
             };
-            if let Some(chosen) = accepted(&element, shown, chosen) {
-                element.select(chosen);
-                element.submit();
+            match dropdown.source {
+                Source::Control { mut element, shown } => {
+                    if let Some(chosen) = accepted_by(&element, shown, chosen) {
+                        element.select(chosen);
+                        element.submit();
+                    }
+                }
+                Source::Script {
+                    token,
+                    allowed,
+                    several,
+                } => {
+                    if let Some(chosen) = accepted(&allowed, several, chosen)
+                        && let Some(webview) = self.views.get(&dropdown.tab)
+                    {
+                        let argument = json!({ "token": token, "chosen": chosen });
+                        let apply = page::script("applyDropdown", &argument);
+                        webview.evaluate_javascript(apply, |_| {});
+                    }
+                }
             }
         }
 
@@ -1085,7 +1192,8 @@ mod live {
             });
             self.go_on();
             self.end_guards();
-            self.open_dropdowns_by_key();
+            self.take_dropdown_input();
+            self.show_listed();
             for view in self.shared.ask_again.take() {
                 if let Some(webview) = self.views.values().find(|one| one.id() == view) {
                     self.ask_for_wanted(webview);
@@ -1453,45 +1561,106 @@ mod live {
     }
 
     /// What to select when `chosen` is asked for, or `None` to leave things as they are.
-    fn accepted(element: &SelectElement, shown: usize, chosen: Vec<usize>) -> Option<Vec<usize>> {
+    fn accepted(allowed: &[usize], several: bool, mut chosen: Vec<usize>) -> Option<Vec<usize>> {
+        chosen.retain(|one| allowed.contains(one));
+        if !several {
+            chosen.truncate(1);
+            // An empty answer would leave a single dropdown with nothing selected.
+            if chosen.is_empty() {
+                return None;
+            }
+        }
+        Some(chosen)
+    }
+
+    /// [`accepted`], for Servo's own control.
+    fn accepted_by(
+        element: &SelectElement,
+        shown: usize,
+        chosen: Vec<usize>,
+    ) -> Option<Vec<usize>> {
         let before = element.selected_options();
         let allowed: Vec<usize> = options(element.options())
             .take(shown)
             .filter(|(_, option)| !option.is_disabled || before.contains(&option.id))
             .map(|(_, option)| option.id)
             .collect();
-        let mut chosen: Vec<usize> = chosen
-            .into_iter()
-            .filter(|one| allowed.contains(one))
-            .collect();
-        if element.allow_select_multiple() {
+        let several = element.allow_select_multiple();
+        let mut chosen = accepted(&allowed, several, chosen)?;
+        if several {
             // What was too far down to be shown stays as it was.
             chosen.extend(before.into_iter().filter(|one| *one >= shown));
-            Some(chosen)
-        } else {
-            chosen.truncate(1);
-            // An empty answer would leave a single dropdown with nothing selected.
-            (!chosen.is_empty()).then_some(chosen)
         }
+        Some(chosen)
     }
 
-    /// Whether input from a person can be what opens a dropdown's list.
-    fn may_open_a_dropdown(event: &InputEvent) -> bool {
+    /// Read what the page script listed, trusting none of it: it is cut to what Blitz shows and
+    /// kept inside the web view, whose size is `view`.
+    fn listed(value: &Value, view: (f32, f32)) -> Option<Listed> {
+        let at = value.get("at")?;
+        let number = |name: &str| at.get(name)?.as_f64().map(|one| one as f32);
+        let x = number("x")?.clamp(0.0, view.0);
+        let y = number("y")?.clamp(0.0, view.1);
+        let at = PageRect {
+            x,
+            y,
+            w: number("w")?.clamp(0.0, view.0 - x),
+            h: number("h")?.clamp(0.0, view.1 - y),
+        };
+        let choices: Vec<Choice> = value
+            .get("choices")?
+            .as_array()?
+            .iter()
+            .take(MAX_CHOICES)
+            .enumerate()
+            .map(|(id, choice)| {
+                Some(Choice {
+                    id,
+                    label: shortened(choice.get("label")?.as_str()?),
+                    group: choice.get("group").and_then(Value::as_str).map(shortened),
+                    enabled: choice.get("enabled")?.as_bool()?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let several = value.get("several")?.as_bool()?;
+        let mut chosen: Vec<usize> = value
+            .get("chosen")?
+            .as_array()?
+            .iter()
+            .filter_map(|one| usize::try_from(one.as_u64()?).ok())
+            .filter(|one| *one < choices.len())
+            .collect();
+        chosen.sort_unstable();
+        chosen.dedup();
+        if !several {
+            chosen.truncate(1);
+        }
+        Some(Listed {
+            at,
+            choices,
+            chosen,
+            several,
+        })
+    }
+
+    /// Whether input from a person can be what opens a dropdown's list, and if so whether it is a
+    /// key: a primary press, Space, Enter or Alt+Down.
+    fn may_open_a_dropdown(event: &InputEvent) -> Option<bool> {
         match event {
-            InputEvent::MouseButton(press) => {
-                press.action == MouseButtonAction::Down && press.button == MouseButton::Primary
-            }
-            // The page script looks at the modifiers, which the page sees as they are.
+            InputEvent::MouseButton(press) => (press.action == MouseButtonAction::Down
+                && press.button == MouseButton::Primary)
+                .then_some(false),
             InputEvent::Keyboard(keyboard) => {
-                keyboard.event.state == KeyState::Down
-                    && match &keyboard.event.key {
-                        Key::Named(named) => {
-                            matches!(named, NamedKey::Enter | NamedKey::ArrowDown)
-                        }
-                        Key::Character(typed) => typed == " ",
-                    }
+                let event = &keyboard.event;
+                let asks = match &event.key {
+                    Key::Named(NamedKey::Enter) => event.modifiers.is_empty(),
+                    Key::Named(NamedKey::ArrowDown) => event.modifiers == Modifiers::ALT,
+                    Key::Character(typed) => typed == " " && event.modifiers.is_empty(),
+                    Key::Named(_) => false,
+                };
+                (event.state == KeyState::Down && asks).then_some(true)
             }
-            _ => false,
+            _ => None,
         }
     }
 

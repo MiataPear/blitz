@@ -12,6 +12,9 @@
   const READ_TIME = 1000;
   const FIND_TIME = 4000;
   const NAME_LIMIT = 120;
+  // What a list of choices is cut to.
+  const CHOICE_LIMIT = 2000;
+  const LABEL_LIMIT = 300;
   const LONG_LIMIT = 2000;
   const OPTION_LIMIT = 500;
   const FIELD_LIMIT = 200;
@@ -812,12 +815,6 @@
     return { state, el, point };
   };
 
-  // The windows of this page and of the frames in it that Blitz can reach.
-  const viewsHere = () =>
-    rootsIn(documentElement(document))
-      .filter((root) => nodeType(root) === 1)
-      .map((root) => defaultView(ownerDocument(root)));
-
   // Listens for the next event of each of `types` on every page Blitz can reach here. One that isn't
   // for the item, or comes when the item has changed, is stopped, and so are those after it. The
   // last of `types`, or a type for the second time, ends it: that is someone else's input. `act`
@@ -841,7 +838,9 @@
       if (isSwitch && event.type === "click") return looksOf(state, el, switches) === switched;
       return looksOf(state, el) === before;
     };
-    const views = viewsHere();
+    const views = rootsIn(documentElement(document))
+      .filter((root) => nodeType(root) === 1)
+      .map((root) => defaultView(ownerDocument(root)));
     const last = types.at(-1);
     const watch = { act, last, heard: new Set(), bad: false, value: null, end: null };
     const hear = (event) => {
@@ -979,6 +978,12 @@
     return {};
   };
 
+  // Tell the page of a choice, as a browser does, though to it these events are not the person's.
+  const announce = (el) => {
+    const { Event } = defaultView(ownerDocument(el));
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  };
   const choose = ({ seen, option: wanted }) => {
     const { el } = prepare(seen);
     if (localName(el) !== "select") stop("Broken");
@@ -994,9 +999,7 @@
     if (matches.some((option) => option.value !== matches[0].value)) stop("Broken");
     if (matches.some((option) => option.selected)) return {};
     matches[0].selected = true;
-    const { Event } = defaultView(ownerDocument(el));
-    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
+    announce(el);
     return {};
   };
 
@@ -1036,9 +1039,22 @@
     if (ctrlKey || metaKey || shiftKey) return false;
     return altKey ? key === "ArrowDown" : key === " " || key === "Enter";
   };
+  // The windows of this page and of its frames that Blitz can reach. Going by the frames alone
+  // costs little, however big the page is.
+  const framesHere = (view = window, found = []) => {
+    try {
+      // Throws for another site's frame.
+      if (!view.document || found.length >= FRAME_LIMIT) return found;
+      found.push(view);
+      for (let i = 0; i < view.length && i < FRAME_LIMIT; i++) framesHere(view[i], found);
+    } catch {
+      // Not to be looked at.
+    }
+    return found;
+  };
   const watchDropdowns = () => {
     if (window[WATCH]) return {};
-    const views = viewsHere();
+    const views = framesHere();
     const watch = { wanted: null };
     const hear = (event) => {
       if (!event.isTrusted) return;
@@ -1070,9 +1086,25 @@
     Object.defineProperty(window, WATCH, { value: watch, configurable: true });
     return {};
   };
-  // The input has arrived; `done` if no more is on its way. Gives the place to press where a key
-  // asked for a list, as Servo opens one for a press only.
-  const takeDropdown = ({ done }) => {
+  // What a dropdown offers, in the order of its `options`.
+  const choicesOf = (el) =>
+    Array.from(el.options, (option) => {
+      const parent = option.parentElement;
+      return {
+        label: option.label,
+        group: parent && localName(parent) === "optgroup" ? parent.label : null,
+        enabled: !option.matches(":disabled, optgroup:disabled *"),
+      };
+    });
+  // Where the dropdown of the last list is kept, on this window, so it goes when the page does.
+  const LISTED = Symbol.for("blitz.listed");
+  const unwatchDropdowns = () => {
+    if (window[WATCH]) window[WATCH].end();
+    return {};
+  };
+  // A key has arrived; `done` if no more input is on its way. Reports the dropdown that asked for
+  // its list, for Blitz to show, and remembers it as `token`.
+  const takeDropdown = ({ done, token }) => {
     const watch = window[WATCH];
     if (!watch) return {};
     const el = watch.wanted;
@@ -1080,9 +1112,48 @@
     if (done) watch.end();
     if (!el || !isHere(el) || !isDropdown(el) || !hasFocus(el)) return {};
     bringIntoView(el);
-    const point = middleOf(el);
-    checkUncovered(el, point);
-    return point;
+    const at = placeOf(el);
+    if (!at) return {};
+    const choices = choicesOf(el);
+    const value = { token, el, signature: JSON.stringify(choices) };
+    Object.defineProperty(window, LISTED, { value, configurable: true });
+    const cut = (text) => text && text.slice(0, LABEL_LIMIT);
+    return {
+      at,
+      several: el.multiple,
+      chosen: Array.from(el.options)
+        .slice(0, CHOICE_LIMIT)
+        .flatMap((option, index) => (option.selected ? [index] : [])),
+      choices: choices.slice(0, CHOICE_LIMIT).map(({ label, group, enabled }) => ({
+        label: cut(label),
+        group: cut(group),
+        enabled,
+      })),
+    };
+  };
+  // What a person chose in Blitz's list. Nothing happens unless the dropdown is still as listed.
+  const applyDropdown = ({ token, chosen }) => {
+    const listed = window[LISTED];
+    if (!listed || listed.token !== token) return {};
+    delete window[LISTED];
+    const { el, signature } = listed;
+    if (!isHere(el) || !isDropdown(el) || JSON.stringify(choicesOf(el)) !== signature) return {};
+    const options = Array.from(el.options);
+    let changed = false;
+    const set = (option, on) => {
+      if (!option || option.selected === on) return;
+      option.selected = on;
+      changed = true;
+    };
+    if (el.multiple) {
+      options.slice(0, CHOICE_LIMIT).forEach((option, index) => {
+        set(option, chosen.includes(index));
+      });
+    } else {
+      set(options[chosen[0]], true);
+    }
+    if (changed) announce(el);
+    return {};
   };
 
   // Older libraries give arrays and objects a `toJSON` that spoils them, and half a character is
@@ -1097,7 +1168,8 @@
 
   const calls = {
     read, find, locate, target, aim, pressed, landed, release, select, typed, focus, ready, choose,
-    scroll, scrollPage, watchDropdowns, takeDropdown,
+    scroll, scrollPage, watchDropdowns, unwatchDropdowns, takeDropdown,
+    applyDropdown,
   };
   // Whether a new page has taken this one's place. `window` is then the new one, and if that is
   // another site's, looking at anything in it throws.

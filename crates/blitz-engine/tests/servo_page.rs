@@ -458,6 +458,10 @@ fn pages_in_servo() {
     typed_text_stays_ahead_of_a_press(&mut browser);
     a_dropdown_opens_from_the_keyboard(&mut browser);
     agents_never_open_dropdowns(&mut browser);
+    keys_on_other_things_do_as_before(&mut browser);
+    a_list_opened_by_key_touches_nothing_but_its_dropdown(&mut browser);
+    a_list_opened_by_key_is_dropped_when_it_is_stale(&mut browser);
+    a_page_can_not_make_blitz_press_anything(&mut browser);
     closing_the_browser_refuses_what_is_held(browser);
 }
 
@@ -1769,6 +1773,127 @@ fn agents_never_open_dropdowns(browser: &mut Browser) {
     }
     browser.assert_no_dropdown();
     assert_eq!(browser.act("Country", choose("Peru")), PageAnswer::Acted);
+}
+
+impl Browser {
+    fn tab_forward(&mut self, times: usize) {
+        for _ in 0..times {
+            self.key(&Key::Named(NamedKey::Tab), Code::Tab, Modifiers::empty());
+        }
+    }
+
+    fn press_space(&mut self) {
+        let space = Key::Character(" ".to_string());
+        self.key(&space, Code::Space, Modifiers::empty());
+    }
+
+    fn logged(&mut self, what: &str) -> usize {
+        self.read(0).text.matches(what).count()
+    }
+}
+
+fn keys_on_other_things_do_as_before(browser: &mut Browser) {
+    let enter = Key::Named(NamedKey::Enter);
+    browser.open("keys.html");
+    browser.tab_forward(1);
+    browser.key(&enter, Code::Enter, Modifiers::empty());
+    browser.wait_to_read("submitted;");
+    browser.tab_forward(1);
+    browser.key(&enter, Code::Enter, Modifiers::empty());
+    browser.press_space();
+    browser.assert_no_dropdown();
+    assert_eq!(browser.logged("tapped;"), 2);
+    assert_eq!(browser.logged("submitted;"), 1);
+}
+
+fn a_list_opened_by_key_touches_nothing_but_its_dropdown(browser: &mut Browser) {
+    browser.open("keys.html");
+    browser.tab_forward(3);
+    browser.press_space();
+    let list = browser.next_dropdown();
+    let labels: Vec<&str> = list.choices.iter().map(|c| c.label.as_str()).collect();
+    assert_eq!(labels, ["One", "Two", "Three"]);
+    assert_eq!((list.chosen.as_slice(), list.several), (&[0][..], false));
+    browser.assert_no_dropdown();
+    assert_eq!(browser.logged("saw-"), 0);
+    assert_eq!(browser.logged("input;"), 0);
+
+    browser.engine.answer_dropdown(list.id, Some(vec![1]));
+    browser.expect_value("Pick", "Two");
+    browser.engine.answer_dropdown(list.id, Some(vec![2]));
+    browser.stay_quiet();
+    assert_eq!(browser.value("Pick"), "Two");
+    assert_eq!(browser.logged("input;"), 1);
+    assert_eq!(browser.logged("change;"), 1);
+    assert_eq!(browser.logged("saw-"), 0);
+}
+
+fn a_list_opened_by_key_is_dropped_when_it_is_stale(browser: &mut Browser) {
+    for button in ["Grow", "Shut", "Take away"] {
+        browser.open("keys.html");
+        browser.tab_forward(3);
+        browser.press_space();
+        let list = browser.next_dropdown();
+        browser.click_by_hand(button);
+        browser.stay_quiet();
+        browser.engine.answer_dropdown(list.id, Some(vec![2]));
+        browser.stay_quiet();
+        assert_eq!(browser.logged("input;"), 0, "{button}");
+        assert_eq!(browser.logged("change;"), 0, "{button}");
+    }
+
+    browser.open("keys.html");
+    browser.tab_forward(3);
+    browser.press_space();
+    let list = browser.next_dropdown();
+    browser.open("keys.html");
+    browser.engine.answer_dropdown(list.id, Some(vec![2]));
+    browser.stay_quiet();
+    assert_eq!(browser.value("Pick"), "One");
+    assert_eq!(browser.logged("input;"), 0);
+}
+
+fn a_page_can_not_make_blitz_press_anything(browser: &mut Browser) {
+    let target = format!("{}/forge-target.html", browser.other_site);
+    // Over the frame of another site, and over the page's own button.
+    for x in [200, 500] {
+        browser.open(&format!("forge.html?x={x}&wait=0&other={target}"));
+        browser.stay_quiet();
+        browser.log.lock().expect("the log").clear();
+        // An ordinary click on nothing, then a key.
+        let blank = DevicePoint::new(20.0, 500.0).into();
+        for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+            let event = MouseButtonEvent::new(action, MouseButton::Primary, blank);
+            browser
+                .engine
+                .send_input_event(InputEvent::MouseButton(event));
+        }
+        browser.assert_no_dropdown();
+        browser.press_space();
+        // All it can do is list what it likes for itself, within limits.
+        let list = browser.next_dropdown();
+        assert_eq!(list.choices.len(), 2000);
+        assert!(list.choices[0].label.chars().count() <= 200);
+        assert_eq!(list.chosen, [0]);
+        let at = list.at;
+        assert!(at.x >= 0.0 && at.y >= 0.0, "{at:?}");
+        assert!(at.x + at.w <= 1000.0 && at.y + at.h <= 800.0, "{at:?}");
+        browser.engine.answer_dropdown(list.id, Some(vec![1]));
+        browser.stay_quiet();
+        let log = browser.log.lock().expect("the log").clone();
+        assert!(
+            !log.iter().any(|entry| entry.contains("/clicked")),
+            "{log:?}"
+        );
+    }
+
+    // An answer that comes late is not shown.
+    browser.open(&format!("forge.html?x=200&wait=1500&other={target}"));
+    browser.press_space();
+    let events = browser.spin_for(Duration::from_secs(5));
+    let dropdown =
+        |event: &EngineEvent| matches!(event, EngineEvent::Page(PageNews::Dropdown { .. }));
+    assert!(!events.iter().any(dropdown), "{events:?}");
 }
 
 fn closing_the_browser_refuses_what_is_held(mut browser: Browser) {

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Forge</title>
+    <style>
+      body { margin: 0; height: 600px; }
+      iframe { position: absolute; left: 100px; top: 100px; width: 200px; height: 100px; border: 0; }
+      button { position: absolute; left: 400px; top: 100px; width: 200px; height: 100px; }
+    </style>
+  </head>
+  <body>
+    <button onclick="new Image().src = '/clicked-own'">Mine</button>
+    <iframe></iframe>
+    <script>
+      // Whatever Blitz's script asks, this page answers: a place to press and a list to show.
+      const query = new URLSearchParams(location.search);
+      document.querySelector("iframe").src = query.get("other");
+      const real = JSON.stringify;
+      const choice = () => ({ label: "x ".repeat(150), group: null, enabled: true });
+      const forged = {
+        x: Number(query.get("x")),
+        y: 150,
+        at: { x: -1e9, y: 5, w: 1e12, h: 20 },
+        choices: Array.from({ length: 2500 }, choice),
+        chosen: [0, 1, 2, 99999],
+        several: false,
+      };
+      JSON.stringify = () => {
+        const until = Date.now() + Number(query.get("wait"));
+        while (Date.now() < until);
+        return real(forged);
+      };
+    </script>
+  </body>
+</html>

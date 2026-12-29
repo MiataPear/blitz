@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Keys</title>
+    <style>
+      form, input, select, button, p { display: block; margin: 10px; }
+    </style>
+  </head>
+  <body>
+    <form onsubmit="event.preventDefault(); log('submitted')"><input aria-label="Line" /></form>
+    <button type="button" onclick="log('tapped')">Tap</button>
+    <select id="pick" aria-label="Pick" oninput="log('input')" onchange="log('change')">
+      <option>One</option>
+      <option>Two</option>
+      <option>Three</option>
+    </select>
+    <button type="button" onclick="pick.add(new Option('Four'))">Grow</button>
+    <button type="button" onclick="pick.disabled = true">Shut</button>
+    <button type="button" onclick="pick.hidden = true; pick.remove()">Take away</button>
+    <p id="out">Log:</p>
+    <script>
+      function log(what) {
+        document.getElementById("out").textContent += " " + what + ";";
+      }
+      for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+        addEventListener(type, () => log("saw-" + type), true);
+      }
+    </script>
+  </body>
+</html>
