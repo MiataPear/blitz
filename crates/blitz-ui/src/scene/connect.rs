@@ -56,7 +56,7 @@ impl ConnectView {
         };
         let indent = if checking { 26.0 } else { 0.0 };
         let mut status = block(text, status, CAPTION_TEXT, (x + indent, 0.0, w - indent));
-        status.top = bottom - status.lines.len().max(STATUS_LINES) as f32 * LINE;
+        status.top = bottom - status.rows().max(STATUS_LINES) as f32 * LINE;
 
         let buttons = status.top - 8.0 - FIELD;
         let button = |text: &mut TextEngine, label, x| {

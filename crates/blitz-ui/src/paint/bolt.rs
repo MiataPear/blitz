@@ -1,12 +1,13 @@
 //! Bolt's butterfly and the tasks its agents work on.
 
-use femtovg::{Color, LineJoin, Paint, Path, Renderer};
+use femtovg::Color;
 
 use crate::agent::{Agent, CursorStyle, Step, StepState, Task, TaskStatus};
 use crate::butterfly::Mood;
 use crate::geometry::{Corner, Rect};
 use crate::icons::Icon;
 use crate::paint::expenses::cursor_path;
+use crate::paint::list::Ink;
 use crate::paint::{CELL, Painter};
 use crate::scene::{
     AiPanel, BODY_TEXT, CAPTION_TEXT, LABEL, MESSAGE_TEXT, READING_LINE, READING_TEXT, Target,
@@ -14,9 +15,9 @@ use crate::scene::{
 };
 use crate::text::{Face, TextStyle};
 use crate::theme::{self, mix, with_alpha};
-use crate::wings::portrait;
+use crate::wings::{Mark, portrait};
 
-impl<R: Renderer> Painter<'_, R> {
+impl Painter<'_> {
     /// Draw the butterfly one character at a time, so characters can ripple as the wings fold.
     ///
     /// Only draws the one that is, or is not, part of the scrolling conversation.
@@ -29,53 +30,71 @@ impl<R: Renderer> Painter<'_, R> {
         let still = self.ui.state.reduced_motion;
         let time = if still { 0.0 } else { self.ui.bolt_time };
         let wings = self.ui.bolt_wings.unwrap_or_else(|| mood.still_wings());
-        // Small characters show more of the wings; below this size they turn to mush.
-        let size = (view.size * 0.06).max(3.4);
-        let style = TextStyle::new(Face::Mono, size);
-        let (cell_w, cell_h) = (CELL.0 * size, CELL.1 * size);
-        // An odd number of columns puts the body in the middle.
-        let columns = (view.size / cell_w / 2.0).round() * 2.0 - 1.0;
-        let rows = (view.size / cell_h).round();
-        let left = view.cx - columns / 2.0 * cell_w;
-        let mut letter = [0_u8; 4];
-        // The fill behind the characters, in a few shades so each is a single shape.
-        let mut fills: [Path; 6] = std::array::from_fn(|_| Path::new());
-        let mut shown = Vec::new();
-
-        for mark in portrait(columns as usize, rows as usize, wings) {
-            let (column, row) = (mark.column as f32, mark.row as f32);
-            let (x, top) = (left + column * cell_w, view.top + row * cell_h);
-            // Measured in the 31 columns the moods are made for.
-            let distance = ((column + 0.5 - columns / 2.0) * cell_w)
-                .hypot((row + 0.5 - rows / 2.0) * cell_h)
-                * 31.0
-                / view.size;
-            let (mut glyph, glow) = if still && mood != Mood::Asking {
+        let place = (view.cx, view.top, view.size);
+        self.butterfly_art(place, wings, theme::ACCENT_MAIN, |mark, distance| {
+            let (glyph, glow) = if still && mood != Mood::Asking {
                 (mark.glyph, 0.0)
             } else {
                 mood.cell(mark.glyph, distance, time)
             };
-            if !mark.on_wing {
-                glyph = mark.glyph;
-            }
+            (if mark.on_wing { glyph } else { mark.glyph }, glow)
+        });
+    }
+
+    /// A butterfly that doesn't move. `place` is its middle, its top, and its height and width.
+    pub(crate) fn still_butterfly(&mut self, place: (f32, f32, f32), color: Color) {
+        self.butterfly_art(place, 1.0, color, |mark, _| (mark.glyph, 0.0));
+    }
+
+    /// Draw a butterfly with wings this `open`. `ink` picks the character for a place in it, and
+    /// how much that glows, from its distance to the middle.
+    fn butterfly_art(
+        &mut self,
+        (cx, top, size): (f32, f32, f32),
+        open: f32,
+        color: Color,
+        ink: impl Fn(&Mark, f32) -> (char, f32),
+    ) {
+        // Small characters show more of the wings; below this size they turn to mush.
+        let letters = (size * 0.06).max(3.4);
+        let style = TextStyle::new(Face::Mono, letters);
+        let (cell_w, cell_h) = (CELL.0 * letters, CELL.1 * letters);
+        // An odd number of columns puts the body in the middle.
+        let columns = (size / cell_w / 2.0).round() * 2.0 - 1.0;
+        let rows = (size / cell_h).round();
+        let left = cx - columns / 2.0 * cell_w;
+        let mut letter = [0_u8; 4];
+        // The fill behind the characters, in a few shades so each is a single shape.
+        let mut fills: [Vec<Rect>; 6] = std::array::from_fn(|_| Vec::new());
+        let mut shown = Vec::new();
+        let transform = *self.list.transform();
+
+        for mark in portrait(columns as usize, rows as usize, open) {
+            let (column, row) = (mark.column as f32, mark.row as f32);
+            let (x, y) = (left + column * cell_w, top + row * cell_h);
+            // Measured in the 31 columns the moods are made for.
+            let distance = ((column + 0.5 - columns / 2.0) * cell_w)
+                .hypot((row + 0.5 - rows / 2.0) * cell_h)
+                * 31.0
+                / size;
+            let (glyph, glow) = ink(&mark, distance);
             let calm = mark.light.sqrt() * 0.85;
             let bright = (0.72 + 0.28 * mark.light - calm).max(0.0);
             let light = calm + bright * glow;
             let shade = (light * fills.len() as f32) as usize;
             if mark.solid {
-                fills[shade.min(5)].rect(x, top, cell_w, cell_h);
+                fills[shade.min(5)].push(Rect::new(x, y, cell_w, cell_h));
             }
-            shown.push((glyph, light, x, top));
+            let glyph = glyph.encode_utf8(&mut letter);
+            let glyph = self.ui.text.place(glyph, style, (x, y), &transform);
+            shown.push((glyph, light));
         }
-        for (shade, fill) in fills.iter().enumerate() {
+        for (shade, fill) in fills.into_iter().enumerate() {
             let light = (shade as f32 + 0.5) / 6.0;
-            let paint = Paint::color(with_alpha(theme::ACCENT_MAIN, light * light * 0.6));
-            self.canvas.fill_path(fill, &paint.with_anti_alias(false));
+            self.list
+                .cells(fill, with_alpha(color, light * light * 0.6));
         }
-        for (glyph, light, x, top) in shown {
-            let color = with_alpha(theme::ACCENT_MAIN, light);
-            self.text(glyph.encode_utf8(&mut letter), style, color, x, top);
-        }
+        self.list.letters(shown, color);
     }
 
     /// Every task in the conversation. The caller has clipped to the conversation.
@@ -155,19 +174,11 @@ impl<R: Renderer> Painter<'_, R> {
 
     /// The agent's own pointer: solid or outlined, so agents differ without colour.
     fn agent_cursor(&mut self, x: f32, y: f32, style: CursorStyle) {
-        let path = cursor_path(x, y, 1.0);
-        match style {
-            CursorStyle::Solid => {
-                let paint = Paint::color(theme::ACCENT_MAIN);
-                self.canvas.fill_path(&path, &paint);
-            }
-            CursorStyle::Outlined => {
-                let paint = Paint::color(theme::ACCENT_MAIN)
-                    .with_line_width(1.3)
-                    .with_line_join(LineJoin::Round);
-                self.canvas.stroke_path(&path, &paint);
-            }
-        }
+        let ink = match style {
+            CursorStyle::Solid => Ink::Fill(theme::ACCENT_MAIN),
+            CursorStyle::Outlined => Ink::line(theme::ACCENT_MAIN, 1.3).round_corners(),
+        };
+        self.list.path(cursor_path(x, y, 1.0), ink);
     }
 
     fn step_row(&mut self, rect: Rect, step: &Step, paused: bool) {

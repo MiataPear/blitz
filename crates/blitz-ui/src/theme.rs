@@ -64,24 +64,34 @@ pub const WINDOW_CLOSE_HOVER: Color = hex(0x00C4_2B1C);
 
 // Corner radii.
 pub const RADIUS_CHECKBOX: f32 = 5.0;
-pub const RADIUS_BOOKMARK: f32 = 7.0;
+pub const RADIUS_BOOKMARK: f32 = bar(7.0);
 pub const RADIUS_WINDOW: f32 = 8.0;
-pub const RADIUS_TAB_HOVER: f32 = 10.0;
+pub const RADIUS_TAB_HOVER: f32 = bar(10.0);
 pub const RADIUS_ROW: f32 = 12.0;
-pub const RADIUS_NEW_TAB: f32 = 13.0;
+pub const RADIUS_NEW_TAB: f32 = bar(13.0);
 pub const RADIUS_CARD: f32 = 14.0;
+pub const RADIUS_CONTROL: f32 = bar(17.0);
+pub const RADIUS_ADDRESS: f32 = bar(18.0);
 pub const RADIUS_BUBBLE: f32 = 16.0;
-pub const RADIUS_CONTROL: f32 = 17.0;
-pub const RADIUS_ADDRESS: f32 = 18.0;
+pub const RADIUS_COMPOSER: f32 = 18.0;
 pub const RADIUS_POPOVER: f32 = 20.0;
 pub const RADIUS_WALLPAPER_CONTROLS: f32 = 21.0;
-pub const RADIUS_SEARCH: f32 = 26.0;
-pub const RADIUS_SHORTCUT: f32 = 30.0;
+pub const RADIUS_SEARCH: f32 = 22.0;
+pub const RADIUS_SHORTCUT: f32 = 22.0;
 
 // Band dimensions & breakpoints.
-pub const TITLE_BAR_HEIGHT: f32 = 48.0;
-pub const TOOLBAR_HEIGHT: f32 = 56.0;
-pub const BOOKMARKS_HEIGHT: f32 = 38.0;
+/// The size of everything in the bars at the top of the window, compared with the design.
+const BAR_SCALE: f32 = 0.9;
+
+/// A length in the bars at the top of the window, from the one in the design.
+#[must_use]
+pub const fn bar(length: f32) -> f32 {
+    length * BAR_SCALE
+}
+
+pub const TITLE_BAR_HEIGHT: f32 = bar(48.0);
+pub const TOOLBAR_HEIGHT: f32 = bar(56.0);
+pub const BOOKMARKS_HEIGHT: f32 = bar(38.0);
 pub const AI_PANEL_WIDTH: f32 = 380.0;
 /// Below this window width, Bolt covers the page instead of squeezing it.
 pub const AI_OVERLAY_BREAKPOINT: f32 = 1000.0;

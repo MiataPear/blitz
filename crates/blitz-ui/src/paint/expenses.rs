@@ -1,6 +1,6 @@
 //! The sample expenses page and the agents' cursors on it.
 
-use femtovg::{Color, LineJoin, Paint, Path, Renderer};
+use femtovg::{Color, Path};
 
 use crate::agent::CursorStyle;
 use crate::cursor::PageCursor;
@@ -8,6 +8,7 @@ use crate::expenses::{ExpensesPage, dollars};
 use crate::geometry::{Corner, Rect};
 use crate::icons::Icon;
 use crate::paint::Painter;
+use crate::paint::list::Ink;
 use crate::scene::{BODY_TEXT, CAPTION_TEXT, ExpensesView, LABEL, PANEL_HEADING, PANEL_TITLE};
 use crate::theme::{mix, with_alpha};
 
@@ -46,7 +47,7 @@ pub(crate) fn cursor_path(x: f32, y: f32, scale: f32) -> Path {
     path
 }
 
-impl<R: Renderer> Painter<'_, R> {
+impl Painter<'_> {
     pub(crate) fn expenses_page(&mut self, view: &ExpensesView, page: &ExpensesPage) {
         self.rect(self.scene.page, PAPER);
         let (x, top) = (view.content.x, view.divider);
@@ -185,8 +186,8 @@ impl<R: Renderer> Painter<'_, R> {
                 let to = PageCursor::tip(element);
                 let to = (to.0 - page.x, to.1 - page.y);
                 let (x, y) = cursor.position(to, still, self.now);
-                self.canvas.save();
-                self.canvas.set_global_alpha(cursor.opacity(self.now));
+                self.list.save();
+                self.list.set_alpha(cursor.opacity(self.now));
                 if still || cursor.arrived(self.now) {
                     let width = match agent.cursor {
                         CursorStyle::Solid => 2.0,
@@ -203,7 +204,7 @@ impl<R: Renderer> Painter<'_, R> {
                 }
                 let tip = (page.x + x, page.y + y);
                 self.page_cursor(tip, &agent.name, agent.cursor, &cursor);
-                self.canvas.restore();
+                self.list.restore();
             }
         }
     }
@@ -220,25 +221,22 @@ impl<R: Renderer> Painter<'_, R> {
             .click(self.now)
             .filter(|_| !self.ui.state.reduced_motion)
         {
-            let mut path = Path::new();
-            path.circle(x, y, 4.0 + 16.0 * ring);
-            let paint = Paint::color(with_alpha(INK, 0.6 * (1.0 - ring))).with_line_width(2.0);
-            self.canvas.stroke_path(&path, &paint);
+            let color = with_alpha(INK, 0.6 * (1.0 - ring));
+            self.list
+                .circle(x, y, 4.0 + 16.0 * ring, Ink::line(color, 2.0));
         }
         let (fill, rim) = match style {
             CursorStyle::Solid => (INK, PAPER),
             CursorStyle::Outlined => (PAPER, INK),
         };
-        let path = cursor_path(x, y, 1.35);
-        let stroke = |color, width| {
-            Paint::color(color)
-                .with_line_width(width)
-                .with_line_join(LineJoin::Round)
-        };
         // A light halo keeps the dark rim visible on dark pages.
-        self.canvas.stroke_path(&path, &stroke(PAPER, 5.0));
-        self.canvas.stroke_path(&path, &stroke(rim, 3.0));
-        self.canvas.fill_path(&path, &Paint::color(fill));
+        for ink in [
+            Ink::line(PAPER, 5.0).round_corners(),
+            Ink::line(rim, 3.0).round_corners(),
+            Ink::Fill(fill),
+        ] {
+            self.list.path(cursor_path(x, y, 1.35), ink);
+        }
 
         let label = if cursor.is_held() {
             format!("{name}, paused")

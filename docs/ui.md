@@ -28,7 +28,7 @@ monochrome dark palette and driven by `blitz-runtime`.
 - `scene/connect.rs` — layout of the connect form.
 - `voice.rs` — voice input state, its commands, and attachments.
 - `butterfly.rs` — how Bolt's ASCII butterfly and the voice waveform move in each state.
-- `wings.rs` — what the butterflies look like, on the new tab page and beside Bolt.
+- `wings.rs` — what the butterflies look like, on the new tab page, beside Bolt, and on pages that can't be shown.
 - `flock.rs` — the butterflies on the new tab page: how they fly, and which character goes where. This and `wings.rs` are adapted from the MIT-licensed [ascii-animals](https://github.com/DesignerStephen1/ascii-animals); keep `licenses/ascii-animals-MIT.txt` with them.
 - `cursor.rs` — the agents' cursors: travel, click, pause, and fade. Agents name a page element; `Scene::page_element` says where it is.
 - `expenses.rs`, `scene/expenses.rs` — the sample expenses page the demo works on.
@@ -36,7 +36,7 @@ monochrome dark palette and driven by `blitz-runtime`.
 - `paint/` — modular FemtoVG painters:
   - `mod.rs` — `Artwork`, `Ui::paint`, shared `Painter` primitives, checkbox, switch, buttons, tooltip, drop shadow, and single-line fields.
   - `chrome.rs` — tabs (including loading/sleeping/narrow/AI-shared states), toolbar, address bar, bookmarks bar, and `More bookmarks`.
-  - `page.rs` — start page (the clock from `clock.rs` drawn with the butterflies' characters, 56 px search bar, shortcuts, wallpaper controls), error page, and placeholder page.
+  - `page.rs` — start page (the clock from `clock.rs` drawn with the butterflies' characters, 48 px search bar, shortcuts, wallpaper controls), error page, and placeholder page.
   - `popovers.rs` — suggestions dropdown, menus/panels, ad blocker monochrome card with rolling digits, and downloads empty/active rows.
   - `ai.rs` — Bolt side panel, disconnected state, inline tab checklist, staggered contextual chips, conversation (bubbles, quote cards, actions, notices), docked angled tabs, and tab flight arc.
   - `wallpaper.rs` — paints the butterflies from `flock.rs`.
@@ -84,7 +84,7 @@ after a minute. A panic inside tinyasr would close the browser, because release 
 
 Scenes: `new-tab`, `narrow`, `narrow-hover`, `tab-hover`, `moon-hover`, `bookmarked`, `typing-address`, `typing-search`, `menu`, `history`,
 `downloads-empty`, `downloads`, `folder`, `more-bookmarks`, `edit`, `shield`, `shield-paused`,
-`ai-disconnected`, `ai`, `ai-one-tab`, `ai-two-tabs`, `ai-reading`, `ai-answer`, `ai-error`,
+`ai-disconnected`, `ai`, `ai-one-tab`, `ai-two-tabs`, `ai-typing`, `ai-reading`, `ai-answer`, `ai-error`,
 `expenses`, `bolt-moving`, `bolt-working`, `bolt-approval`, `bolt-paused`, `bolt-finished`, `bolt-listening`,
 `bolt-transcribing`, `bolt-attachments`, `bolt-mic-problem`, `page-error`, `page`.
 
@@ -122,17 +122,39 @@ or `#`.
    Figma. The scene also lists every interactive `Region`.
 3. Hit testing, Tab-key focus, arrow-key navigation, and the AccessKit tree all read those same
    regions, so a control that can be clicked can also be reached by keyboard and screen reader.
-4. `Ui::paint` draws the scene with FemtoVG. Text is shaped by Cosmic Text.
-5. Input goes to `Ui`, which returns `UiCommand`s. The app runs them and starts again at 1.
+4. `Ui::paint` first records everything in the frame in a `DrawList` (`paint/list.rs`), and compares
+   it with the last one. If nothing changed, the graphics driver is not called at all.
+5. Otherwise FemtoVG draws only the parts that changed into a kept image (`paint/kept.rs`), which is
+   then copied to the window over the wallpaper. Text is shaped by Cosmic Text.
+6. Input goes to `Ui`, which returns `UiCommand`s. The app runs them and starts again at 1.
+
+Painters only record. Anything that decides what a frame looks like has to be in the list, or a
+change to it goes unnoticed. While the window is being resized, everything is drawn again for each
+frame, without the kept image.
+
+## Top bar
+
+- The bar is the design's (tabs 48, toolbar 56 and bookmarks 38 px high) at 90% of its size, 128 px in
+  all. Everything in it is scaled together: heights, gaps, icons, corners and text.
+- Code gives the lengths of the design to `theme::bar`, which scales them. Change `BAR_SCALE` to make
+  the whole bar bigger or smaller. Lines stay 1 px wide, and edges go to whole device pixels.
+- The contents of each row share one centre line, half way down the title bar and the toolbar.
+- The first icon of every row is at the same distance from the left edge, and the close button, the menu
+  and "More bookmarks" are at the same distance from the right.
+- Back and forward share a shape, and reload has its own. The ad blocker, Bolt, downloads and the menu
+  only have one under the pointer. All can be hit over the full height of the toolbar.
+- The address field has the same room on both sides. Narrow windows take from that room first.
 
 ## Tabs and the bookmark star
 
 - Every tab has the same width, selected or not, so selecting one never moves the others.
-- Tabs show their close button, except sleeping ones and tabs too narrow for a title. Those fade it
-  in when the pointer is anywhere on the tab, or when the keyboard reaches it. The selected tab
-  always shows its own.
-- When tabs get too narrow for both, the selected one shows its close button in place of its icon.
-  The others show it beside their icon, so clicking the icon still selects the tab.
+- The selected tab's slanted shape starts at the same height as the highlight of a hovered tab, and
+  runs down into the toolbar.
+- Tabs show their close button at the end. Sleeping ones have a moon there, which turns into the
+  close button when the pointer is anywhere on the tab, or when the keyboard reaches it.
+- With many tabs (under 120 px each), the site icon turns into the close button in the same way, and
+  the title gets the room at the end. The moon of a sleeping tab then sits on its icon. Both sides of
+  the icon select the tab, and so does a press on the icon before the close button has come up.
 - The lines on both sides of a tab fade out while the pointer is on it, as its highlight fades in.
 - A sleeping tab shows a moon where its close button goes, and the moon turns into that button.
 - A new tab slides out from behind the one before it, and a closed tab slides back and fades while
@@ -141,8 +163,8 @@ or `#`.
 - Clicking a close button keeps the other tabs at the same size, so the next close button slides
   under the pointer and several tabs can be closed without moving the mouse. The tabs take up the
   free room when the pointer leaves the title bar, or when a tab opens.
-- The slide counts frames that were shown, not time since the click. The first frame of the new tab
-  page takes about 100 ms to draw, and would otherwise use up most of the movement.
+- The slide counts frames that were shown, not time since the click. A slow first frame of the new
+  page would otherwise use up most of the movement.
 - The star fills when a page is bookmarked, and empties when that is undone.
 - "Reduce motion" turns the slide and the filling into instant changes.
 
@@ -155,8 +177,19 @@ wants them; browser shortcuts and right-click menus stay with Blitz.
 
 ## Performance rules
 
-- The event loop sleeps unless something is moving. `Ui::next_frame` says when to wake up.
+- The event loop sleeps unless something is moving. `Ui::next_frame` says when to wake up, and
+  `blitz-app/src/pace.rs` keeps that to one frame per screen refresh.
+- Most of a frame's cost is the driver's, however little is drawn. Leaving out a frame saves more
+  than making one cheaper.
+- `TextEngine` keeps shaped lines, the widths of words and wrapped texts for as long as they are in
+  use. Text is wrapped by adding up the widths of its words, and a line is only shaped to be sure
+  when it is about as wide as the room for it.
+- Messages that are scrolled out of view are laid out, but not shaped or recorded.
+- At startup the driver compiles only the shaders FemtoVG uses here, all at once
+  (`blitz-app/src/shaders.rs`), and the butterflies' shape is worked out on another thread.
 - The wallpaper's characters are rendered to one small texture. Each frame draws them as one batch of quads per brightness, at most 32, however many characters there are.
+- The clock and the search field stand in the middle of the page together, with smaller shortcuts (44 px)
+  below. Short pages move them up to keep the shortcuts clear of the controls.
 - Butterflies dim behind the clock and shortcuts, and scatter from a click on the empty page.
 - The wallpaper runs at 20 fps and stops when the window loses focus, when motion is paused, and
   with "Reduce motion" on.

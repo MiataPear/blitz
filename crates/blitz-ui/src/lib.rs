@@ -50,3 +50,4 @@ pub use state::{
     WindowCommand,
 };
 pub use voice::{Attachment, VoiceCommand, VoiceInput, VoicePhase};
+pub use wings::warm_up;

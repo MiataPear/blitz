@@ -1,7 +1,5 @@
 //! The form that connects a model.
 
-use femtovg::Renderer;
-
 use crate::chat::ConnectStatus;
 use crate::geometry::{Corner, Rect};
 use crate::icons::Icon;
@@ -9,7 +7,7 @@ use crate::paint::Painter;
 use crate::scene::{BODY_TEXT, CAPTION_TEXT, ConnectView, LABEL, Target};
 use crate::theme;
 
-impl<R: Renderer> Painter<'_, R> {
+impl Painter<'_> {
     pub(crate) fn connect_form(&mut self, view: &ConnectView) {
         for field in &view.fields {
             let rect = field.rect;

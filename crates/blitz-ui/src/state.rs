@@ -27,6 +27,8 @@ use crate::voice::{Attachment, VoiceCommand, VoiceInput, VoicePhase};
 /// Wallpaper frame interval: 20 fps. The butterflies move in whole characters, and showing a frame
 /// costs far more than drawing them does.
 const WALLPAPER_FRAME: Duration = Duration::from_millis(50);
+/// Small spinners turn at 60 fps, however fast the screen is.
+const SPINNER_FRAME: Duration = Duration::from_micros(16_667);
 const CARET_BLINK: Duration = Duration::from_millis(530);
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
 
@@ -188,6 +190,8 @@ pub enum AiNotice {
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // Independent switches, each visible in the interface.
 pub struct UiState {
+    /// Device pixels per logical pixel.
+    pub scale: f32,
     pub ai_open: bool,
     pub ai_status: AiStatus,
     pub blocking_paused: bool,
@@ -237,6 +241,7 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            scale: 1.0,
             ai_open: false,
             ai_status: AiStatus::Idle,
             blocking_paused: false,
@@ -520,6 +525,11 @@ impl Ui {
         self.text.trim_memory();
     }
 
+    /// Device pixels per logical pixel. The bars start and end between two of them.
+    pub const fn set_scale(&mut self, scale: f32) {
+        self.state.scale = scale;
+    }
+
     /// Text context to create the canvas with.
     #[must_use]
     pub fn text_context(&self) -> femtovg::TextContext {
@@ -611,7 +621,10 @@ impl Ui {
         self.focus_first_row();
         if let Some(ai) = &self.scene.ai {
             // Back at the end: follow new entries again.
-            if ai.chats.is_none() && self.state.ai_scroll.is_some() && ai.scroll >= ai.max_scroll {
+            if ai.chats.is_none()
+                && self.state.ai_scroll.is_some()
+                && ai.max_scroll - ai.scroll < 0.5
+            {
                 self.state.ai_scroll = None;
             }
             let last_row = ai.attachment_rows.saturating_sub(ATTACHMENT_ROWS);
@@ -683,14 +696,16 @@ impl Ui {
 
     /// Advance the wallpaper clock. Time spent paused or hidden does not count.
     pub(crate) fn advance_wallpaper(&mut self, now: Instant) {
-        if self.wallpaper_playing() {
-            if let Some(last) = self.wallpaper_tick {
-                let step = now.saturating_duration_since(last).as_secs_f32();
-                self.flock.advance(step);
-            }
-            self.wallpaper_tick = Some(now);
-        } else {
+        if !self.wallpaper_playing() {
             self.wallpaper_tick = None;
+            return;
+        }
+        let last = *self.wallpaper_tick.get_or_insert(now);
+        let step = now.saturating_duration_since(last);
+        // It keeps its own pace while something else needs more frames.
+        if step >= WALLPAPER_FRAME {
+            self.flock.advance(step.as_secs_f32());
+            self.wallpaper_tick = Some(now);
         }
     }
 
@@ -714,8 +729,12 @@ impl Ui {
         }
         if self.butterfly_awake() {
             if let Some(last) = self.bolt_tick {
-                let step = now.saturating_duration_since(last).as_secs_f32();
-                self.bolt_time += step.min(0.2);
+                let step = now.saturating_duration_since(last);
+                // While listening it goes with the waveform. Nothing makes it faster than that.
+                if step < VOICE_FRAME {
+                    return;
+                }
+                self.bolt_time += step.as_secs_f32().min(0.2);
             }
             self.bolt_tick = Some(now);
         } else {
@@ -748,41 +767,32 @@ impl Ui {
         if self.tooltip_target != Some(target) || self.state.popover.is_some() {
             return false;
         }
-        let Some(since) = self.tooltip_since else {
-            return false;
-        };
-        if self.tooltip_warm_until.is_some_and(|until| now <= until) {
-            return true;
+        self.tooltip_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= motion::TOOLTIP_DELAY)
+    }
+
+    /// Follow the pointer to another control. While the last tooltip is fresh in mind, the next
+    /// one does not wait.
+    fn point_tooltip(&mut self, now: Instant) {
+        let pointed = self.hovered.filter(|target| has_tooltip(*target));
+        if pointed == self.tooltip_target {
+            return;
         }
-        now.saturating_duration_since(since) >= motion::TOOLTIP_DELAY
+        if let Some(prev) = self.tooltip_target
+            && self.is_tooltip_visible(prev, now)
+        {
+            self.tooltip_warm_until = Some(now + motion::TOOLTIP_GRACE);
+        }
+        let warm = self.tooltip_warm_until.is_some_and(|until| now <= until);
+        let waited = now.checked_sub(motion::TOOLTIP_DELAY).filter(|_| warm);
+        self.tooltip_target = pointed;
+        self.tooltip_since = pointed.map(|_| waited.unwrap_or(now));
     }
 
     fn update_tooltip(&mut self, model: &UiModel, now: Instant) {
-        let candidate = self.hovered.filter(|t| {
-            matches!(
-                t,
-                Target::Back
-                    | Target::Forward
-                    | Target::Reload
-                    | Target::Star
-                    | Target::Shield
-                    | Target::Ai
-                    | Target::Downloads
-                    | Target::Menu
-                    | Target::NewTab
-                    | Target::AiDockedTab(_)
-            )
-        });
-        if candidate != self.tooltip_target {
-            if let Some(prev) = self.tooltip_target
-                && self.is_tooltip_visible(prev, now)
-            {
-                self.tooltip_warm_until = Some(now + motion::TOOLTIP_GRACE);
-            }
-            self.tooltip_target = candidate;
-            self.tooltip_since = candidate.map(|_| now);
-        }
-        self.scene.tooltip = candidate
+        self.point_tooltip(now);
+        self.scene.tooltip = self
+            .tooltip_target
             .filter(|&t| self.is_tooltip_visible(t, now))
             .and_then(|t| {
                 self.scene
@@ -832,11 +842,6 @@ impl Ui {
             &self.star_motion,
             &self.voice_motion,
         ];
-        let spinner_active = !self.state.reduced_motion
-            && (self.scene.tabs.iter().any(|t| t.loading)
-                || self.scene.ai.is_some()
-                    && (self.state.ai_status == AiStatus::Reading
-                        || self.state.connect.is_checking()));
         if transitions.iter().any(|t| t.is_active(now))
             || self.closing.is_some()
             || self.ads_counter.is_active(now)
@@ -847,7 +852,6 @@ impl Ui {
             || self
                 .ai_suggestion_stagger
                 .is_some_and(|s| now.saturating_duration_since(s) < motion::STAGGER_MAX)
-            || spinner_active
             || self.cursors_move(now)
         {
             return Some(now);
@@ -858,11 +862,14 @@ impl Ui {
             next = Some(next.map_or(t, |cur| cur.min(t)));
         };
 
+        if self.has_spinner() {
+            consider(now + SPINNER_FRAME);
+        }
         if self.wallpaper_playing() {
-            consider(now + WALLPAPER_FRAME);
+            consider(self.wallpaper_tick.unwrap_or(now) + WALLPAPER_FRAME);
         }
         if self.butterfly_moving() {
-            consider(now + butterfly::FRAME);
+            consider(self.bolt_tick.unwrap_or(now) + butterfly::FRAME);
         }
         if let Some(voice) = &self.state.voice {
             // The timer keeps counting while another window has focus; the waveform rests.
@@ -892,6 +899,14 @@ impl Ui {
             consider(since + motion::TOOLTIP_DELAY);
         }
         next
+    }
+
+    /// Whether something on screen turns until it is done.
+    fn has_spinner(&self) -> bool {
+        let checking = self.state.connect.is_checking();
+        let reading = checking || self.state.ai_status == AiStatus::Reading;
+        let loading = self.scene.tabs.iter().any(|tab| tab.loading);
+        !self.state.reduced_motion && (loading || reading && self.scene.ai.is_some())
     }
 
     pub(crate) fn caret_visible(&self, now: Instant) -> bool {
@@ -927,27 +942,7 @@ impl Ui {
         self.hovered = hovered;
         if changed {
             self.fade_tab_hover(now);
-            if let Some(prev) = self.tooltip_target
-                && self.is_tooltip_visible(prev, now)
-            {
-                self.tooltip_warm_until = Some(now + motion::TOOLTIP_GRACE);
-            }
-            self.tooltip_target = hovered.filter(|t| {
-                matches!(
-                    t,
-                    Target::Back
-                        | Target::Forward
-                        | Target::Reload
-                        | Target::Star
-                        | Target::Shield
-                        | Target::Ai
-                        | Target::Downloads
-                        | Target::Menu
-                        | Target::NewTab
-                        | Target::AiDockedTab(_)
-                )
-            });
-            self.tooltip_since = self.tooltip_target.map(|_| now);
+            self.point_tooltip(now);
         }
         changed
     }
@@ -986,6 +981,7 @@ impl Ui {
         let (x, y) = self.pointer;
         let region = self.scene.hit(x, y).cloned();
         let target = region.as_ref().filter(|r| r.enabled).and_then(|r| r.target);
+        let target = target.map(|target| self.meant(target, now));
         let after_control = std::mem::replace(&mut self.pressed_control, region.is_some());
 
         // A press outside an open popover closes it. Its own button toggles it in `activate`.
@@ -1182,8 +1178,8 @@ impl Ui {
                 return 0;
             };
             let text = self.state.prompt.text().to_string();
-            let lines = self.text.wrap(&text, PROMPT_TEXT, area.w);
-            let caret_line = line_of(&lines, self.state.prompt.caret());
+            let lines = &self.text.wrap(&text, PROMPT_TEXT, area.w).ranges;
+            let caret_line = line_of(lines, self.state.prompt.caret());
             let first = first_visible_line(caret_line);
             let row = ((y - area.y) / PROMPT_LINE).max(0.0) as usize;
             let range = lines[(first + row).min(lines.len() - 1)].clone();
@@ -2351,6 +2347,23 @@ pub(crate) fn line_of(lines: &[std::ops::Range<usize>], byte: usize) -> usize {
         .iter()
         .position(|line| byte < line.end)
         .unwrap_or(lines.len().saturating_sub(1))
+}
+
+/// Whether a control says what it is when the pointer rests on it.
+const fn has_tooltip(target: Target) -> bool {
+    matches!(
+        target,
+        Target::Back
+            | Target::Forward
+            | Target::Reload
+            | Target::Star
+            | Target::Shield
+            | Target::Ai
+            | Target::Downloads
+            | Target::Menu
+            | Target::NewTab
+            | Target::AiDockedTab(_)
+    )
 }
 
 const fn opens_popover(target: Target) -> bool {

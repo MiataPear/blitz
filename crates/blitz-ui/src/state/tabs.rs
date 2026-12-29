@@ -10,6 +10,7 @@ use crate::model::UiModel;
 use crate::motion::{self, Easing, Transition};
 use crate::scene::{Scene, TAB_GAP, TAB_WIDTH, TabItem, Target};
 use crate::state::Ui;
+use crate::theme::bar;
 
 /// How far a selected tab's shoulder reaches over the tab before it.
 const SHOULDER_OVERLAP: f32 = 6.0;
@@ -25,21 +26,34 @@ pub(crate) struct TabHold {
     tabs: Vec<TabId>,
     width: f32,
     scroll: f32,
-    /// Where the closed tab ended, if it was the last one. The new last tab must end there too.
-    end: Option<f32>,
+    /// The look of the closed tab, so that the close buttons of the others stay in the same place.
+    pub(crate) crowded: bool,
+    pub(crate) narrow: bool,
+    /// The middle of the close button of the closed tab, if that was the last one. The new last tab
+    /// must have its own there too.
+    close: Option<f32>,
 }
 
 impl TabHold {
     /// Width and scroll for `count` tabs starting at `left`.
     pub(crate) fn fit(&self, count: f32, left: f32) -> (f32, f32) {
-        let Some(end) = self.end else {
+        let Some(close) = self.close else {
             return (self.width, self.scroll);
         };
-        let scroll = left + count * (self.width + TAB_GAP) - TAB_GAP - end;
+        // The close button is this part of the width, and that many pixels, into its tab.
+        let (part, offset) = match (self.crowded, self.narrow) {
+            (true, true) => (0.5, 0.0),
+            (true, false) => (0.0, bar(22.0)),
+            (false, _) => (1.0, bar(-20.0)),
+        };
+        let widths = count - 1.0 + part;
+        let rest = left + (count - 1.0) * TAB_GAP + offset;
+        let scroll = widths * self.width + rest - close;
         if scroll >= 0.0 {
             return (self.width, scroll);
         }
-        let width = (end - left + TAB_GAP) / count - TAB_GAP;
+        // The first tab may have nothing before it that could grow.
+        let width = (close - rest) / widths.max(0.01);
         (width.min(TAB_WIDTH), 0.0)
     }
 }
@@ -96,10 +110,15 @@ impl HoverFade {
     }
 }
 
-/// `item` moved to `rect`, with its close button at the same distance from the right edge.
+/// `item` moved to `rect`, with its close button at the same distance from the right edge, or still
+/// in the place of the icon.
 fn moved(item: &TabItem, rect: Rect) -> TabItem {
     let mut moved = item.clone();
-    moved.close.x = rect.right() - (item.rect.right() - item.close.x);
+    moved.close.x = if item.crowded {
+        rect.x + (item.close.x - item.rect.x)
+    } else {
+        rect.right() - (item.rect.right() - item.close.x)
+    };
     moved.rect = rect;
     moved
 }
@@ -194,7 +213,9 @@ impl Ui {
             tabs: tabs.iter().map(|tab| tab.id).filter(|t| *t != id).collect(),
             width: closed.rect.w,
             scroll: self.scene.tab_scroll,
-            end: last.then(|| closed.rect.right()),
+            crowded: closed.crowded,
+            narrow: closed.narrow,
+            close: last.then(|| closed.close.center().0),
         });
     }
 
@@ -312,15 +333,31 @@ impl Ui {
     }
 
     /// From 0 to 1: how much of a tab's close button shows. Sleeping tabs have a moon there and
-    /// narrow ones have no room to spare, so theirs comes up when the pointer is anywhere on the tab
-    /// or the keyboard gets to it.
+    /// crowded ones their icon, so theirs comes up when the pointer is anywhere on the tab or the
+    /// keyboard gets to it.
     pub(crate) fn close_amount(&self, tab: &TabItem, now: Instant) -> f32 {
         let focused = self.focus_visible && self.focus == Some(Target::CloseTab(tab.id));
-        let always = tab.selected || !tab.sleeping && !tab.narrow;
+        let always = !tab.crowded && (tab.selected || !tab.sleeping);
         if always || focused {
             1.0
         } else {
             self.hover_amount(Target::Tab(tab.id), now)
+        }
+    }
+
+    /// What a press on `target` is meant for. In a crowded tab the close button comes up in the
+    /// place of the icon, so a press that is quicker than that was aimed at the icon and selects the
+    /// tab. While tabs are being closed one after the other, every press closes the next one.
+    pub(crate) fn meant(&self, target: Target, now: Instant) -> Target {
+        let Target::CloseTab(id) = target else {
+            return target;
+        };
+        let tab = self.scene.tabs.iter().find(|tab| tab.id == id);
+        let shows = tab.is_none_or(|tab| !tab.crowded || self.close_amount(tab, now) >= 0.5);
+        if shows || self.state.tab_hold.is_some() {
+            target
+        } else {
+            Target::Tab(id)
         }
     }
 }
@@ -495,6 +532,12 @@ mod tests {
         assert_at_rest(&ui);
     }
 
+    /// Move the pointer there and wait until the close button has come up.
+    fn point_at(ui: &mut Ui, (x, y): (f32, f32), now: &mut Instant) {
+        ui.pointer_moved(x, y, *now);
+        *now += motion::HOVER;
+    }
+
     /// Click, and close the tab whose close button was hit, like the app does.
     fn click_close(ui: &mut Ui, model: &mut UiModel, now: Instant) {
         assert!(ui.pointer_down(1, false, model, now).is_empty());
@@ -530,8 +573,8 @@ mod tests {
                 // Full-width tabs cannot grow to reach the pointer once the last one is gone.
                 let clicks = if width < TAB_WIDTH { 5 } else { count - first };
                 let mut now = Instant::now();
-                let (x, y) = ui.scene.tabs[first].close.center();
-                ui.pointer_moved(x, y, now);
+                let close = ui.scene.tabs[first].close.center();
+                point_at(&mut ui, close, &mut now);
                 for _ in 0..clicks {
                     click_close(&mut ui, &mut model, now);
                     // Faster than the slide.
@@ -549,7 +592,7 @@ mod tests {
         let before = width(&ui);
         let mut now = Instant::now();
         let (x, y) = ui.scene.tabs[2].close.center();
-        ui.pointer_moved(x, y, now);
+        point_at(&mut ui, (x, y), &mut now);
         for _ in 0..3 {
             click_close(&mut ui, &mut model, now);
         }
@@ -572,8 +615,8 @@ mod tests {
         assert_at_rest(&ui);
 
         // So does a new tab.
-        let (x, y) = ui.scene.tabs[2].close.center();
-        ui.pointer_moved(x, y, now);
+        let close = ui.scene.tabs[2].close.center();
+        point_at(&mut ui, close, &mut now);
         click_close(&mut ui, &mut model, now);
         let held = width(&ui);
         add_tab(&mut model);
@@ -667,20 +710,41 @@ mod tests {
             let only = |indices: &[usize]| -> Vec<bool> {
                 (0..count).map(|index| indices.contains(&index)).collect()
             };
-            // The last tab is selected, and always has its close button.
+            // The selected tab always has its close button, unless its icon needs the place.
             let last = count - 1;
-            assert_eq!(shown(&ui, now), only(&[last]));
+            let resting: &[usize] = if count == 4 { &[last] } else { &[] };
+            assert_eq!(shown(&ui, now), only(resting));
 
             let index = count - 3;
             let tab = ui.scene.tabs[index].clone();
             for x in [tab.rect.x + 2.0, tab.rect.center().0, tab.close.center().0] {
                 ui.pointer_moved(x, tab.rect.y + 20.0, now);
                 now += motion::HOVER;
-                assert_eq!(shown(&ui, now), only(&[index, last]));
+                assert_eq!(shown(&ui, now), only(&[&[index], resting].concat()));
             }
             ui.pointer_moved(720.0, 600.0, now);
             now += motion::HOVER;
-            assert_eq!(shown(&ui, now), only(&[last]));
+            assert_eq!(shown(&ui, now), only(resting));
         }
+    }
+
+    #[test]
+    fn a_quick_press_on_the_icon_of_a_crowded_tab_selects_it() {
+        let (mut ui, model) = open(40);
+        let tab = ui.scene.tabs[ui.scene.tabs.len() - 3].clone();
+        assert!(tab.crowded && !tab.selected);
+        let (x, y) = tab.close.center();
+        let now = Instant::now();
+        ui.pointer_moved(x, y, now);
+        // The icon is still there.
+        let commands = ui.pointer_down(1, false, &model, now);
+        let select = BrowserCommand::ActivateTab(tab.id);
+        assert_eq!(commands, [UiCommand::Browser(select)]);
+        assert_eq!(ui.pointer_up(&model, now), []);
+        // Now the close button has taken its place.
+        let now = now + motion::HOVER;
+        assert_eq!(ui.pointer_down(1, false, &model, now), []);
+        let close = BrowserCommand::CloseTab(tab.id);
+        assert_eq!(ui.pointer_up(&model, now), [UiCommand::Browser(close)]);
     }
 }

@@ -11,7 +11,7 @@ use std::f32::consts::{PI, TAU};
 
 use crate::geometry::Rect;
 use crate::wings::{
-    BODY, CLUB, EDGE_HEAVY, EDGE_LIGHT, FORE, MARGIN, Part, RAMP, WINGS, hash, line, pick,
+    BODY, CLUB, Cover, EDGE_HEAVY, EDGE_LIGHT, FORE, MARGIN, Part, RAMP, WINGS, hash, line, pick,
 };
 
 /// Brightness steps from the page's background (0) to white.
@@ -34,6 +34,11 @@ const STARTLE_RADIUS: f32 = 260.0;
 const QUIET: f32 = 0.2;
 /// Distance over which they dim.
 const QUIET_EDGE: f32 = 70.0;
+
+/// Less dust than this does not show.
+const LEAST_DUST: f32 = 0.06;
+/// Places on the page that are checked for dust at once.
+const CHUNK: usize = 64;
 
 /// Small random numbers, the same on every start.
 #[derive(Debug)]
@@ -88,14 +93,42 @@ pub(crate) struct Cell {
     pub(crate) block: u8,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-enum Ink {
+/// What a butterfly has at one place on the page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Ink {
+    glyph: u8,
+    tone: u8,
+    block: u8,
+    kind: Kind,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Kind {
     #[default]
     Empty,
-    /// A bare character. Never covers a block.
-    Soft { glyph: u8, light: f32 },
+    /// A bare character. Never covers a solid one.
+    Soft,
     /// A character on a block.
-    Solid { glyph: u8, light: f32, block: f32 },
+    Solid,
+}
+
+/// What there is to draw at every place on the page, row by row.
+#[derive(Debug, Default)]
+struct Sheet {
+    places: Vec<Ink>,
+    /// A bit for every place with something, so the empty ones need no look.
+    drawn: Vec<u64>,
+}
+
+impl Sheet {
+    fn put(&mut self, index: usize, ink: Ink) {
+        self.places[index] = ink;
+        self.drawn[index / 64] |= 1 << (index % 64);
+    }
+
+    fn is_solid(&self, index: usize) -> bool {
+        self.places[index].kind == Kind::Solid
+    }
 }
 
 /// The butterflies on the new tab page, and the dust they leave behind.
@@ -107,6 +140,7 @@ pub(crate) struct Flock {
     rows: usize,
     time: f32,
     steps: u32,
+    moment: u32,
     /// Time that did not fill a whole step yet.
     rest: f32,
     /// Farthest first, so near ones are drawn over them.
@@ -115,7 +149,7 @@ pub(crate) struct Flock {
     random: Random,
     dust: Vec<f32>,
     spare: Vec<f32>,
-    ink: Vec<Ink>,
+    ink: Sheet,
 }
 
 impl Default for Flock {
@@ -127,13 +161,14 @@ impl Default for Flock {
             rows: 0,
             time: 0.0,
             steps: 0,
+            moment: 0,
             rest: 0.0,
             butterflies: Vec::new(),
             born: 0,
             random: Random(0x2F6E_2B1D),
             dust: Vec::new(),
             spare: Vec::new(),
-            ink: Vec::new(),
+            ink: Sheet::default(),
         }
     }
 }
@@ -145,6 +180,7 @@ impl Flock {
             return;
         }
         let first = self.columns == 0;
+        self.moment = self.moment.wrapping_add(1);
         self.size = size;
         self.cell = cell;
         self.columns = (size.0 / cell.0).ceil() as usize;
@@ -152,7 +188,10 @@ impl Flock {
         let cells = self.columns * self.rows;
         self.dust = vec![0.0; cells];
         self.spare = vec![0.0; cells];
-        self.ink = vec![Ink::Empty; cells];
+        self.ink = Sheet {
+            places: vec![Ink::default(); cells],
+            drawn: vec![0; cells.div_ceil(64)],
+        };
 
         let count = ((size.0 * size.1 / AREA).round() as usize).clamp(3, 18);
         self.butterflies.truncate(count);
@@ -173,11 +212,17 @@ impl Flock {
         }
     }
 
+    /// A number that changes whenever [`Self::cells`] might.
+    pub(crate) const fn moment(&self) -> u32 {
+        self.moment
+    }
+
     /// Let `seconds` pass.
     pub(crate) fn advance(&mut self, seconds: f32) {
         self.rest += seconds.min(0.1);
         while self.rest >= STEP {
             self.rest -= STEP;
+            self.moment = self.moment.wrapping_add(1);
             self.step();
         }
     }
@@ -197,6 +242,7 @@ impl Flock {
             b.glide_until = 0.0;
         }
         self.puff(x, y);
+        self.moment = self.moment.wrapping_add(1);
     }
 
     /// Dust where the page was clicked.
@@ -264,16 +310,16 @@ impl Flock {
             .iter()
             .map(|b| (b.id, b.x, b.y, b.depth, b.span))
             .collect();
+        let sway = 0.1 * ((self.time * 0.13).sin() + 0.5 * (self.time * 0.31 + 1.7).sin());
         let mut butterflies = std::mem::take(&mut self.butterflies);
         for b in &mut butterflies {
-            self.fly(b, &others);
+            self.fly(b, sway, &others);
         }
         self.butterflies = butterflies;
     }
 
-    fn fly(&mut self, b: &mut Butterfly, others: &[(i32, f32, f32, f32, f32)]) {
+    fn fly(&mut self, b: &mut Butterfly, sway: f32, others: &[(i32, f32, f32, f32, f32)]) {
         let speed = cruise(b.depth);
-        let sway = 0.1 * ((self.time * 0.13).sin() + 0.5 * (self.time * 0.31 + 1.7).sin());
         let course = COURSE + sway + b.bias * 0.3;
         let mut ax = (course.cos() * speed - b.vx) * 2.4;
         let mut ay = (course.sin() * speed - b.vy) * 2.4;
@@ -339,9 +385,11 @@ impl Flock {
         // Downstrokes shake dust from the wing tips.
         let tip = FORE.from + (FORE.to - FORE.from) * FORE.peak;
         let out = FORE.reach * 0.95;
+        let turn = b.heading.sin_cos();
         for side in [-1.0, 1.0] {
             let (x, y) = to_page(
                 b,
+                turn,
                 FORE.root + tip.sin() * out,
                 tip.cos() * out * b.open * side,
             );
@@ -405,77 +453,87 @@ impl Flock {
         let (columns, rows) = (self.columns, self.rows);
         let keep = (-STEP * DUST_EVERY as f32 * 1.1).exp();
         for row in 0..rows {
-            for column in 0..columns {
-                let at = row * columns + column;
-                let here = self.dust[at];
-                let near = |there: bool, index: usize| if there { self.dust[index] } else { here };
-                let around = near(column > 0, at.wrapping_sub(1))
-                    + near(column + 1 < columns, at + 1)
-                    + near(row > 0, at.wrapping_sub(columns))
-                    + near(row + 1 < rows, at + columns);
-                self.spare[at] = (here * 12.0 + around) / 16.0 * keep;
+            let line = |row: usize| &self.dust[row * columns..][..columns];
+            let here = line(row);
+            let above = line(row.saturating_sub(1));
+            let below = line((row + 1).min(rows - 1));
+            let spare = &mut self.spare[row * columns..][..columns];
+            let mut settle = |at: usize, left: f32, right: f32| {
+                let around = left + right + above[at] + below[at];
+                spare[at] = (here[at] * 12.0 + around) / 16.0 * keep;
+            };
+            let last = columns - 1;
+            settle(0, here[0], here[last.min(1)]);
+            for at in 1..last {
+                settle(at, here[at - 1], here[at + 1]);
             }
+            settle(last, here[last.saturating_sub(1)], here[last]);
         }
         std::mem::swap(&mut self.dust, &mut self.spare);
     }
 
     /// The characters to draw now. They dim near the `quiet` parts of the page.
     pub(crate) fn cells(&mut self, quiet: &[Rect]) -> Vec<Cell> {
-        self.ink.fill(Ink::Empty);
-        let butterflies = std::mem::take(&mut self.butterflies);
-        for b in &butterflies {
-            self.draw(b);
+        // Taken out, to write to it while the rest of `self` is read.
+        let mut ink = std::mem::take(&mut self.ink);
+        for b in &self.butterflies {
+            self.draw(b, quiet, &mut ink);
         }
-        self.butterflies = butterflies;
-
+        self.show_dust(&mut ink, quiet);
         let mut cells = Vec::new();
-        for (index, ink) in self.ink.iter().enumerate() {
-            let (glyph, light, block) = match *ink {
-                Ink::Solid {
-                    glyph,
-                    light,
-                    block,
-                } => (glyph, light, block),
-                Ink::Soft { glyph, light } => (glyph, light, 0.0),
-                // Dust shows where nothing else is, and twinkles.
-                Ink::Empty => {
-                    let dust = self.dust[index];
-                    if dust < 0.06 {
-                        continue;
-                    }
-                    let own = hash(i32::try_from(index).unwrap_or(0), 3, 7) * 40.0;
-                    (
-                        0,
-                        dust * (0.7 + 0.3 * (self.time * 4.0 + own).sin()) * 0.7,
-                        0.0,
-                    )
+        for (word, drawn) in ink.drawn.iter_mut().enumerate() {
+            let mut left = std::mem::take(drawn);
+            while left != 0 {
+                let index = word * 64 + left.trailing_zeros() as usize;
+                left &= left - 1;
+                // Leaves the place empty for the next time.
+                let ink = std::mem::take(&mut ink.places[index]);
+                if ink.tone > 0 {
+                    cells.push(Cell {
+                        column: (index % self.columns) as u16,
+                        row: (index / self.columns) as u16,
+                        glyph: ink.glyph,
+                        tone: ink.tone,
+                        block: ink.block,
+                    });
                 }
-            };
-            let (column, row) = (index % self.columns, index / self.columns);
-            let x = (column as f32 + 0.5) * self.cell.0;
-            let y = (row as f32 + 0.5) * self.cell.1;
-            let dim = quiet.iter().map(|rect| dimming(*rect, x, y));
-            let dim = dim.fold(1.0, f32::min);
-            let tone = |light: f32| {
-                let steps = (TONES - 1) as f32;
-                (light * dim * steps).round().clamp(0.0, steps) as u8
-            };
-            let cell = Cell {
-                column: column as u16,
-                row: row as u16,
-                glyph,
-                tone: tone(light.sqrt() * light.sqrt().sqrt()),
-                block: tone(block),
-            };
-            if cell.tone > 0 {
-                cells.push(cell);
             }
         }
+        self.ink = ink;
         cells
     }
 
+    /// Dust shows where nothing else is, and twinkles.
+    fn show_dust(&self, ink: &mut Sheet, quiet: &[Rect]) {
+        for (chunk, dust) in self.dust.chunks(CHUNK).enumerate() {
+            // Most places have too little, and looking at all of a chunk is faster than one by one.
+            let shows = |shows, dust: &f32| shows | (*dust >= LEAST_DUST);
+            if !dust.iter().fold(false, shows) {
+                continue;
+            }
+            for (at, dust) in dust.iter().enumerate() {
+                let index = chunk * CHUNK + at;
+                if *dust < LEAST_DUST || ink.places[index].kind != Kind::Empty {
+                    continue;
+                }
+                let own = hash(i32::try_from(index).unwrap_or(0), 3, 7) * 40.0;
+                let light = dust * (0.7 + 0.3 * (self.time * 4.0 + own).sin()) * 0.7;
+                let dim = self.dim(index % self.columns, index / self.columns, quiet);
+                ink.put(index, soft(0, light, dim));
+            }
+        }
+    }
+
+    /// How much of the brightness is left at a character.
+    fn dim(&self, column: usize, row: usize, quiet: &[Rect]) -> f32 {
+        let x = (column as f32 + 0.5) * self.cell.0;
+        let y = (row as f32 + 0.5) * self.cell.1;
+        let dim = quiet.iter().map(|rect| dimming(*rect, x, y));
+        dim.fold(1.0, f32::min)
+    }
+
     /// Work out the characters of one butterfly.
-    fn draw(&mut self, b: &Butterfly) {
+    fn draw(&self, b: &Butterfly, quiet: &[Rect], ink: &mut Sheet) {
         // The body turns a little with every beat.
         let (sin, cos) = (b.heading + 0.06 * b.phase.sin()).sin_cos();
         let fade = 1.0 - 0.72 * (1.0 - b.depth);
@@ -484,44 +542,61 @@ impl Flock {
         let reach = 0.62 * b.span;
         let first = |at: f32, size: f32| ((at - reach) / size).floor().max(0.0) as usize;
         let end = |at: f32, size: f32| ((at + reach) / size).ceil().max(0.0) as usize;
-        let probe = |x: f32, y: f32| {
+        let place = |x: f32, y: f32| {
             let (dx, dy) = (x - b.x, y - b.y);
             let u = (dx * cos + dy * sin) / b.span;
-            let v = (dy * cos - dx * sin) / b.span;
-            (u, v, WINGS.sample(u, v, b.open, min_body))
+            (u, (dy * cos - dx * sin) / b.span)
         };
+        let wings = &*WINGS;
+
+        // How far the corners below are from the middle of a character.
+        let (wide, tall) = (0.25 * self.cell.0 / b.span, 0.22 * self.cell.1 / b.span);
+        let along = wide * cos.abs() + tall * sin.abs();
+        let across = wide * sin.abs() + tall * cos.abs();
+        let outline = wings.outline(b.open, min_body, (along, across));
+
+        // One character to the right, and one down.
+        let right = (self.cell.0 * cos / b.span, -self.cell.0 * sin / b.span);
+        let down = (self.cell.1 * sin / b.span, self.cell.1 * cos / b.span);
+        let corner = place(self.cell.0 / 2.0, self.cell.1 / 2.0);
+        let columns = first(b.x, self.cell.0)..end(b.x, self.cell.0).min(self.columns);
         for row in first(b.y, self.cell.1)..end(b.y, self.cell.1).min(self.rows) {
-            for column in first(b.x, self.cell.0)..end(b.x, self.cell.0).min(self.columns) {
-                let (x, y) = (column as f32 * self.cell.0, row as f32 * self.cell.1);
-                let (u, v, middle) = probe(x + self.cell.0 / 2.0, y + self.cell.1 / 2.0);
-                let mut found = middle;
-                let mut hits = u8::from(middle.is_some());
-                for (fx, fy) in [(0.25, 0.28), (0.75, 0.28), (0.25, 0.72), (0.75, 0.72)] {
-                    let (_, _, hit) = probe(x + fx * self.cell.0, y + fy * self.cell.1);
-                    hits += u8::from(hit.is_some());
-                    found = found.or(hit);
+            let below = row as f32;
+            let start = (corner.0 + below * down.0, corner.1 + below * down.1);
+            for (column, cover) in outline.row(start, right, &columns) {
+                let (left, top) = (column as f32 * self.cell.0, row as f32 * self.cell.1);
+                let (u, v) = place(left + self.cell.0 / 2.0, top + self.cell.1 / 2.0);
+                let mut hits = 4;
+                if cover == Cover::Some {
+                    let xs = [0.25, 0.75, 0.25, 0.75].map(|part| left + part * self.cell.0);
+                    let ys = [0.28, 0.28, 0.72, 0.72].map(|part| top + part * self.cell.1);
+                    let us = std::array::from_fn(|i| place(xs[i], ys[i]).0);
+                    let vs = std::array::from_fn(|i| place(xs[i], ys[i]).1);
+                    hits = wings.count(us, vs, b.open, min_body);
                 }
-                let Some((part, bright)) = found else {
+                let middle = wings.sample(u, v, b.open, min_body);
+                hits += u8::from(middle.is_some());
+                if hits == 0 {
                     continue;
-                };
+                }
                 let index = row * self.columns + column;
                 // Tied to the body, so characters ride along with the butterfly.
-                let own = |at: f32| (at * b.span / (self.cell.0 * 0.9)).round() as i32;
+                let own = |at: f32| nearest(at * b.span / (self.cell.0 * 0.9));
                 let key = hash(own(u), own(v), b.id);
-                if middle.is_none() || hits < 3 {
-                    if !matches!(self.ink[index], Ink::Solid { .. }) {
-                        let set: &[u8] = if hits >= 3 { &EDGE_HEAVY } else { &EDGE_LIGHT };
-                        self.ink[index] = Ink::Soft {
-                            glyph: pick(set, key),
-                            light: light * (0.2 + 0.07 * f32::from(hits)),
-                        };
-                    }
-                    continue;
+                let dim = self.dim(column, row, quiet);
+                if let Some((part, bright)) = middle.filter(|_| hits >= 3) {
+                    ink.put(
+                        index,
+                        self.solid(b, part, bright, (light, dim), (u, v, key)),
+                    );
+                } else if !ink.is_solid(index) {
+                    let set: &[u8] = if hits >= 3 { &EDGE_HEAVY } else { &EDGE_LIGHT };
+                    let light = light * (0.2 + 0.07 * f32::from(hits));
+                    ink.put(index, soft(pick(set, key), light, dim));
                 }
-                self.ink[index] = self.solid(b, part, bright, light, (u, v, key));
             }
         }
-        self.feelers(b, fade);
+        self.feelers(b, fade, quiet, ink);
     }
 
     fn solid(
@@ -529,43 +604,55 @@ impl Flock {
         b: &Butterfly,
         part: Part,
         bright: f32,
-        light: f32,
+        (light, dim): (f32, f32),
         (u, v, key): (f32, f32, f32),
     ) -> Ink {
-        let (glyph, bright, block) = match part {
+        let solid = |glyph: u8, bright: f32, block: f32| Ink {
+            glyph,
+            tone: tone(bright * light, dim),
+            block: steps(block * light, dim),
+            kind: Kind::Solid,
+        };
+        match part {
             Part::Wing => {
-                // Brightness rolls over the wings as they tilt, like on a real one.
-                let roll = self.time * 2.0 + u * 9.0 + v * 6.0 + b.open * 3.0 + b.heading * 2.0;
-                let bright = bright * (0.9 + 0.14 * roll.sin());
                 let glint = hash(
                     (key * 9973.0) as i32,
                     (self.time * 2.4 + key * 9.0) as i32,
                     7,
                 );
                 if glint < 0.006 {
-                    (RAMP[5], 1.0, 0.5)
-                } else {
+                    return solid(RAMP[5], 1.0, 0.5);
+                }
+                // Brightness rolls over the wings as they tilt, like on a real one.
+                let roll = self.time * 2.0 + u * 9.0 + v * 6.0 + b.open * 3.0 + b.heading * 2.0;
+                let shade = |sine: f32| {
+                    let bright = bright * (0.9 + 0.14 * sine);
                     let weight = bright + (key - 0.5) * 0.08;
-                    (pick(&RAMP, weight), bright, bright * bright * 0.34)
+                    solid(pick(&RAMP, weight), bright, bright * bright * 0.34)
+                };
+                // More sine is never darker, so when a little less and a little more look the same,
+                // the exact sine does too.
+                let sine = quick_sine(roll);
+                let (less, more) = (shade(sine - 0.00001), shade(sine + 0.00001));
+                if less == more {
+                    less
+                } else {
+                    shade(roll.sin())
                 }
             }
-            Part::Margin => (pick(&MARGIN, key), bright, 0.0),
-            Part::Spot => (CLUB, bright, 0.0),
-            Part::Body => (pick(&BODY, key), bright, 0.12),
-        };
-        Ink::Solid {
-            glyph,
-            light: bright * light,
-            block: block * light,
+            Part::Margin => solid(pick(&MARGIN, key), bright, 0.0),
+            Part::Spot => solid(CLUB, bright, 0.0),
+            Part::Body => solid(pick(&BODY, key), bright, 0.12),
         }
     }
 
     /// Two feelers with round tips.
-    fn feelers(&mut self, b: &Butterfly, fade: f32) {
+    fn feelers(&self, b: &Butterfly, fade: f32, quiet: &[Rect], ink: &mut Sheet) {
+        let turn = b.heading.sin_cos();
         let sway = 0.012 * (self.time * 3.0 + b.id as f32).sin();
         for side in [-1.0, 1.0] {
-            let from = to_page(b, 0.16, 0.012 * side);
-            let to = to_page(b, 0.42 + sway, (0.13 + sway) * side);
+            let from = to_page(b, turn, 0.16, 0.012 * side);
+            let to = to_page(b, turn, 0.42 + sway, (0.13 + sway) * side);
             let (dx, dy) = (to.0 - from.0, to.1 - from.1);
             let glyph = line(dx, dy);
             let steps = (dx.hypot(dy) / (self.cell.0 * 0.5)).ceil().max(1.0) as usize;
@@ -573,16 +660,16 @@ impl Flock {
             for step in 1..=steps {
                 let at = step as f32 / steps as f32;
                 let index = self.index(from.0 + dx * at, from.1 + dy * at);
-                let index = index.filter(|i| !matches!(self.ink[*i], Ink::Solid { .. }));
+                let index = index.filter(|i| last != Some(*i) && !ink.is_solid(*i));
                 if let Some(index) = index {
-                    let light = fade * 0.7;
-                    self.ink[index] = Ink::Soft { glyph, light };
+                    let dim = self.dim(index % self.columns, index / self.columns, quiet);
+                    ink.put(index, soft(glyph, fade * 0.7, dim));
                     last = Some(index);
                 }
             }
             if let Some(index) = last.filter(|_| b.span > 110.0) {
-                let light = fade;
-                self.ink[index] = Ink::Soft { glyph: CLUB, light };
+                let dim = self.dim(index % self.columns, index / self.columns, quiet);
+                ink.put(index, soft(CLUB, fade, dim));
             }
         }
     }
@@ -598,19 +685,65 @@ fn span(size: (f32, f32), depth: f32) -> f32 {
     (size.0.min(size.1) * 0.36).clamp(140.0, 330.0) * depth
 }
 
-/// A point on a butterfly, as a point on the page.
-fn to_page(b: &Butterfly, u: f32, v: f32) -> (f32, f32) {
-    let (sin, cos) = b.heading.sin_cos();
+/// A point on a butterfly, as a point on the page. Takes the sine and cosine of its heading.
+fn to_page(b: &Butterfly, (sin, cos): (f32, f32), u: f32, v: f32) -> (f32, f32) {
     (
         b.x + (u * cos - v * sin) * b.span,
         b.y + (u * sin + v * cos) * b.span,
     )
 }
 
+fn soft(glyph: u8, light: f32, dim: f32) -> Ink {
+    Ink {
+        glyph,
+        tone: tone(light, dim),
+        block: 0,
+        kind: Kind::Soft,
+    }
+}
+
+/// The tone of a character with this much light.
+fn tone(light: f32, dim: f32) -> u8 {
+    steps(light.sqrt() * light.sqrt().sqrt(), dim)
+}
+
+/// How many steps of brightness this much light is.
+fn steps(light: f32, dim: f32) -> u8 {
+    let steps = (TONES - 1) as f32;
+    nearest((light * dim * steps).clamp(0.0, steps)) as u8
+}
+
+/// The sine, less than 0.00001 off. The exact one is slow on some systems.
+fn quick_sine(at: f32) -> f32 {
+    let half_turns = nearest(at * (1.0 / PI));
+    let rest = f64::from(at) - f64::from(half_turns) * std::f64::consts::PI;
+    let rest = rest as f32;
+    let square = rest * rest;
+    // The first terms of its Taylor series.
+    let series = 1.0 / 120.0 - square * (1.0 / 5040.0 - square * (1.0 / 362_880.0));
+    let sine = rest - rest * square * (1.0 / 6.0 - square * series);
+    if half_turns % 2 == 0 { sine } else { -sine }
+}
+
+/// The same as `round` for numbers up to four million, without a slow call for most. Next to a half
+/// it still takes the call, because systems do not agree on those.
+fn nearest(at: f32) -> i32 {
+    // Numbers this large have no room for a fraction, so adding one rounds.
+    const LARGE: f32 = 12_582_912.0;
+    let sum = at + LARGE;
+    if (at - (sum - LARGE)).abs() > 0.499 {
+        return at.round() as i32;
+    }
+    sum.to_bits().cast_signed() - LARGE.to_bits().cast_signed()
+}
+
 /// How much of the brightness is left at a point: all of it far from `rect`, little inside.
 fn dimming(rect: Rect, x: f32, y: f32) -> f32 {
     let dx = (rect.x - x).max(x - rect.right()).max(0.0);
     let dy = (rect.y - y).max(y - rect.bottom()).max(0.0);
+    if dx.max(dy) >= QUIET_EDGE {
+        return 1.0;
+    }
     let t = ((dx * dx + dy * dy).sqrt() / QUIET_EDGE).min(1.0);
     QUIET + (1.0 - QUIET) * t * t * (3.0 - 2.0 * t)
 }
@@ -673,6 +806,55 @@ mod tests {
         }
         assert!(brightest(&bright) > Some(12));
         assert!(brightest(&flock.cells(&[page])) < Some(5));
+    }
+
+    /// Everything [`Flock::draw`] skips must be what looking at every point would find too.
+    #[test]
+    fn shortcuts_find_what_plain_sampling_finds() {
+        let mut flock = flock();
+        for pose in 0..8_u8 {
+            flock.resize(SIZE, if pose < 4 { CELL } else { (7.2, 8.8) });
+            flock.advance(0.1);
+            for b in &flock.butterflies {
+                let mut ink = Sheet {
+                    places: vec![Ink::default(); flock.dust.len()],
+                    drawn: vec![0; flock.dust.len()],
+                };
+                flock.draw(b, &[], &mut ink);
+                let (sin, cos) = (b.heading + 0.06 * b.phase.sin()).sin_cos();
+                let (wide, tall) = flock.cell;
+                for (index, ink) in ink.places.iter().enumerate() {
+                    let (column, row) = (index % flock.columns, index / flock.columns);
+                    let hit = |fx: f32, fy: f32| {
+                        let dx = column as f32 * wide + fx * wide - b.x;
+                        let dy = row as f32 * tall + fy * tall - b.y;
+                        let (u, v) = (dx * cos + dy * sin, dy * cos - dx * sin);
+                        let min_body = wide * 0.4 / b.span;
+                        WINGS.sample(u / b.span, v / b.span, b.open, min_body)
+                    };
+                    let corners = [(0.25, 0.28), (0.75, 0.28), (0.25, 0.72), (0.75, 0.72)];
+                    let corners = corners.iter().filter(|(x, y)| hit(*x, *y).is_some());
+                    let (hits, middle) = (corners.count(), hit(0.5, 0.5).is_some());
+                    // Glyphs from 12 on are feelers.
+                    let is_wing = ink.kind != Kind::Empty && ink.glyph < 12;
+                    let is_solid = ink.kind == Kind::Solid;
+                    assert_eq!(is_solid, middle && hits >= 2, "{column} {row} {b:?}");
+                    assert!(is_wing <= (hits > 0 || middle), "{column} {row} {b:?}");
+                    assert!(ink.kind != Kind::Empty || hits == 0 && !middle);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quick_numbers_are_as_good_as_slow_ones() {
+        for at in -32_000..32_000_i16 {
+            let at = f32::from(at) * 0.0125;
+            assert!((quick_sine(at) - at.sin()).abs() < 0.00001, "{at}");
+            for at in [at, at.next_up(), at.next_down()] {
+                assert_eq!(nearest(at), at.round() as i32, "{at}");
+            }
+        }
     }
 
     #[test]

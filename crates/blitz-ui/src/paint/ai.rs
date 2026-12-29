@@ -1,22 +1,21 @@
 //! Bolt's side panel: start view, conversation, notices, docked angled tabs, and arc flight.
 
-use femtovg::{Color, LineCap, Paint, Path, Renderer};
+use femtovg::Color;
 
-use crate::geometry::{
-    Corner, Rect, angled_tab_path, angled_tab_top_stroke, dashed_angled_tab_outline,
-};
+use crate::geometry::{Corner, Rect, angled_tab_path, dashed_angled_tab_outline, tabbed_box_path};
 use crate::icons::Icon;
 use crate::motion;
 use crate::paint::Painter;
+use crate::paint::list::{Ink, Shadow};
 use crate::scene::{
-    AiPanel, BODY_TEXT, CAPTION_TEXT, LABEL, MESSAGE_TEXT, PANEL_HEADING, PANEL_TITLE,
-    READING_LINE, READING_TEXT, Target, TextBlock,
+    AiMessageLayout, AiNoticeView, AiPanel, BODY_TEXT, CAPTION_TEXT, LABEL, MESSAGE_TEXT,
+    PANEL_HEADING, PANEL_TITLE, READING_LINE, READING_TEXT, Target, TextBlock,
 };
 use crate::state::AiStatus;
 use crate::text::TextStyle;
 use crate::theme;
 
-impl<R: Renderer> Painter<'_, R> {
+impl Painter<'_> {
     pub(crate) fn ai_panel(&mut self, panel: &AiPanel) {
         let rect = panel.rect;
         if panel.overlay {
@@ -31,11 +30,10 @@ impl<R: Renderer> Painter<'_, R> {
         } else {
             (1.0 - progress) * 16.0
         };
-        self.canvas.save();
-        self.canvas
-            .intersect_scissor(rect.x, rect.y, rect.w, rect.h);
-        self.canvas.set_global_alpha(progress);
-        self.canvas.translate(shift, 0.0);
+        self.list.save();
+        self.list.clip(rect);
+        self.list.set_alpha(progress);
+        self.list.translate(shift, 0.0);
 
         // Header (60 px). Bolt's name makes room for the chat's.
         let lift = if panel.chat_title.is_some() { 9.0 } else { 0.0 };
@@ -80,7 +78,7 @@ impl<R: Renderer> Painter<'_, R> {
         if let Some(form) = &panel.connect {
             self.connect_form(form);
             self.butterfly(panel, false);
-            self.canvas.restore();
+            self.list.restore();
             return;
         }
         if let Some(list) = &panel.chats {
@@ -97,10 +95,10 @@ impl<R: Renderer> Painter<'_, R> {
         self.approval_card(panel);
         self.ai_message_box(panel);
         self.butterfly(panel, false);
-        self.canvas.restore();
+        self.list.restore();
     }
 
-    /// Draw wrapped lines `line_height` apart.
+    /// Draw wrapped lines `line_height` apart. Those that can't be seen are not even shaped.
     pub(crate) fn text_block(
         &mut self,
         block: &TextBlock,
@@ -108,10 +106,18 @@ impl<R: Renderer> Painter<'_, R> {
         color: Color,
         line_height: f32,
     ) {
-        for (row, line) in block.lines.iter().enumerate() {
+        for (row, line) in block.text.lines().enumerate() {
             let top = block.top + row as f32 * line_height;
-            self.text(line, style, color, block.x, top);
+            if self.sees_rows(top - line_height, top + 2.0 * line_height) {
+                self.text(line, style, color, block.x, top);
+            }
         }
+    }
+
+    /// Whether the window shows anything between the heights `top` and `bottom`.
+    fn sees_rows(&self, top: f32, bottom: f32) -> bool {
+        self.list
+            .shows(Rect::new(0.0, top, self.scene.size.0, bottom - top))
     }
 
     fn ai_start(&mut self, panel: &AiPanel) {
@@ -205,8 +211,8 @@ impl<R: Renderer> Painter<'_, R> {
                         theme::SURFACE_PANEL
                     };
                     let scale = self.press_scale(target);
-                    self.canvas.save();
-                    self.canvas.set_global_alpha(stagger);
+                    self.list.save();
+                    self.list.set_alpha(stagger);
                     self.scaled(visual.center(), scale, |p| {
                         p.card(visual, theme::RADIUS_ROW, fill, theme::STROKE_PANEL, 1.0);
                         p.text_centered(
@@ -217,7 +223,7 @@ impl<R: Renderer> Painter<'_, R> {
                             visual.y + 10.0,
                         );
                     });
-                    self.canvas.restore();
+                    self.list.restore();
                 }
             }
         }
@@ -225,297 +231,189 @@ impl<R: Renderer> Painter<'_, R> {
 
     fn ai_conversation(&mut self, panel: &AiPanel) {
         let area = panel.conversation;
-        self.canvas.save();
-        self.canvas
-            .intersect_scissor(area.x, area.y, area.w, area.h);
-
-        let messages = self.ui.state.conversation.clone();
+        self.list.save();
+        self.list.clip(area);
         self.tasks(panel);
-        let mut y = area.y;
-
-        for (index, message) in messages.iter().enumerate() {
-            let layout = panel.message_layouts.get(index);
-            y = layout.map_or(y, |l| l.top);
+        for (index, message) in panel.message_layouts.iter().enumerate() {
+            if !self.sees_rows(message.top - READING_LINE, message.bottom + READING_LINE) {
+                continue;
+            }
             if message.from_user {
-                let lines = self.ui.text.wrap(&message.text, MESSAGE_TEXT, 256.0);
-                let mut widest = 0.0_f32;
-                for line in &lines {
-                    widest = widest.max(
-                        self.ui
-                            .text
-                            .width(message.text[line.clone()].trim_end(), MESSAGE_TEXT),
-                    );
-                }
-                let bubble_w = widest + 28.0;
-                let bubble_h = lines.len() as f32 * READING_LINE + 20.0;
-                let bubble = Rect::new(area.right() - bubble_w, y, bubble_w, bubble_h);
-                self.shape(
-                    bubble,
-                    theme::RADIUS_BUBBLE,
-                    Corner::Round,
-                    theme::SURFACE_CONTROL,
-                );
-                for (row, line) in lines.iter().enumerate() {
-                    self.text(
-                        message.text[line.clone()].trim_end(),
-                        MESSAGE_TEXT,
-                        theme::TEXT_PRIMARY,
-                        bubble.x + 14.0,
-                        bubble.y + 10.0 + row as f32 * READING_LINE,
-                    );
-                }
-                if !message.attachments.is_empty() {
-                    let names = format!("With {}", message.attachments.join(", "));
-                    let names = self.ui.text.fit(&names, CAPTION_TEXT, area.w - 24.0);
-                    let left = area.right() - self.ui.text.width(&names, CAPTION_TEXT);
-                    let top = bubble.bottom() + 6.0;
-                    self.text(&names, CAPTION_TEXT, theme::TEXT_SECONDARY, left, top);
-                }
-                y += bubble_h + 16.0;
+                self.ai_bubble(message, area);
             } else {
-                let lines = self.ui.text.wrap(&message.text, MESSAGE_TEXT, area.w);
-                for (row, line) in lines.iter().enumerate() {
-                    self.text(
-                        message.text[line.clone()].trim_end(),
-                        MESSAGE_TEXT,
-                        theme::TEXT_PRIMARY,
-                        area.x,
-                        y + row as f32 * READING_LINE,
-                    );
-                }
-                y += lines.len() as f32 * READING_LINE + 16.0;
-
-                if let Some(quote_view) = layout.and_then(|l| l.quote.as_ref()) {
-                    let qlines = self
-                        .ui
-                        .text
-                        .wrap(&quote_view.quote, READING_TEXT, area.w - 32.0);
-                    let card = quote_view.rect;
-                    let hovered =
-                        quote_view.tab_id.is_some() && self.hovered(Target::AiQuote(index));
-                    let fill = if hovered {
-                        theme::SURFACE_TOOLBAR
-                    } else {
-                        theme::SURFACE_PANEL
-                    };
-                    self.card(card, theme::RADIUS_CARD, fill, theme::STROKE_ADDRESS, 1.0);
-                    for (row, line) in qlines.iter().enumerate() {
-                        self.text(
-                            quote_view.quote[line.clone()].trim_end(),
-                            READING_TEXT,
-                            theme::TEXT_PRIMARY,
-                            card.x + 16.0,
-                            card.y + 14.0 + row as f32 * READING_LINE,
-                        );
-                    }
-                    let src_y = card.y + 14.0 + qlines.len() as f32 * READING_LINE + 10.0;
-                    self.site_icon(quote_view.icon, card.x + 16.0, src_y);
-                    self.text(
-                        &quote_view.tab_title,
-                        LABEL,
-                        theme::TEXT_SECONDARY,
-                        card.x + 40.0,
-                        src_y,
-                    );
-                    y = card.bottom() + 16.0;
-                }
-
-                if let Some(follow) = &message.follow_up {
-                    let flines = self.ui.text.wrap(follow, MESSAGE_TEXT, area.w);
-                    for (row, line) in flines.iter().enumerate() {
-                        self.text(
-                            follow[line.clone()].trim_end(),
-                            MESSAGE_TEXT,
-                            theme::TEXT_PRIMARY,
-                            area.x,
-                            y + row as f32 * READING_LINE,
-                        );
-                    }
-                    y += flines.len() as f32 * READING_LINE + 16.0;
-                }
-
-                if message.show_actions {
-                    self.text(
-                        if message.quote.is_some() {
-                            "AI can get things wrong. Check the page."
-                        } else {
-                            "AI can get things wrong."
-                        },
-                        CAPTION_TEXT,
-                        theme::TEXT_MUTED,
-                        area.x,
-                        y,
-                    );
-                    let copy_rect = layout
-                        .and_then(|l| l.copy_rect)
-                        .unwrap_or_else(|| Rect::new(area.x - 12.0, y + 18.0, 84.0, 44.0));
-                    let copied = self
-                        .ui
-                        .copied_until
-                        .is_some_and(|(i, until)| i == index && self.now < until);
-                    let copy_label = if copied { "Copied" } else { "Copy" };
-                    let copy_icon = if copied { Icon::CheckSmall } else { Icon::Copy };
-                    if self.hovered(Target::AiCopy(index)) {
-                        self.shape(
-                            copy_rect,
-                            theme::RADIUS_ROW,
-                            Corner::Round,
-                            theme::SURFACE_TOOLBAR,
-                        );
-                    }
-                    self.icon(
-                        copy_icon,
-                        Rect::new(copy_rect.x + 12.0, copy_rect.y + 14.0, 16.0, 16.0),
-                        Some(theme::TEXT_SECONDARY),
-                    );
-                    self.text(
-                        copy_label,
-                        LABEL,
-                        theme::TEXT_SECONDARY,
-                        copy_rect.x + 36.0,
-                        copy_rect.y + 14.0,
-                    );
-
-                    y = copy_rect.y + 52.0;
-                    let Some(retry_rect) = layout.and_then(|l| l.retry_rect) else {
-                        continue;
-                    };
-                    if self.hovered(Target::AiRetry(index)) {
-                        self.shape(
-                            retry_rect,
-                            theme::RADIUS_ROW,
-                            Corner::Round,
-                            theme::SURFACE_TOOLBAR,
-                        );
-                    }
-                    self.icon(
-                        Icon::Retry,
-                        Rect::new(retry_rect.x + 12.0, retry_rect.y + 14.0, 16.0, 16.0),
-                        Some(theme::TEXT_SECONDARY),
-                    );
-                    self.text(
-                        "Try again",
-                        LABEL,
-                        theme::TEXT_SECONDARY,
-                        retry_rect.x + 36.0,
-                        retry_rect.y + 14.0,
-                    );
-                }
+                self.ai_answer(index, message, area);
             }
         }
+        if let Some(top) = panel.status_y {
+            self.ai_status(panel, top);
+        }
+        for (index, notice) in panel.notice_views.iter().enumerate() {
+            self.ai_notice(index, notice);
+        }
+        self.list.restore();
+    }
 
-        // Status line (`Reading`, `Writing`, `Stopped`).
-        let status_y = panel.status_y.unwrap_or(y);
-        match panel.status {
-            AiStatus::Idle => {}
+    /// Something the person wrote, in a bubble as wide as its longest line.
+    fn ai_bubble(&mut self, message: &AiMessageLayout, area: Rect) {
+        let text = &message.text;
+        let widest = text.text.lines().fold(0.0_f32, |widest, line| {
+            widest.max(self.ui.text.width(line, MESSAGE_TEXT))
+        });
+        let w = widest + 28.0;
+        let h = text.text.ranges.len() as f32 * READING_LINE + 20.0;
+        let bubble = Rect::new(area.right() - w, message.top, w, h);
+        self.shape(
+            bubble,
+            theme::RADIUS_BUBBLE,
+            Corner::Round,
+            theme::SURFACE_CONTROL,
+        );
+        let text = TextBlock {
+            x: bubble.x + 14.0,
+            ..text.clone()
+        };
+        self.text_block(&text, MESSAGE_TEXT, theme::TEXT_PRIMARY, READING_LINE);
+        if let Some(names) = &message.files {
+            let left = area.right() - self.ui.text.width(names, CAPTION_TEXT);
+            let top = bubble.bottom() + 6.0;
+            self.text(names, CAPTION_TEXT, theme::TEXT_SECONDARY, left, top);
+        }
+    }
+
+    fn ai_answer(&mut self, index: usize, message: &AiMessageLayout, area: Rect) {
+        let color = theme::TEXT_PRIMARY;
+        self.text_block(&message.text, MESSAGE_TEXT, color, READING_LINE);
+        if let Some(quote) = &message.quote {
+            let card = quote.rect;
+            let hovered = quote.tab_id.is_some() && self.hovered(Target::AiQuote(index));
+            let fill = if hovered {
+                theme::SURFACE_TOOLBAR
+            } else {
+                theme::SURFACE_PANEL
+            };
+            self.card(card, theme::RADIUS_CARD, fill, theme::STROKE_ADDRESS, 1.0);
+            self.text_block(&quote.quote, READING_TEXT, color, READING_LINE);
+            let rows = quote.quote.text.ranges.len() as f32;
+            let top = card.y + 14.0 + rows * READING_LINE + 10.0;
+            self.site_icon(quote.icon, card.x + 16.0, top);
+            let left = card.x + 40.0;
+            self.text(&quote.tab_title, LABEL, theme::TEXT_SECONDARY, left, top);
+        }
+        if let Some(follow) = &message.follow_up {
+            self.text_block(follow, MESSAGE_TEXT, color, READING_LINE);
+        }
+        if let Some((reminder, top)) = message.reminder {
+            self.text(reminder, CAPTION_TEXT, theme::TEXT_MUTED, area.x, top);
+        }
+        if let Some(rect) = message.copy_rect {
+            let copied = self
+                .ui
+                .copied_until
+                .is_some_and(|(i, until)| i == index && self.now < until);
+            let (icon, label) = if copied {
+                (Icon::CheckSmall, "Copied")
+            } else {
+                (Icon::Copy, "Copy")
+            };
+            self.answer_button(Target::AiCopy(index), rect, icon, label);
+        }
+        if let Some(rect) = message.retry_rect {
+            self.answer_button(Target::AiRetry(index), rect, Icon::Retry, "Try again");
+        }
+    }
+
+    /// A button under an answer.
+    fn answer_button(&mut self, target: Target, rect: Rect, icon: Icon, label: &str) {
+        if self.hovered(target) {
+            self.shape(
+                rect,
+                theme::RADIUS_ROW,
+                Corner::Round,
+                theme::SURFACE_TOOLBAR,
+            );
+        }
+        let color = theme::TEXT_SECONDARY;
+        self.icon(icon, rect.child(12.0, 14.0, 16.0, 16.0), Some(color));
+        self.text(label, LABEL, color, rect.x + 36.0, rect.y + 14.0);
+    }
+
+    /// Status line (`Reading`, `Writing`, `Stopped`).
+    fn ai_status(&mut self, panel: &AiPanel, top: f32) {
+        let area = panel.conversation;
+        let mut left = area.x;
+        let label = match panel.status {
+            AiStatus::Idle => return,
             AiStatus::Reading => {
                 let angle = self.spinner_angle();
                 self.icon_rotated(
                     Icon::Loading,
-                    Rect::new(area.x, status_y + 4.0, 16.0, 16.0),
+                    Rect::new(area.x, top + 4.0, 16.0, 16.0),
                     angle,
                     Some(theme::TEXT_SECONDARY),
                 );
-                let label = match self.ui.state.shared_tabs.len() {
-                    1 => self.model.tab(self.ui.state.shared_tabs[0]).map_or_else(
+                left += 26.0;
+                match self.ui.state.shared_tabs.as_slice() {
+                    [tab] => self.model.tab(*tab).map_or_else(
                         || "Reading 1 tab".to_string(),
-                        |t| format!("Reading {}", crate::model::tab_title(t)),
+                        |tab| format!("Reading {}", crate::model::tab_title(tab)),
                     ),
-                    n => format!("Reading {n} tabs"),
-                };
-                self.text(
-                    &label,
-                    READING_TEXT,
-                    theme::TEXT_SECONDARY,
-                    area.x + 26.0,
-                    status_y + 2.0,
-                );
+                    tabs => format!("Reading {} tabs", tabs.len()),
+                }
             }
             AiStatus::Waiting | AiStatus::Writing => {
                 self.butterfly(panel, true);
-                let beside = panel
-                    .butterfly
-                    .map_or(area.x, |b| 2.0 * b.cx - area.x + 12.0);
-                self.text(
-                    if panel.status == AiStatus::Waiting {
-                        "Thinking"
-                    } else {
-                        "Writing an answer"
-                    },
-                    READING_TEXT,
-                    theme::TEXT_SECONDARY,
-                    beside,
-                    status_y + 2.0,
-                );
-            }
-            AiStatus::Stopped => {
-                self.text(
-                    "You stopped this answer",
-                    READING_TEXT,
-                    theme::TEXT_SECONDARY,
-                    area.x,
-                    status_y + 2.0,
-                );
-            }
-        }
-
-        // Notice cards (`Tab closed`, `Signed out`, `Connection lost`).
-        for (notice_idx, notice) in panel.notice_views.iter().enumerate() {
-            let body_lines = self.ui.text.wrap(&notice.body, READING_TEXT, area.w - 32.0);
-            let card = notice.rect;
-            self.card(
-                card,
-                theme::RADIUS_CARD,
-                theme::SURFACE_PANEL,
-                theme::STROKE_ADDRESS,
-                1.0,
-            );
-            self.text(
-                &notice.title,
-                BODY_TEXT,
-                theme::TEXT_PRIMARY,
-                card.x + 16.0,
-                card.y + 14.0,
-            );
-            for (row, line) in body_lines.iter().enumerate() {
-                self.text(
-                    notice.body[line.clone()].trim_end(),
-                    READING_TEXT,
-                    theme::TEXT_SECONDARY,
-                    card.x + 16.0,
-                    card.y + 38.0 + row as f32 * READING_LINE,
-                );
-            }
-            for (action_idx, (action_rect, action_label)) in notice.actions.iter().enumerate() {
-                let hovered = self.hovered(Target::AiNoticeAction(notice_idx, action_idx));
-                let ax = action_rect.x + 6.0;
-                let ay = action_rect.y + 12.0;
-                let color = if hovered {
-                    theme::TEXT_PRIMARY
+                if let Some(butterfly) = panel.butterfly {
+                    left = 2.0 * butterfly.cx - area.x + 12.0;
+                }
+                if panel.status == AiStatus::Waiting {
+                    "Thinking".to_string()
                 } else {
-                    theme::ACCENT_MAIN
-                };
-                let aw = self.text(action_label, LABEL, color, ax, ay);
-                self.line([(ax, ay + 16.0), (ax + aw, ay + 16.0)], 1.0, color);
+                    "Writing an answer".to_string()
+                }
             }
-        }
+            AiStatus::Stopped => "You stopped this answer".to_string(),
+        };
+        self.text(&label, READING_TEXT, theme::TEXT_SECONDARY, left, top + 2.0);
+    }
 
-        self.canvas.restore();
+    /// Notice card (`Tab closed`, `Signed out`, `Connection lost`).
+    fn ai_notice(&mut self, index: usize, notice: &AiNoticeView) {
+        let card = notice.rect;
+        self.card(
+            card,
+            theme::RADIUS_CARD,
+            theme::SURFACE_PANEL,
+            theme::STROKE_ADDRESS,
+            1.0,
+        );
+        let (left, top) = (card.x + 16.0, card.y + 14.0);
+        self.text(&notice.title, BODY_TEXT, theme::TEXT_PRIMARY, left, top);
+        let color = theme::TEXT_SECONDARY;
+        self.text_block(&notice.body, READING_TEXT, color, READING_LINE);
+        for (action, (rect, label)) in notice.actions.iter().enumerate() {
+            let color = if self.hovered(Target::AiNoticeAction(index, action)) {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::ACCENT_MAIN
+            };
+            let (left, top) = (rect.x + 6.0, rect.y + 12.0);
+            let w = self.text(label, LABEL, color, left, top);
+            self.line([(left, top + 16.0), (left + w, top + 16.0)], 1.0, color);
+        }
     }
 
     fn ai_docked_tabs(&mut self, panel: &AiPanel) {
-        let focused = self.ui.editing() == Some(Target::Prompt);
+        if let Some(tab) = panel.joined_tab() {
+            let path = tabbed_box_path(panel.composer, tab, theme::RADIUS_COMPOSER);
+            self.list.path(path, Ink::Fill(theme::SURFACE_TOOLBAR));
+        }
         for (index, docked) in panel.docked_tabs.iter().enumerate() {
-            let tab_rect = Rect::new(docked.rect.x, docked.rect.y + 3.0, docked.rect.w, 41.0);
+            let tab_rect = docked.shape();
             if docked.tab_id.is_none() && !docked.overflow {
                 // Empty "No tabs picked" dashed angled slot.
                 let dashed = dashed_angled_tab_outline(tab_rect, 4.0, 4.0);
-                self.canvas.stroke_path(
-                    &dashed,
-                    &Paint::color(theme::STROKE_PANEL)
-                        .with_line_width(1.0)
-                        .with_line_cap(LineCap::Round),
-                );
+                self.list
+                    .path(dashed, Ink::line(theme::STROKE_PANEL, 1.0).round_ends());
                 self.text_centered(
                     &docked.label,
                     LABEL,
@@ -526,15 +424,9 @@ impl<R: Renderer> Painter<'_, R> {
                 continue;
             }
 
-            let path = angled_tab_path(tab_rect);
-            self.canvas
-                .fill_path(&path, &Paint::color(theme::SURFACE_TOOLBAR));
-            if focused && index == 0 {
-                let stroke = angled_tab_top_stroke(tab_rect);
-                self.canvas.stroke_path(
-                    &stroke,
-                    &Paint::color(theme::ACCENT_MAIN).with_line_width(1.5),
-                );
+            if index > 0 {
+                let path = angled_tab_path(tab_rect);
+                self.list.path(path, Ink::Fill(theme::SURFACE_TOOLBAR));
             }
 
             if docked.overflow {
@@ -621,21 +513,13 @@ impl<R: Renderer> Painter<'_, R> {
         let h = 36.0;
         let chip = Rect::centered(cx, cy, w, h);
         self.scaled((cx, cy), scale, |p| {
-            let mut shadow = Path::new();
-            shadow.rect(chip.x - 24.0, chip.y - 24.0, chip.w + 48.0, chip.h + 54.0);
-            p.canvas.fill_path(
-                &shadow,
-                &Paint::box_gradient(
-                    chip.x,
-                    chip.y + 8.0,
-                    chip.w,
-                    chip.h,
-                    12.0,
-                    22.0,
-                    Color::rgbaf(0.0, 0.0, 0.0, shadow_alpha),
-                    Color::rgbaf(0.0, 0.0, 0.0, 0.0),
-                ),
-            );
+            p.list.shadow(Shadow {
+                from: chip.child(0.0, 8.0, chip.w, chip.h),
+                area: chip.child(-24.0, -24.0, chip.w + 48.0, chip.h + 54.0),
+                radius: 12.0,
+                feather: 22.0,
+                color: Color::rgbaf(0.0, 0.0, 0.0, shadow_alpha),
+            });
             p.card(
                 chip,
                 theme::RADIUS_ROW,

@@ -1,4 +1,4 @@
-//! What Blitz's butterflies look like, on the new tab page and beside Bolt.
+//! What Blitz's butterflies look like, on the new tab page, beside Bolt, and on error pages.
 //!
 //! Adapted from [ascii-animals](https://github.com/DesignerStephen1/ascii-animals) by Stephen Zhang
 //! and drewdi. MIT licensed, see `licenses/ascii-animals-MIT.txt`.
@@ -8,6 +8,7 @@
 //! before it is tested against the outline. That one division is the flap.
 
 use std::f32::consts::PI;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 /// Characters the butterflies are made of. Glyphs are indices into this.
@@ -76,6 +77,9 @@ impl Wing {
     }
 }
 
+/// Half the body's width where it is widest.
+const BODY_MOST: f32 = 0.034;
+
 /// Half the body's width at `u`: round head, chest, and a tapering tail.
 fn body_half_width(u: f32) -> f32 {
     if !(-0.32..=0.17).contains(&u) {
@@ -86,6 +90,15 @@ fn body_half_width(u: f32) -> f32 {
         0.034
     } else {
         0.03 * (1.0 - 0.6 * ((-0.04 - u) / 0.28))
+    }
+}
+
+/// Whether a point is on the body, which is at least `min_body` wide to each side.
+fn on_body(u: f32, side: f32, min_body: f32) -> bool {
+    // Most points are too far out for any part of the body.
+    side <= BODY_MOST.max(min_body) && {
+        let body = body_half_width(u);
+        body > 0.0 && side <= body.max(min_body)
     }
 }
 
@@ -132,32 +145,206 @@ const MAP_V: f32 = 0.64;
 /// An open wing, worked out once. Its shape takes slow maths, and every frame needs it at tens of
 /// thousands of points.
 #[derive(Debug)]
-pub(crate) struct WingMap(Vec<Option<(Part, f32)>>);
+pub(crate) struct WingMap {
+    points: Vec<Option<(Part, f32)>>,
+    /// The first point of the wing for every step along the map, and the end of its last.
+    start: [u8; MAP.0],
+    end: [u8; MAP.0],
+    /// Where the part without gaps starts that goes on to the end.
+    whole: [u8; MAP.0],
+}
+
+/// Points along the map for each unit of `u`.
+const STEPS: f32 = MAP.0 as f32 / (MAP_U.1 - MAP_U.0);
+/// Parts of a point. Walking over the map in whole numbers of these is faster than in fractions.
+const PARTS: f32 = 65_536.0;
+
+/// How much of a small area a butterfly covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cover {
+    None,
+    /// Maybe a part of it.
+    Some,
+    All,
+}
+
+/// Where a butterfly is, to tell what a character has without looking at each of its points. For
+/// every step along the map, and in points across, with the steps nearby taken into account.
+#[derive(Debug)]
+pub(crate) struct Outline {
+    /// Where the wing can start, and where it or the body can end.
+    start: [u8; MAP.0],
+    end: [i32; MAP.0],
+    /// The part that is sure to have no gaps.
+    whole: [u8; MAP.0],
+    whole_end: [u8; MAP.0],
+    /// Where the body can end.
+    body: i32,
+    /// Points across for each unit of `v`.
+    scale: f32,
+    /// How far across to look around a point, in parts.
+    slack: i32,
+    /// The least and the most `u` can be, and the most `v`.
+    reach: (f32, f32, f32),
+}
+
+impl Outline {
+    /// The characters of a row that may have something. Column 0 is at `start`, and every column is
+    /// `step` further.
+    pub(crate) fn row(
+        &self,
+        start: (f32, f32),
+        step: (f32, f32),
+        columns: &Range<usize>,
+    ) -> impl Iterator<Item = (usize, Cover)> {
+        let within = |start: f32, step: f32, low: f32, high: f32| {
+            if step.abs() < 0.0001 {
+                return (0.0, f32::MAX);
+            }
+            let (a, b) = ((low - start) / step, (high - start) / step);
+            (a.min(b), a.max(b))
+        };
+        let along = within(start.0, step.0, self.reach.0, self.reach.1);
+        let across = within(start.1, step.1, -self.reach.2, self.reach.2);
+        // One more on both sides, for rounding.
+        let from = columns.start.max((along.0.max(across.0) - 1.0) as usize);
+        let to = columns.end.min((along.1.min(across.1) + 2.0) as usize);
+
+        let parts = |u: f32, v: f32| ((u * STEPS * PARTS) as i32, (v * self.scale * PARTS) as i32);
+        let step_parts = parts(step.0, step.1);
+        let mut at = parts(
+            start.0 + from as f32 * step.0 - MAP_U.0,
+            start.1 + from as f32 * step.1,
+        );
+        let covers = (from..to).map(move |column| {
+            let cover = self.cover(at);
+            at = (at.0 + step_parts.0, at.1 + step_parts.1);
+            (column, cover)
+        });
+        covers.filter(|(_, cover)| *cover != Cover::None)
+    }
+
+    fn cover(&self, (along, across): (i32, i32)) -> Cover {
+        let at = (along.max(0) as usize >> 16).min(MAP.0 - 1);
+        let near = (across.abs() - self.slack) >> 16;
+        if near >= self.end[at] {
+            return Cover::None;
+        }
+        let far = (across.abs() + self.slack) >> 16;
+        if near >= i32::from(self.whole[at]) && far < i32::from(self.whole_end[at]) {
+            Cover::All
+        } else if far >= i32::from(self.start[at]) || near < self.body {
+            Cover::Some
+        } else {
+            Cover::None
+        }
+    }
+}
+
+/// Every value replaced by the best of those at most `around` away.
+fn spread(line: &[u8; MAP.0], around: usize, best: impl Fn(u8, u8) -> u8) -> [u8; MAP.0] {
+    let mut spread = *line;
+    for step in 1..=around.min(MAP.0) {
+        let take = |(to, from): (&mut u8, &u8)| *to = best(*to, *from);
+        spread[step..].iter_mut().zip(line).for_each(take);
+        spread.iter_mut().zip(&line[step..]).for_each(take);
+    }
+    spread
+}
+
+/// Where `u` is in the map.
+fn steps_along(u: f32) -> f32 {
+    (u - MAP_U.0) / (MAP_U.1 - MAP_U.0) * MAP.0 as f32
+}
+
+/// Where a point this far to the side is in the map.
+fn steps_across(side: f32, open: f32) -> f32 {
+    side / open / MAP_V * MAP.1 as f32
+}
 
 /// The wing all butterflies share.
 pub(crate) static WINGS: LazyLock<WingMap> = LazyLock::new(WingMap::new);
+
+/// Work out the wings on another thread. The first frame with butterflies then need not wait.
+pub fn warm_up() {
+    let thread = std::thread::Builder::new().name("butterflies".into());
+    // Without a thread, the first frame does it.
+    let _ = thread.spawn(|| LazyLock::force(&WINGS));
+}
 
 impl WingMap {
     fn new() -> Self {
         let along = |i: usize| (i as f32 + 0.5) / MAP.0 as f32 * (MAP_U.1 - MAP_U.0) + MAP_U.0;
         let across = |i: usize| (i as f32 + 0.5) / MAP.1 as f32 * MAP_V;
         let points = (0..MAP.0).flat_map(|u| (0..MAP.1).map(move |v| (u, v)));
-        Self(points.map(|(u, v)| wing(along(u), across(v))).collect())
+        let points: Vec<_> = points.map(|(u, v)| wing(along(u), across(v))).collect();
+        let line = |u: usize| &points[u * MAP.1..][..MAP.1];
+        let first = |u| line(u).iter().position(Option::is_some);
+        let last = |u| line(u).iter().rposition(Option::is_some);
+        let end = std::array::from_fn(|u| last(u).map_or(0, |v| v + 1) as u8);
+        let last_gap = |u| {
+            let wing = &line(u)[..usize::from(end[u])];
+            wing.iter().rposition(Option::is_none)
+        };
+        Self {
+            start: std::array::from_fn(|u| first(u).unwrap_or(MAP.1) as u8),
+            end,
+            whole: std::array::from_fn(|u| last_gap(u).map_or(0, |v| v + 1) as u8),
+            points,
+        }
+    }
+
+    /// The outline of a butterfly, for characters that reach `slack` along and across from their
+    /// middle.
+    pub(crate) fn outline(&self, open: f32, min_body: f32, slack: (f32, f32)) -> Outline {
+        let scale = MAP.1 as f32 / MAP_V / open;
+        // A tenth of a point more, for rounding.
+        let around = (slack.0 * STEPS + 0.1) as usize + 1;
+        let mut end = spread(&self.end, around, u8::max).map(i32::from);
+        let body = (min_body.max(BODY_MOST) * scale + 1.0) as i32;
+        let (tail, head) = (steps_along(-0.32) as usize, steps_along(0.17) as usize);
+        for end in &mut end[tail.saturating_sub(around)..=(head + around).min(MAP.0 - 1)] {
+            *end = body.max(*end);
+        }
+        let widest = end.iter().copied().fold(0, i32::max) as f32 / scale;
+        Outline {
+            start: spread(&self.start, around, u8::min),
+            end,
+            whole: spread(&self.whole, around, u8::max),
+            whole_end: spread(&self.end, around, u8::min),
+            body,
+            scale,
+            slack: ((slack.1 * scale + 0.1) * PARTS) as i32,
+            reach: (MAP_U.0 - slack.0, MAP_U.1 + slack.0, widest + slack.1),
+        }
     }
 
     /// What a butterfly with wings this `open` has at a point.
     pub(crate) fn sample(&self, u: f32, v: f32, open: f32, min_body: f32) -> Option<(Part, f32)> {
         let side = v.abs();
-        let body = body_half_width(u);
-        if body > 0.0 && side <= body.max(min_body) {
+        if on_body(u, side, min_body) {
             return Some((Part::Body, 0.85));
         }
-        let along = (u - MAP_U.0) / (MAP_U.1 - MAP_U.0) * MAP.0 as f32;
-        let across = side / open / MAP_V * MAP.1 as f32;
-        if along < 0.0 || along >= MAP.0 as f32 || across >= MAP.1 as f32 {
-            return None;
-        }
-        self.0[along as usize * MAP.1 + across as usize]
+        self.points[Self::index(steps_along(u), steps_across(side, open))]
+    }
+
+    /// At how many of four points [`Self::sample`] finds something. Has no jump for each of them,
+    /// because at an edge those are hard to predict.
+    pub(crate) fn count(&self, u: [f32; 4], v: [f32; 4], open: f32, min_body: f32) -> u8 {
+        let side = v.map(f32::abs);
+        let along = u.map(steps_along);
+        let across = side.map(|side| steps_across(side, open));
+        let hit = |i: usize| {
+            let at = Self::index(along[i], across[i]);
+            self.points[at].is_some() | on_body(u[i], side[i], min_body)
+        };
+        (0..4).map(|i| u8::from(hit(i))).sum()
+    }
+
+    /// Outside the map this is a point on its rim, where there is nothing.
+    fn index(along: f32, across: f32) -> usize {
+        let along = usize::from(along as u16).min(MAP.0 - 1);
+        along * MAP.1 + usize::from(across as u16).min(MAP.1 - 1)
     }
 }
 
@@ -172,7 +359,7 @@ pub(crate) fn hash(x: i32, y: i32, z: i32) -> f32 {
 
 /// Take one of `set` for a number in `0.0..1.0`.
 pub(crate) fn pick(set: &[u8], at: f32) -> u8 {
-    let index = (at.clamp(0.0, 1.0) * set.len() as f32) as usize;
+    let index = usize::from((at.clamp(0.0, 1.0) * set.len() as f32) as u8);
     set[index.min(set.len() - 1)]
 }
 
@@ -287,6 +474,45 @@ fn feelers(marks: &mut Vec<Mark>, columns: usize, rows: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rim_of_the_map_is_empty() {
+        for (at, point) in WINGS.points.iter().enumerate() {
+            let (along, across) = (at / MAP.1, at % MAP.1);
+            let on_rim = along == 0 || along == MAP.0 - 1 || across == MAP.1 - 1;
+            assert!(!on_rim || point.is_none());
+        }
+    }
+
+    #[test]
+    fn a_full_or_empty_area_is_so_at_every_point() {
+        let slack = (0.012, 0.009);
+        for open in [0.14, 0.4, 0.75, 1.0] {
+            let outline = WINGS.outline(open, 0.02, slack);
+            let mut covers = vec![Cover::None; 200 * 201];
+            for row in 0..201_u16 {
+                let start = (-0.7, f32::from(row) * 0.007 - 0.7);
+                let covers = &mut covers[usize::from(row) * 200..];
+                outline
+                    .row(start, (0.007, 0.0), &(0..200))
+                    .for_each(|(column, cover)| covers[column] = cover);
+            }
+            for (index, cover) in covers.iter().enumerate() {
+                let (u, v) = ((index % 200) as f32, (index / 200) as f32);
+                let hit = |along: f32, across: f32| {
+                    let (u, v) = (u * 0.007 - 0.7 + along, v * 0.007 - 0.7 + across);
+                    WINGS.sample(u, v, open, 0.02).is_some()
+                };
+                let places = (0..25_u8).map(|i| (f32::from(i % 5) / 2.0, f32::from(i / 5) / 2.0));
+                let mut hits = places.map(|(u, v)| hit((u - 1.0) * slack.0, (v - 1.0) * slack.1));
+                match cover {
+                    Cover::None => assert!(!hits.any(|hit| hit), "{index} {open}"),
+                    Cover::Some => {}
+                    Cover::All => assert!(hits.all(|hit| hit), "{index} {open}"),
+                }
+            }
+        }
+    }
 
     #[test]
     fn folded_wings_are_narrower() {

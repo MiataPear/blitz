@@ -158,7 +158,7 @@ impl Capture {
         let tab = match self.scene.as_str() {
             "typing-address" | "address" => 2,
             "page" | "bookmarked" | "right-page" | "page-error" | "ai-one-tab" | "ai-two-tabs"
-            | "ai-reading" | "ai-answer" | "ai-error" => 1,
+            | "ai-typing" | "ai-reading" | "ai-answer" | "ai-error" => 1,
             _ if self.works_on_expenses() => backend.model.tabs.len() - 1,
             _ => 0,
         };
@@ -243,9 +243,13 @@ impl Capture {
 
     /// Write the frame just rendered. Returns `None` when only `--demo` was asked for.
     #[cfg(not(feature = "servo-backend"))]
-    pub fn save(&self, canvas: &mut Canvas<OpenGl>) -> Option<Result<(), Box<dyn Error>>> {
+    pub fn save(
+        &self,
+        canvas: &mut Canvas<OpenGl>,
+        size: (u32, u32),
+    ) -> Option<Result<(), Box<dyn Error>>> {
         let file = self.file.as_ref()?;
-        Some(write_png(canvas, file))
+        Some(write_png(canvas, size, file))
     }
 
     /// Write raw composited RGB pixels from the window framebuffer.
@@ -258,6 +262,12 @@ impl Capture {
     ) -> Option<Result<(), Box<dyn Error>>> {
         let file = self.file.as_ref()?;
         Some(write_rgb_png(width, height, pixels, file))
+    }
+
+    /// Whether this ends with a picture, instead of being for people to try.
+    #[must_use]
+    pub const fn saves_a_picture(&self) -> bool {
+        self.file.is_some()
     }
 
     /// Returns `true` when running a static one-frame Figma `--capture` without a live `--url`.
@@ -369,6 +379,12 @@ fn stage_ai(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &s
         "ai-two-tabs" => {
             ui.set_ai_open(true, past);
             ui.state.shared_tabs = vec![model.tabs[1].id, model.tabs[2].id];
+        }
+        "ai-typing" => {
+            ui.set_ai_open(true, past);
+            ui.state.shared_tabs = vec![model.tabs[1].id, model.tabs[2].id];
+            ui.focus_on(Target::Prompt, false, model, past);
+            ui.text_input("Compare these", model, past);
         }
         "ai-reading" => {
             ui.set_ai_open(true, past);
@@ -608,13 +624,16 @@ fn stage_bolt(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: 
 }
 
 #[cfg(not(feature = "servo-backend"))]
-fn write_png(canvas: &mut Canvas<OpenGl>, file: &PathBuf) -> Result<(), Box<dyn Error>> {
+fn write_png(
+    canvas: &mut Canvas<OpenGl>,
+    (width, height): (u32, u32),
+    file: &PathBuf,
+) -> Result<(), Box<dyn Error>> {
+    // The window is in the top left of the picture.
     let image = canvas.screenshot()?;
-    let (width, height) = (
-        u32::try_from(image.width())?,
-        u32::try_from(image.height())?,
-    );
-    let pixels: Vec<u8> = image.pixels().flat_map(|p| [p.r, p.g, p.b]).collect();
+    let rows = image.rows().take(height as usize);
+    let shown = rows.flat_map(|row| row.iter().take(width as usize));
+    let pixels: Vec<u8> = shown.flat_map(|p| [p.r, p.g, p.b]).collect();
     write_rgb_png(width, height, &pixels, file)
 }
 

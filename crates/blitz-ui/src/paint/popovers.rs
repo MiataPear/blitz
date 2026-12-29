@@ -1,7 +1,5 @@
 //! Popovers, menus, suggestions dropdown, Ad blocker panel, and Downloads rows.
 
-use femtovg::Renderer;
-
 use crate::geometry::{Corner, Rect};
 use crate::icons::Icon;
 use crate::model::DownloadState;
@@ -14,7 +12,7 @@ use crate::scene::{
 use crate::state::PopoverKind;
 use crate::theme;
 
-impl<R: Renderer> Painter<'_, R> {
+impl Painter<'_> {
     pub(crate) fn suggestions(&mut self, view: &SuggestionsView) {
         self.drop_shadow(view.rect, theme::RADIUS_POPOVER, 30.0, 0.38);
         self.card(
@@ -85,8 +83,8 @@ impl<R: Renderer> Painter<'_, R> {
         } else {
             motion::ENTER_SCALE + (1.0 - motion::ENTER_SCALE) * progress
         };
-        self.canvas.save();
-        self.canvas.set_global_alpha(progress);
+        self.list.save();
+        self.list.set_alpha(progress);
         self.scaled(view.origin, scale, |p| {
             p.drop_shadow(view.rect, theme::RADIUS_POPOVER, 30.0, 0.38);
             p.card(
@@ -125,7 +123,7 @@ impl<R: Renderer> Painter<'_, R> {
                 _ => p.entries_list(view),
             }
         });
-        self.canvas.restore();
+        self.list.restore();
     }
 
     fn shield_panel(&mut self, rect: Rect) {
@@ -222,21 +220,16 @@ impl<R: Renderer> Painter<'_, R> {
             if p_ch == c_ch {
                 self.text(&s, style, theme::TEXT_PRIMARY, x, top);
             } else {
-                self.canvas.save();
-                self.canvas
-                    .intersect_scissor(x - 1.0, top - 2.0, cw + 2.0, h);
+                self.list.save();
+                self.list.clip(Rect::new(x - 1.0, top - 2.0, cw + 2.0, h));
                 if let Some(old) = p_ch {
                     let os = old.to_string();
-                    self.canvas.save();
-                    self.canvas.set_global_alpha(1.0 - t);
+                    self.list.set_alpha(1.0 - t);
                     self.text(&os, style, theme::TEXT_PRIMARY, x, top - h * t);
-                    self.canvas.restore();
                 }
-                self.canvas.save();
-                self.canvas.set_global_alpha(t);
+                self.list.set_alpha(t);
                 self.text(&s, style, theme::TEXT_PRIMARY, x, top + h * (1.0 - t));
-                self.canvas.restore();
-                self.canvas.restore();
+                self.list.restore();
             }
         }
     }

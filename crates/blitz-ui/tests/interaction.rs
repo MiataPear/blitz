@@ -495,11 +495,16 @@ fn tooltip_waits_500ms_and_switches_instantly_while_warm() {
         .rect
         .center();
     app.ui.pointer_moved(menu_center.0, menu_center.1, shown_at);
-    app.ui.tick(&app.model, shown_at);
-    assert_eq!(
-        app.ui.scene().tooltip.as_ref().map(|t| t.label.as_str()),
-        Some("More options")
-    );
+    // It stays for as long as the pointer does.
+    for later in [0, 200, 310, 490, 510, 5000] {
+        app.ui
+            .tick(&app.model, shown_at + Duration::from_millis(later));
+        assert_eq!(
+            app.ui.scene().tooltip.as_ref().map(|t| t.label.as_str()),
+            Some("More options"),
+            "after {later} ms"
+        );
+    }
 }
 
 #[test]
@@ -562,18 +567,83 @@ fn screen_readers_see_the_same_controls() {
 }
 
 #[test]
-fn the_clock_matches_figma_and_reads_as_plain_text() {
+fn the_clock_is_centred_and_reads_as_plain_text() {
     let mut app = Harness::new(&[NEW_TAB_URL]);
     app.model.clock = "21:08".to_string();
     app.layout();
     let clock = app.ui.scene().start.as_ref().expect("start page").clock;
-    // Figma: 551, 308, 338 x 101.92 in a 1440 x 900 window.
-    for (value, expected) in [(clock.x, 551.0), (clock.y, 308.0), (clock.w, 338.0)] {
-        assert!((value - expected).abs() < 1.0, "{clock:?}");
-    }
+    assert!((clock.center().0 - 720.0).abs() <= 0.5, "{clock:?}");
+    let search = app.ui.scene().region(Target::Search).expect("search").rect;
+    assert!((search.y - clock.bottom() - 50.0).abs() <= 0.5, "{clock:?}");
     let update = access_tree(&app.ui, &app.model, 1.0);
     let read = update.nodes.iter().any(|(_, n)| n.value() == Some("21:08"));
     assert!(read, "the time is read as text");
+}
+
+/// A window that is painted without a GPU.
+struct Window {
+    canvas: Canvas<Void>,
+    artwork: Artwork,
+}
+
+impl Window {
+    fn new(app: &Harness) -> Self {
+        let mut canvas =
+            Canvas::new_with_text_context(Void, app.ui.text_context()).expect("canvas");
+        canvas.set_size(SIZE.0 as u32, SIZE.1 as u32, 1.0);
+        Self {
+            canvas,
+            artwork: Artwork::default(),
+        }
+    }
+
+    /// Paint a frame. Returns whether there was anything new in it.
+    fn paint(&mut self, app: &mut Harness) -> bool {
+        let Self { canvas, artwork } = self;
+        let new = app.ui.paint(canvas, artwork, &app.model, 1.0, app.now);
+        canvas.flush_to_output(());
+        new
+    }
+}
+
+#[test]
+fn only_something_new_is_painted() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    let mut window = Window::new(&app);
+    assert!(window.paint(&mut app));
+    assert!(!window.paint(&mut app));
+
+    let menu = app.ui.scene().region(Target::Menu).expect("menu").rect;
+    let (x, y) = menu.center();
+    assert!(app.ui.pointer_moved(x, y, app.now));
+    assert!(window.paint(&mut app), "the button lights up");
+    assert!(!app.ui.pointer_moved(x + 1.0, y, app.now));
+    assert!(!window.paint(&mut app), "nothing changes on the button");
+    app.now += Duration::from_millis(600);
+    assert!(window.paint(&mut app), "its tooltip shows");
+    assert!(!window.paint(&mut app));
+
+    window.artwork.repaint();
+    assert!(window.paint(&mut app), "the window may have been lost");
+    app.layout();
+    assert!(!window.paint(&mut app), "a new layout looks the same");
+}
+
+#[test]
+fn butterflies_keep_their_pace_while_other_things_move() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    let mut window = Window::new(&app);
+    window.paint(&mut app);
+    let next = app.ui.next_frame(app.now).expect("butterflies fly");
+    for _ in 0..4 {
+        app.now += Duration::from_millis(7);
+        assert!(!window.paint(&mut app), "they rest between two frames");
+        assert_eq!(app.ui.next_frame(app.now), Some(next));
+    }
+    app.now = next;
+    assert!(window.paint(&mut app));
+    let after = app.ui.next_frame(app.now).expect("butterflies fly on");
+    assert_eq!(after - next, Duration::from_millis(50));
 }
 
 #[test]
@@ -808,7 +878,8 @@ fn bolt_is_the_only_name_people_see_or_hear() {
         app.ui.set_ai_open(true, app.now);
         app.layout();
         let ai = app.ui.scene().ai.as_ref().expect("ai panel");
-        let heading = ai.heading.as_ref().expect("introduction").lines.join(" ");
+        let heading = &ai.heading.as_ref().expect("introduction").text;
+        let heading = heading.lines().collect::<Vec<_>>().join(" ");
         assert_eq!(heading, "Meet Bolt, your browsing companion");
         let labels = app.ui.scene().regions.iter().map(|r| r.label.as_str());
         assert!(labels.clone().any(|label| label == "Bolt"));
@@ -1032,7 +1103,7 @@ fn voice_problems_are_explained_above_the_chat_bar() {
     assert!(app.ui.state.voice.is_none());
     let ai = app.ui.scene().ai.as_ref().expect("ai panel");
     let note = ai.note.as_ref().expect("a note");
-    assert_eq!(note.lines.join(" "), "No microphone found.");
+    assert!(note.text.lines().eq(["No microphone found."]));
     assert!(note.top < ai.docked_strip.y);
 
     // The next try starts clean, and silence is explained too.
@@ -1997,7 +2068,7 @@ fn a_right_click_beside_the_selection_moves_the_caret() {
     app.key(Key::End, PLAIN);
     app.key(Key::Left, SHIFT);
     let search = app.ui.scene().region(Target::Search).expect("search").rect;
-    app.right_click_at(search.x + 60.0, search.y + 20.0);
+    app.right_click_at(search.x + 51.0, search.y + 20.0);
     assert_eq!(app.ui.state.search.selected_text(), "");
     assert_eq!(app.ui.state.search.caret(), 0);
 }

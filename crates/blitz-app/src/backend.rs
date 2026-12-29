@@ -198,13 +198,18 @@ impl Backend {
                 | BrowserCommand::GoForward(_)
                 | BrowserCommand::SetPinned { .. }
         );
+        // Comes with every frame while the window or Bolt's panel changes size. The model knows
+        // nothing about it, and reading bookmarks and history again would take longer than the rest.
+        let only_resizes = matches!(command, BrowserCommand::ResizeViewport(_));
         self.run(command);
         let _ = self.spin_and_sync();
         if saves_session {
             // Saved as tabs change, so a crash does not lose them.
             self.run(BrowserCommand::SaveSession);
         }
-        self.refresh();
+        if !only_resizes {
+            self.refresh();
+        }
     }
 
     /// Pump the rendering engine event loop and reconcile page title/URL/cursor/frame events.
