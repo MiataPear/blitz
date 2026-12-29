@@ -948,10 +948,11 @@
     const state = stateOf(page);
     unguard(state);
     const watch = state.guard;
-    if (watch.bad) stop("Changed");
+    // Asked first, as text that went elsewhere must not pass for done because the field is gone.
+    if (watch.bad || (text && !watch.heard.has("beforeinput"))) stop("Changed");
     const value = String(itemAt(state, number).value);
     const fine = text
-      ? watch.heard.has("beforeinput") && value.includes(text) && (replace || value !== watch.value)
+      ? value.includes(text) && (replace || value !== watch.value)
       : value === (replace ? "" : watch.value);
     if (!fine) stop("Broken");
     return {};
@@ -1029,9 +1030,18 @@
     read, find, locate, target, aim, pressed, landed, release, select, typed, focus, ready, choose,
     scroll, scrollPage,
   };
+  // Whether a new page has taken this one's place. `window` is then the new one, and if that is
+  // another site's, looking at anything in it throws.
+  const isReplaced = () => {
+    try {
+      return window.document !== document;
+    } catch {
+      return true;
+    }
+  };
   try {
     // A new page has nothing at all for a moment.
-    if (!documentElement(document)) stop("NotReady");
+    if (isReplaced() || !documentElement(document)) stop("NotReady");
     return JSON.stringify(pack(calls[call](argument)));
   } catch (error) {
     try {

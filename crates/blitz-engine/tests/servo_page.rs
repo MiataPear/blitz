@@ -287,6 +287,7 @@ fn pages_in_servo() {
     secrets_are_never_typed(&mut browser);
     an_item_that_changed_is_left_alone(&mut browser);
     typing_never_lands_elsewhere(&mut browser);
+    text_that_missed_its_field_is_no_success(&mut browser);
     another_site_hears_nothing(&mut browser);
     a_click_that_never_came_is_no_success(&mut browser);
     a_key_is_guarded_too(&mut browser);
@@ -799,6 +800,12 @@ fn typing_never_lands_elsewhere(browser: &mut Browser) {
     );
 }
 
+fn text_that_missed_its_field_is_no_success(browser: &mut Browser) {
+    // The page keeps the text to itself, and takes the field away.
+    let answer = browser.act("Vanishes", type_in("gold", true));
+    assert_eq!(answer, failed(PageFailure::Changed));
+}
+
 fn another_site_hears_nothing(browser: &mut Browser) {
     let mut wrong = Vec::new();
     for name in [
@@ -896,6 +903,20 @@ fn leaving_a_page_counts_as_done(browser: &mut Browser) {
     let other = format!("{}/form.html", browser.other_site);
     browser.open(&format!("tricky.html?other={other}"));
     assert_eq!(browser.act("Go away", PageAction::Click), PageAnswer::Acted);
+    // While another site's page takes over, the old one can't be read, but it isn't broken.
+    let mut reads: Vec<_> = (0..20)
+        .map(|_| browser.send(PageRequest::Read { from: 0 }))
+        .collect();
+    browser.wait("every reading", |event| {
+        if let EngineEvent::Page(PageNews::Answer {
+            request, answer, ..
+        }) = event
+        {
+            assert_ne!(*answer, failed(PageFailure::Broken));
+            reads.retain(|read| read != request);
+        }
+        reads.is_empty().then_some(())
+    });
     browser.wait_to_read("Parcels arrive");
 }
 

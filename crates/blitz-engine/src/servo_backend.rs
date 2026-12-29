@@ -160,7 +160,7 @@ mod live {
         arrivals: RefCell<VecDeque<Arrival>>,
         /// The input that the current [`Act`] waits for.
         awaited_input: Cell<Option<InputEventId>>,
-        /// Mouse buttons let go for actions that failed. Their guards have to last until then.
+        /// The last input of actions that failed. Their guards have to last until it is handled.
         letting_go: RefCell<Vec<(InputEventId, TabId, RequestId)>>,
         /// Actions whose guard can end now.
         unguarded: RefCell<Vec<(TabId, RequestId)>>,
@@ -239,6 +239,14 @@ mod live {
                 }
                 *up != event
             });
+        }
+
+        /// End the guard of an action that is over: at once, or after input still on its way.
+        fn release_guard(&self, tab: TabId, request: RequestId) {
+            match self.awaited_input.take() {
+                Some(input) => self.letting_go.borrow_mut().push((input, tab, request)),
+                None => self.unguarded.borrow_mut().push((tab, request)),
+            }
         }
 
         fn is_waiting(&self, request: RequestId) -> bool {
@@ -939,12 +947,12 @@ mod live {
 
         /// End the current [`Act`], leaving neither the mouse button down nor a guard behind.
         fn let_go(&mut self) {
-            self.shared.awaited_input.set(None);
             self.shared.arrivals.borrow_mut().clear();
             let Some(act) = self.act.take() else {
                 return;
             };
             let Some(webview) = self.views.get(&act.tab) else {
+                self.shared.awaited_input.set(None);
                 return;
             };
             if act.holding {
@@ -962,17 +970,9 @@ mod live {
                     DevicePoint::new(far(act.point.0, size.width), far(act.point.1, size.height));
                 let up = mouse_button(MouseButtonAction::Up, point.into());
                 let sent = webview.notify_input_event(up);
-                self.shared
-                    .letting_go
-                    .borrow_mut()
-                    .push((sent, act.tab, act.request));
-            } else if act.input().is_none() {
-                // A guard has to outlast input that is still on its way.
-                self.shared
-                    .unguarded
-                    .borrow_mut()
-                    .push((act.tab, act.request));
+                self.shared.awaited_input.set(Some(sent));
             }
+            self.shared.release_guard(act.tab, act.request);
         }
 
         fn end_guards(&self) {
@@ -1328,6 +1328,25 @@ mod live {
             shared.input_handled(first.0, true);
             assert_eq!(shared.unguarded.take(), [first.1]);
             assert!(shared.letting_go.borrow().is_empty());
+        }
+
+        #[test]
+        fn a_guard_ends_after_a_key_that_never_arrived() {
+            let shared = SharedState::new();
+            let key = key_event(KeyState::Down, &PageKey::Enter);
+            let event = InputEventAndId::from(key).id;
+            let act = (TabId(1), RequestId(1));
+            // Given up while the key is on its way: the guard has to stop it if it still comes.
+            shared.awaited_input.set(Some(event));
+            shared.release_guard(act.0, act.1);
+            assert!(shared.unguarded.take().is_empty());
+            shared.input_handled(event, false);
+            assert_eq!(shared.unguarded.take(), [act]);
+            // Given up because Servo said that it could not deliver it.
+            shared.awaited_input.set(Some(event));
+            shared.input_handled(event, false);
+            shared.release_guard(act.0, act.1);
+            assert_eq!(shared.unguarded.take(), [act]);
         }
 
         #[test]
