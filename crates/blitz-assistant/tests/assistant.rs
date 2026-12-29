@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use blitz_assistant::{
-    AddressProblem, Assistant, Details, Event, KeyStore, News, Problem, Secret, SharedTab,
-    StoreFailed,
+    AddressProblem, Assistant, Details, Event, KeyStore, Line, News, Problem, Reply, Secret,
+    SharedTab, StoreFailed, ToolCall,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const KEY: &str = "sk-test-123";
 const WAIT: Duration = Duration::from_secs(10);
@@ -56,6 +56,32 @@ impl Request {
         self.done();
     }
 
+    fn call(&mut self, calls: &[(&str, &str, &str)]) {
+        let calls: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (id, name, arguments))| {
+                let function = json!({"name": name, "arguments": arguments});
+                json!({"index": index, "id": id, "function": function})
+            })
+            .collect();
+        let chunk = json!({"choices": [{"delta": {"tool_calls": calls}}]});
+        let _ = write!(self.stream, "data: {chunk}\n\n");
+    }
+
+    fn refuse_tools(&mut self) {
+        let body = r#"{"error":{"message":"this model does not support tools"}}"#;
+        self.answer("400 Bad Request", "application/json", body);
+    }
+
+    fn offers_tools(&self) -> bool {
+        self.body.get("tools").is_some()
+    }
+
+    fn instructions(&self) -> &str {
+        self.body["messages"][0]["content"].as_str().expect("text")
+    }
+
     /// Whether the other side hung up within a moment.
     fn hung_up(&mut self) -> bool {
         self.stream.set_read_timeout(Some(WAIT)).expect("timeout");
@@ -94,6 +120,22 @@ impl Server {
 
     fn next(&self) -> Request {
         self.requests.recv_timeout(WAIT).expect("a request")
+    }
+
+    /// The next requests for replies to these first messages, whatever order they arrive in.
+    fn about<const N: usize>(&self, texts: [&str; N]) -> [Request; N] {
+        let mut waiting: Vec<Request> = (0..N).map(|_| self.next()).collect();
+        texts.map(|text| {
+            let found = |r: &Request| r.body["messages"][0]["content"] == text;
+            let at = waiting.iter().position(found).expect("a request about it");
+            waiting.remove(at)
+        })
+    }
+
+    fn quiet(&self) -> bool {
+        self.requests
+            .recv_timeout(Duration::from_millis(300))
+            .is_err()
     }
 
     fn list(&self, models: &str) -> Request {
@@ -577,4 +619,368 @@ fn the_model_names_a_chat_without_changing_it() {
     assert!(bolt.leftovers().is_empty(), "naming fails quietly");
     bolt.assistant.ask("And at sunset?", &[]);
     assert_eq!(server.next().messages().len(), 4);
+}
+
+// --- Tools --------------------------------------------------------------------------------------
+
+fn tools() -> Vec<Value> {
+    ["start_task", "weigh"]
+        .map(|name| json!({"type": "function", "function": {"name": name, "parameters": {}}}))
+        .to_vec()
+}
+
+fn about(text: &str) -> Vec<Value> {
+    vec![json!({"role": "system", "content": text})]
+}
+
+fn replied(line: Line, text: &str) -> Event {
+    let (text, calls) = (text.to_string(), Vec::new());
+    let reply = Reply { text, calls };
+    Event::Replied { line, reply }
+}
+
+fn line(bolt: &mut Bolt, text: &str) -> Line {
+    bolt.assistant
+        .converse(about(text), tools())
+        .expect("connected")
+}
+
+#[test]
+fn two_lines_answer_in_either_order() {
+    let server = Server::start();
+    let mut bolt = Bolt::new(&Store::default());
+    assert_eq!(bolt.assistant.converse(about("a"), tools()), None);
+    let mut bolt = Bolt::connected(&server, &Store::default());
+    let (first, second) = (line(&mut bolt, "a"), line(&mut bolt, "b"));
+    assert_ne!(first, second);
+    let [mut a, mut b] = server.about(["a", "b"]);
+    assert_eq!(a.body["tools"], json!(tools()));
+    assert_eq!(a.body["messages"], json!(about("a")));
+
+    b.start_events();
+    b.call(&[("x", "weigh", "{}")]);
+    b.done();
+    let calls = vec![ToolCall {
+        id: "x".to_string(),
+        name: "weigh".to_string(),
+        arguments: "{}".to_string(),
+    }];
+    let reply = Reply {
+        text: String::new(),
+        calls,
+    };
+    assert_eq!(
+        bolt.event(),
+        Event::Replied {
+            line: second,
+            reply
+        }
+    );
+    // A line says nothing until it has the whole reply.
+    a.start_events();
+    a.say("Hel");
+    a.say("lo");
+    a.done();
+    assert_eq!(bolt.event(), replied(first, "Hello"));
+    assert!(bolt.assistant.turns().is_empty(), "lines are not the chat");
+}
+
+#[test]
+fn hanging_up_ends_only_that_line() {
+    let server = Server::start();
+    let mut bolt = Bolt::connected(&server, &Store::default());
+    bolt.assistant.ask("Hi", &[]);
+    let mut chat = server.next();
+    let (gone, kept) = (line(&mut bolt, "a"), line(&mut bolt, "b"));
+    let [mut a, mut b] = server.about(["a", "b"]);
+    a.reply("too late");
+    bolt.assistant.hang_up(gone);
+    assert!(a.hung_up());
+    bolt.assistant.hang_up(gone);
+
+    // Stopping and clearing the chat leaves the lines alone.
+    bolt.assistant.stop();
+    assert!(chat.hung_up());
+    bolt.assistant.clear();
+    b.reply("still here");
+    assert_eq!(bolt.event(), replied(kept, "still here"));
+    assert!(bolt.leftovers().is_empty());
+
+    let dropped = line(&mut bolt, "c");
+    let mut c = server.next();
+    bolt.assistant.disconnect();
+    assert!(c.hung_up(), "disconnecting ends every line");
+    assert_ne!(dropped, kept);
+    assert!(bolt.leftovers().is_empty());
+}
+
+#[test]
+fn the_key_never_shows_in_a_line_failure() {
+    let server = Server::start();
+    let mut bolt = Bolt::connected(&server, &Store::default());
+    let failed = line(&mut bolt, "a");
+    let body = format!(r#"{{"error":{{"message":"no {KEY} here"}}}}"#);
+    server
+        .next()
+        .answer("400 Bad Request", "application/json", &body);
+    let problem = Problem::Refused("no ••• here".to_string());
+    let event = bolt.event();
+    assert!(!format!("{event:?} {:?}", bolt.assistant).contains(KEY));
+    assert_eq!(
+        event,
+        Event::LineFailed {
+            line: failed,
+            problem
+        }
+    );
+
+    let failed = line(&mut bolt, "b");
+    let mut request = server.next();
+    request.start_events();
+    let _ = write!(request.stream, "data: {body}\n\n");
+    let problem = Problem::Refused("no ••• here".to_string());
+    assert_eq!(
+        bolt.event(),
+        Event::LineFailed {
+            line: failed,
+            problem
+        }
+    );
+}
+
+#[test]
+fn a_server_without_tools_is_asked_again_without_them() {
+    let server = Server::start();
+    let mut bolt = Bolt::connected(&server, &Store::default());
+    bolt.assistant.offer(tools());
+    bolt.assistant.ask("Hi", &[]);
+    let mut first = server.next();
+    assert!(first.offers_tools());
+    assert!(first.instructions().contains("start_task"));
+    first.refuse_tools();
+    let mut second = server.next();
+    assert!(!second.offers_tools());
+    assert!(second.instructions().contains("can't use pages"));
+    second.reply("Hello");
+    assert_eq!(bolt.event(), Event::NoTools);
+    assert_eq!(bolt.event(), text("Hello"));
+    assert_eq!(bolt.event(), Event::Finished);
+
+    bolt.assistant.ask("Again", &[]);
+    let mut third = server.next();
+    assert!(!third.offers_tools());
+    assert!(third.instructions().contains("can't use pages"));
+    third.reply("Yes");
+    assert_eq!(bolt.event(), text("Yes"));
+    assert_eq!(bolt.event(), Event::Finished);
+    assert!(server.quiet());
+}
+
+#[test]
+fn lines_refused_together_are_each_asked_once_more() {
+    let server = Server::start();
+    let mut bolt = Bolt::connected(&server, &Store::default());
+    let (first, second) = (line(&mut bolt, "a"), line(&mut bolt, "b"));
+    let [mut a, mut b] = server.about(["a", "b"]);
+    a.refuse_tools();
+    b.refuse_tools();
+    let [mut a, mut b] = server.about(["a", "b"]);
+    assert!(!a.offers_tools() && !b.offers_tools());
+    a.reply("one");
+    assert_eq!(bolt.event(), Event::NoTools);
+    assert_eq!(bolt.event(), replied(first, "one"));
+    b.reply("two");
+    assert_eq!(bolt.event(), replied(second, "two"));
+    assert!(bolt.leftovers().is_empty());
+    assert!(server.quiet());
+
+    // Refused again, there is nothing left to take away.
+    let third = line(&mut bolt, "c");
+    let mut c = server.next();
+    assert!(!c.offers_tools());
+    c.refuse_tools();
+    let problem = Problem::Refused("this model does not support tools".to_string());
+    assert_eq!(
+        bolt.event(),
+        Event::LineFailed {
+            line: third,
+            problem
+        }
+    );
+    assert!(server.quiet());
+}
+
+#[test]
+fn changing_the_model_offers_tools_again() {
+    let (server, other) = (Server::start(), Server::start());
+    let mut bolt = Bolt::connected(&server, &Store::default());
+    bolt.assistant.offer(tools());
+    let refused = |bolt: &mut Bolt| {
+        bolt.assistant.ask("Hi", &[]);
+        server.next().refuse_tools();
+        server.next().reply("Hello");
+        assert_eq!(bolt.event(), Event::NoTools);
+        assert_eq!(bolt.event(), text("Hello"));
+        assert_eq!(bolt.event(), Event::Finished);
+    };
+    refused(&mut bolt);
+    bolt.assistant.use_model("small"); // The same one.
+    bolt.assistant.ask("Hi", &[]);
+    let mut request = server.next();
+    assert!(!request.offers_tools());
+    request.reply("Hello");
+    assert_eq!(bolt.event(), text("Hello"));
+    assert_eq!(bolt.event(), Event::Finished);
+
+    bolt.assistant.use_model("large");
+    refused(&mut bolt);
+
+    // Another address.
+    bolt.assistant.connect(&other.address, "large", None, false);
+    other.list(TWO_MODELS);
+    other.next().reply("Hi");
+    assert!(matches!(bolt.event(), Event::Connected { .. }));
+    bolt.assistant.ask("Hi", &[]);
+    let mut request = other.next();
+    assert!(request.offers_tools());
+
+    // News of a refusal by the old model says nothing about the new one.
+    bolt.assistant.use_model("small");
+    request.refuse_tools();
+    other.next().reply("Old");
+    assert_eq!(bolt.event(), text("Old"));
+    assert_eq!(bolt.event(), Event::Finished);
+    bolt.assistant.ask("Hi", &[]);
+    assert!(other.next().offers_tools());
+}
+
+/// A chat whose model has asked to start a task.
+fn called(server: &Server) -> Bolt {
+    let mut bolt = Bolt::connected(server, &Store::default());
+    bolt.assistant.offer(tools());
+    bolt.assistant.ask("Weigh the parcel", &[]);
+    let mut request = server.next();
+    request.start_events();
+    request.say("On it.");
+    request.call(&[
+        ("w", "weigh", "{}"),
+        ("s", "start_task", r#"{"job":1}"#),
+        ("t", "start_task", r#"{"job":2}"#),
+    ]);
+    request.done();
+    assert_eq!(bolt.event(), text("On it."));
+    let call = ToolCall {
+        id: "s".to_string(),
+        name: "start_task".to_string(),
+        arguments: r#"{"job":1}"#.to_string(),
+    };
+    assert_eq!(bolt.event(), Event::Called(call));
+    bolt
+}
+
+fn turn_texts(bolt: &Bolt) -> Vec<&str> {
+    let turns = bolt.assistant.turns().iter();
+    turns.map(|turn| turn.text.as_str()).collect()
+}
+
+/// What follows the person's question in the request after a call.
+fn after_call(said: &str, id: &str, arguments: &str, result: &str) -> [Value; 2] {
+    let function = json!({"name": "start_task", "arguments": arguments});
+    let calls = json!([{"id": id, "type": "function", "function": function}]);
+    [
+        json!({"role": "assistant", "content": said, "tool_calls": calls}),
+        json!({"role": "tool", "tool_call_id": id, "content": result}),
+    ]
+}
+
+#[test]
+fn a_call_is_answered_and_saved_as_one_message() {
+    let server = Server::start();
+    let mut bolt = called(&server);
+    assert_eq!(turn_texts(&bolt), ["Weigh the parcel"]);
+    assert!(server.quiet(), "nothing goes on until the call is answered");
+
+    // A plan that can't be used is answered with why, and the model tries again.
+    bolt.assistant.answer_call("No such job.", "");
+    let mut request = server.next();
+    assert!(request.offers_tools());
+    let first = after_call("On it.", "s", r#"{"job":1}"#, "No such job.");
+    assert_eq!(request.body["messages"].as_array().unwrap()[2..], first);
+    request.start_events();
+    request.call(&[("u", "start_task", "{}")]);
+    request.done();
+    assert!(matches!(bolt.event(), Event::Called(call) if call.id == "u"));
+
+    bolt.assistant.answer_call("2 kg", "✓ Weighed it");
+    bolt.assistant.answer_call("twice", "ignored");
+    let mut request = server.next();
+    let messages = request.body["messages"].as_array().unwrap();
+    assert_eq!(messages[2..4], first);
+    assert_eq!(messages[4..], after_call("", "u", "{}", "2 kg"));
+    request.reply("It weighs 2 kg.");
+    assert_eq!(bolt.event(), text("It weighs 2 kg."));
+    assert_eq!(bolt.event(), Event::Finished);
+    let saved = "✓ Weighed it\n\nIt weighs 2 kg.";
+    assert_eq!(turn_texts(&bolt), ["Weigh the parcel", saved]);
+    assert!(server.quiet());
+
+    bolt.assistant.ask("Thanks", &[]);
+    let messages = server.next().messages();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[2], ("assistant".into(), saved.into()));
+}
+
+#[test]
+fn a_stopped_or_cleared_chat_forgets_its_call() {
+    let server = Server::start();
+    let mut bolt = called(&server);
+    bolt.assistant.stop();
+    bolt.assistant.answer_call("late", "late");
+    assert_eq!(turn_texts(&bolt), ["Weigh the parcel", "On it."]);
+
+    let mut bolt = called(&server);
+    bolt.assistant.clear();
+    bolt.assistant.answer_call("late", "late");
+    assert!(bolt.assistant.turns().is_empty());
+    assert!(server.quiet());
+
+    let mut bolt = called(&server);
+    bolt.assistant.ask("Never mind", &[]);
+    assert_eq!(server.next().messages().len(), 4);
+    bolt.assistant.answer_call("late", "late");
+    assert!(server.quiet());
+
+    // Stopping the closing words keeps the record of what was done.
+    let mut bolt = called(&server);
+    bolt.assistant.answer_call("2 kg", "✓ Weighed it");
+    let mut request = server.next();
+    bolt.assistant.stop();
+    assert!(request.hung_up());
+    assert_eq!(turn_texts(&bolt), ["Weigh the parcel", "✓ Weighed it"]);
+}
+
+#[test]
+fn closing_words_that_fail_keep_the_record_and_are_asked_for_again() {
+    let server = Server::start();
+    let mut bolt = called(&server);
+    bolt.assistant.answer_call("2 kg", "✓ Weighed it");
+    server
+        .next()
+        .answer("429 Too Many Requests", "text/plain", "");
+    assert_eq!(bolt.event(), Event::Failed(Problem::Busy));
+    assert_eq!(turn_texts(&bolt), ["Weigh the parcel", "✓ Weighed it"]);
+
+    // Trying again doesn't do the task again.
+    bolt.assistant.retry();
+    let mut request = server.next();
+    let messages = request.body["messages"].as_array().unwrap();
+    let sent = after_call("On it.", "s", r#"{"job":1}"#, "2 kg");
+    assert_eq!(messages[2..], sent);
+    request.reply("Done.");
+    assert_eq!(bolt.event(), text("Done."));
+    assert_eq!(bolt.event(), Event::Finished);
+    assert_eq!(
+        turn_texts(&bolt),
+        ["Weigh the parcel", "✓ Weighed it\n\nDone."]
+    );
 }

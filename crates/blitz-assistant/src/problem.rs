@@ -5,6 +5,14 @@ use crate::endpoint::AddressProblem;
 /// Longest explanation shown from a server.
 const MAX_WORDS: usize = 240;
 
+/// How servers say that a chat no longer fits in the model.
+const TOO_LONG: [&str; 4] = [
+    "context_length",
+    "context length",
+    "maximum context",
+    "too long",
+];
+
 /// Why a request failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
@@ -120,16 +128,7 @@ impl Problem {
             408 | 504 => Self::TimedOut,
             429 if mentions(&["insufficient_quota"]) => Self::OutOfCredit,
             429 => Self::Busy,
-            400 | 413 | 422
-                if mentions(&[
-                    "context_length",
-                    "context length",
-                    "maximum context",
-                    "too long",
-                ]) =>
-            {
-                Self::TooLong
-            }
+            400 | 413 | 422 if mentions(&TOO_LONG) => Self::TooLong,
             300..=399 | 405 => Self::WrongAddress,
             400..=499 => words.map_or(Self::WrongAddress, Self::Refused),
             _ => words.map_or(Self::ServerFailed(status), Self::Refused),
@@ -149,6 +148,15 @@ impl Problem {
             _ => Self::Unreachable,
         }
     }
+}
+
+/// Whether an error answer may mean that the server can't use tools.
+pub(crate) fn refuses_tools(status: u16, body: &str) -> bool {
+    let too_long = Problem::from_answer(status, body, None) == Problem::TooLong;
+    let body = body.to_ascii_lowercase();
+    matches!(status, 400 | 404 | 422 | 501)
+        && !too_long
+        && (body.contains("tool") || body.contains("function"))
 }
 
 /// The explanation inside an error answer. Servers use several shapes.
@@ -202,6 +210,21 @@ mod tests {
         );
         assert_eq!(problem(503, "oops"), Problem::ServerFailed(503));
         assert_eq!(problem(302, ""), Problem::WrongAddress);
+    }
+
+    #[test]
+    fn refusals_of_tools_are_told_apart() {
+        let body = r#"{"error":"Tools are not supported by this model"}"#;
+        for status in [400, 404, 422, 501] {
+            assert!(refuses_tools(status, body));
+        }
+        assert!(refuses_tools(400, "unknown field: function"));
+        assert!(!refuses_tools(401, body));
+        assert!(!refuses_tools(500, body));
+        assert!(!refuses_tools(400, r#"{"error":"model not found"}"#));
+        // A chat that is too long counts the tools too.
+        let long = r#"{"error":"maximum context length is 8, you sent 9 in the functions"}"#;
+        assert!(!refuses_tools(400, long));
     }
 
     #[test]

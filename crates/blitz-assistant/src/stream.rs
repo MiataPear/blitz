@@ -1,14 +1,20 @@
-//! Reading replies: server-sent events, one-piece answers, and hidden reasoning.
+//! Reading replies: server-sent events, one-piece answers, hidden reasoning, and tool calls.
 
 use std::io::{BufRead, Read};
 
 use serde_json::Value;
 
+use crate::ToolCall;
 use crate::problem::{Problem, server_words, tidy};
 
 /// Longest event accepted, and longest reply kept.
 const MAX_EVENT: u64 = 1024 * 1024;
 const MAX_REPLY: usize = 512 * 1024;
+/// Most tool calls in one reply, the most their arguments may hold together, and the longest name
+/// or id.
+const MAX_CALLS: usize = 16;
+const MAX_ARGUMENTS: usize = 64 * 1024;
+const MAX_LABEL: usize = 256;
 
 const THINK: &str = "<think>";
 const THINK_END: &str = "</think>";
@@ -63,13 +69,15 @@ pub(crate) fn first_event(mut from: impl BufRead, key: Option<&str>) -> Result<(
     }
 }
 
-/// Read a streamed reply, passing on text as it arrives.
+/// Read a streamed reply, passing on text as it arrives. Returns the tools it calls, which only
+/// count if tools were sent.
 pub(crate) fn read_events(
     mut from: impl BufRead,
     key: Option<&str>,
+    tools: bool,
     on_text: &mut dyn FnMut(&str),
-) -> Result<(), Problem> {
-    let mut reply = Reply::default();
+) -> Result<Vec<ToolCall>, Problem> {
+    let mut reply = Written::default();
     let mut finished = false;
     while reply.whole.len() <= MAX_REPLY {
         let value = match next_event(&mut from, key)? {
@@ -82,42 +90,153 @@ pub(crate) fn read_events(
         if let Some(text) = choice["delta"]["content"].as_str() {
             reply.push(text, on_text);
         }
+        if tools {
+            reply.calls.add(&choice["delta"]["tool_calls"])?;
+        }
         finished |= choice["finish_reason"].is_string();
+    }
+    // Too long to go on reading, so a call may be only half here.
+    if reply.calls.0.is_empty() {
+        reply.finish(on_text)
+    } else {
+        Err(Problem::CutOff)
+    }
+}
+
+/// Read a reply from a server that answers in one piece.
+pub(crate) fn read_whole(
+    body: &str,
+    tools: bool,
+    on_text: &mut dyn FnMut(&str),
+) -> Result<Vec<ToolCall>, Problem> {
+    let value: Value = serde_json::from_str(body).map_err(|_| Problem::WrongAddress)?;
+    let message = value["choices"][0].get("message");
+    let message = message.ok_or(Problem::WrongAddress)?;
+    let mut reply = Written::default();
+    reply.push(message["content"].as_str().unwrap_or_default(), on_text);
+    if tools {
+        reply.calls.add(&message["tool_calls"])?;
     }
     reply.finish(on_text)
 }
 
-/// Read a reply from a server that answers in one piece.
-pub(crate) fn read_whole(body: &str, on_text: &mut dyn FnMut(&str)) -> Result<(), Problem> {
-    let value: Value = serde_json::from_str(body).map_err(|_| Problem::WrongAddress)?;
-    let message = value["choices"][0].get("message");
-    let message = message.ok_or(Problem::WrongAddress)?;
-    let mut reply = Reply::default();
-    reply.push(message["content"].as_str().unwrap_or_default(), on_text);
-    reply.finish(on_text)
+/// The tool calls of a reply, as far as they have arrived.
+#[derive(Default)]
+struct Calls(Vec<Partial>);
+
+#[derive(Default)]
+struct Partial {
+    index: Option<u64>,
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl Calls {
+    /// Take in a `tool_calls` list: pieces of calls in a stream, or whole ones.
+    fn add(&mut self, pieces: &Value) -> Result<(), Problem> {
+        for piece in pieces.as_array().into_iter().flatten() {
+            let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+            let (id, name) = (text(&piece["id"]), text(&piece["function"]["name"]));
+            let arguments = piece["function"]["arguments"].as_str().unwrap_or_default();
+            if id.len() > MAX_LABEL || name.len() > MAX_LABEL {
+                return Err(Problem::CutOff);
+            }
+            if id.is_empty() && name.is_empty() && arguments.is_empty() {
+                continue;
+            }
+            let index = piece["index"].as_u64();
+            let at = match self.belongs(index, &id, &name) {
+                Some(at) => at,
+                None if self.0.len() < MAX_CALLS => {
+                    self.0.push(Partial {
+                        index,
+                        ..Partial::default()
+                    });
+                    self.0.len() - 1
+                }
+                None => return Err(Problem::CutOff),
+            };
+            let held: usize = self.0.iter().map(|call| call.arguments.len()).sum();
+            if held + arguments.len() > MAX_ARGUMENTS {
+                return Err(Problem::CutOff);
+            }
+            let call = &mut self.0[at];
+            if call.id.is_empty() {
+                call.id = id;
+            }
+            if call.name.is_empty() {
+                call.name = name;
+            }
+            call.arguments.push_str(arguments);
+        }
+        Ok(())
+    }
+
+    /// The call a piece goes on with, or `None` if it starts another.
+    fn belongs(&self, index: Option<u64>, id: &str, name: &str) -> Option<usize> {
+        // A different id means a different call, even where a server numbers them all alike.
+        let may_be = |call: &Partial| id.is_empty() || call.id.is_empty() || call.id == id;
+        if index.is_some() {
+            let at = self.0.iter().rposition(|call| call.index == index)?;
+            return may_be(&self.0[at]).then_some(at);
+        }
+        // Without numbers, a new id or name starts a call, and anything else goes on the last.
+        if !id.is_empty() {
+            return self.0.iter().position(|call| call.id == id);
+        }
+        let last = self.0.len().checked_sub(1)?;
+        (name.is_empty() || self.0[last].name.is_empty()).then_some(last)
+    }
+
+    /// The finished calls, each with an id of its own.
+    fn finish(self) -> Vec<ToolCall> {
+        let mut calls: Vec<ToolCall> = Vec::new();
+        for call in self.0.into_iter().filter(|call| !call.name.is_empty()) {
+            let taken = |id: &str| calls.iter().any(|call| call.id == id);
+            let mut id = call.id;
+            let mut number = calls.len();
+            while id.is_empty() || taken(&id) {
+                number += 1;
+                id = format!("call_{number}");
+            }
+            let mut arguments = call.arguments;
+            if arguments.is_empty() {
+                arguments.push_str("{}");
+            }
+            calls.push(ToolCall {
+                id,
+                name: call.name,
+                arguments,
+            });
+        }
+        calls
+    }
 }
 
 /// The reply so far, and how much of it has been passed on.
 #[derive(Default)]
-struct Reply {
+struct Written {
     whole: String,
     sent: usize,
+    calls: Calls,
 }
 
-impl Reply {
+impl Written {
     fn push(&mut self, text: &str, on_text: &mut dyn FnMut(&str)) {
         self.whole.push_str(text);
         let start = self.answer_start(false);
         self.pass_on(start, on_text);
     }
 
-    fn finish(mut self, on_text: &mut dyn FnMut(&str)) -> Result<(), Problem> {
+    fn finish(mut self, on_text: &mut dyn FnMut(&str)) -> Result<Vec<ToolCall>, Problem> {
         let start = self.answer_start(true);
         self.pass_on(start, on_text);
-        if self.sent == 0 {
+        let calls = self.calls.finish();
+        if self.sent == 0 && calls.is_empty() {
             return Err(Problem::Empty);
         }
-        Ok(())
+        Ok(calls)
     }
 
     fn pass_on(&mut self, start: Option<usize>, on_text: &mut dyn FnMut(&str)) {
@@ -152,14 +271,139 @@ impl Reply {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn read(events: &str) -> (Vec<String>, Result<(), Problem>) {
+        let (parts, result) = read_with_tools(events);
+        (parts, result.map(|_| ()))
+    }
+
+    fn read_with_tools(events: &str) -> (Vec<String>, Result<Vec<ToolCall>, Problem>) {
         let mut parts = Vec::new();
-        let result = read_events(events.as_bytes(), Some("sk-1"), &mut |text| {
+        let result = read_events(events.as_bytes(), Some("sk-1"), true, &mut |text| {
             parts.push(text.to_string());
         });
         (parts, result)
+    }
+
+    /// A streamed piece of one or more calls.
+    fn calls(calls: &Value) -> String {
+        let chunk = json!({"choices": [{"delta": {"tool_calls": calls}}]});
+        format!("data: {chunk}\n\n")
+    }
+
+    fn call(id: &str, name: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: arguments.to_string(),
+        }
+    }
+
+    const CALLED: &str =
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
+
+    #[test]
+    fn a_call_arrives_in_pieces() {
+        let events = [
+            calls(&json!([{"index": 0, "id": "a", "type": "function",
+                "function": {"name": "look", "arguments": "{\"at\":\"th"}}])),
+            calls(&json!([{"index": 1, "id": "b", "function": {"name": "wait", "arguments": ""}}])),
+            calls(&json!([{"index": 0, "function": {"arguments": "e \\\"to"}}])),
+            calls(&json!([{"index": 1, "function": {"arguments": "{}"}}])),
+            calls(&json!([{"index": 0, "function": {"arguments": "p\\\"\"}"}}])),
+        ];
+        let (parts, result) = read_with_tools(&(events.concat() + CALLED));
+        assert!(parts.is_empty());
+        assert_eq!(
+            result,
+            Ok(vec![
+                call("a", "look", "{\"at\":\"the \\\"top\\\"\"}"),
+                call("b", "wait", "{}"),
+            ])
+        );
+    }
+
+    #[test]
+    fn calls_without_index_or_id_still_work() {
+        let events = [
+            calls(&json!([{"function": {"name": "look", "arguments": "{\"n\":"}}])),
+            calls(&json!([{"function": {"arguments": "1}"}}])),
+            calls(&json!([{"function": {"name": "wait"}}])),
+        ];
+        // Some servers say they stopped although they called.
+        let stopped = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        assert_eq!(
+            read_with_tools(&(events.concat() + stopped)).1,
+            Ok(vec![
+                call("call_1", "look", "{\"n\":1}"),
+                call("call_2", "wait", "{}")
+            ])
+        );
+        // Some number every call 0, or give two the same id.
+        let events = [
+            calls(&json!([{"index": 0, "id": "a", "function": {"name": "look"}}])),
+            calls(&json!([{"index": 0, "id": "b", "function": {"name": "wait"}}])),
+            calls(&json!([{"index": 1, "id": "a", "function": {"name": "find"}}])),
+        ];
+        assert_eq!(
+            read_with_tools(&(events.concat() + CALLED)).1,
+            Ok(vec![
+                call("a", "look", "{}"),
+                call("b", "wait", "{}"),
+                call("call_3", "find", "{}"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_reply_may_be_only_a_call() {
+        let only = calls(&json!([{"index": 0, "id": "a", "function": {"name": "look"}}]));
+        let events = says("<think>hmm</think>") + &only + CALLED;
+        assert_eq!(
+            read_with_tools(&events),
+            (Vec::new(), Ok(vec![call("a", "look", "{}")]))
+        );
+        // A call that names nothing is no call.
+        let nameless = calls(&json!([{"index": 0, "function": {"arguments": "{}"}}]));
+        assert_eq!(read(&(nameless + CALLED)).1, Err(Problem::Empty));
+        // Without tools sent, calls mean nothing.
+        let ignored = read_events((only + CALLED).as_bytes(), None, false, &mut |_| {});
+        assert_eq!(ignored, Err(Problem::Empty));
+    }
+
+    #[test]
+    fn calls_are_limited_while_they_arrive() {
+        // None of these streams is finished, so the limit is what ends them early.
+        let one = |index: usize| calls(&json!([{"index": index, "function": {"name": "look"}}]));
+        let many = |count| (0..count).map(one).collect::<String>() + "data: [DONE]\n";
+        assert_eq!(
+            read_with_tools(&many(16)).1.map(|calls| calls.len()),
+            Ok(16)
+        );
+        let endless = (0..17).map(one).collect::<String>() + "data: not read";
+        assert_eq!(read_with_tools(&endless).1, Err(Problem::CutOff));
+
+        let long = |length: usize| {
+            let piece = "a".repeat(length);
+            calls(&json!([{"index": 0, "function": {"name": "look", "arguments": piece}}]))
+        };
+        let full = long(32 * 1024) + &long(32 * 1024);
+        assert!(
+            read_with_tools(&(full.clone() + "data: [DONE]\n"))
+                .1
+                .is_ok()
+        );
+        assert_eq!(read_with_tools(&(full + &long(1))).1, Err(Problem::CutOff));
+
+        let name = "n".repeat(257);
+        let named = calls(&json!([{"index": 0, "function": {"name": name}}]));
+        assert_eq!(read_with_tools(&named).1, Err(Problem::CutOff));
+        // Nonsense is skipped.
+        let odd = calls(&json!("x")) + &calls(&json!([1, {"function": {"name": 2}}])) + &says("Hi");
+        assert_eq!(read_with_tools(&(odd + "data: [DONE]\n")).1, Ok(Vec::new()));
     }
 
     fn says(text: &str) -> String {
@@ -216,8 +460,25 @@ mod tests {
     fn one_piece_answers_work_too() {
         let mut text = String::new();
         let body = r#"{"choices":[{"message":{"content":"Hi"}}]}"#;
-        assert_eq!(read_whole(body, &mut |part| text += part), Ok(()));
+        let result = read_whole(body, true, &mut |part| text += part);
+        assert_eq!(result, Ok(Vec::new()));
         assert_eq!(text, "Hi");
-        assert_eq!(read_whole("{}", &mut |_| {}), Err(Problem::WrongAddress));
+        let result = read_whole("{}", true, &mut |_| {});
+        assert_eq!(result, Err(Problem::WrongAddress));
+    }
+
+    #[test]
+    fn one_piece_answers_can_call_too() {
+        let body = json!({"choices": [{"message": {"content": null, "tool_calls": [
+            {"id": "a", "type": "function", "function": {"name": "look", "arguments": "{\"n\":1}"}},
+            {"function": {"name": "wait", "arguments": "{}"}},
+        ]}}]});
+        assert_eq!(
+            read_whole(&body.to_string(), true, &mut |_| {}),
+            Ok(vec![
+                call("a", "look", "{\"n\":1}"),
+                call("call_2", "wait", "{}")
+            ])
+        );
     }
 }

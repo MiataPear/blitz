@@ -159,6 +159,11 @@ impl App {
                 self.stale = true;
                 return;
             }
+            // Nothing offers tools or opens a line yet.
+            Event::Called(_)
+            | Event::Replied { .. }
+            | Event::LineFailed { .. }
+            | Event::NoTools => return,
         };
         self.ui.chat_event(event, Instant::now());
         self.stale = true;

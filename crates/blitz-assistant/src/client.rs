@@ -8,9 +8,10 @@ use ureq::http::Response;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body};
 
+use crate::ToolCall;
 use crate::endpoint::Endpoint;
 use crate::key::Secret;
-use crate::problem::Problem;
+use crate::problem::{Problem, refuses_tools};
 use crate::stream::{first_event, read_events, read_whole};
 
 const CONNECT: Duration = Duration::from_secs(15);
@@ -28,6 +29,30 @@ pub(crate) struct Connection {
     pub endpoint: Endpoint,
     pub model: String,
     pub key: Option<Secret>,
+}
+
+/// What to ask a model.
+pub(crate) struct Prompt {
+    pub messages: Vec<Value>,
+    pub tools: Vec<Value>,
+    /// What to send instead of `messages` if the server turns out not to take tools.
+    pub without_tools: Option<Vec<Value>>,
+}
+
+/// Why a request got no reply.
+struct Failed {
+    problem: Problem,
+    /// The server may have refused it because of the tools.
+    refused_tools: bool,
+}
+
+impl From<Problem> for Failed {
+    fn from(problem: Problem) -> Self {
+        Self {
+            problem,
+            refused_tools: false,
+        }
+    }
 }
 
 /// How a server chose to answer.
@@ -84,7 +109,7 @@ impl Connection {
             request = request.header("Authorization", authorization);
         }
         let answer = request.call().map_err(|e| Problem::from_transport(&e))?;
-        let body = self.success(answer)?.0;
+        let body = self.success(answer).map_err(|failed| failed.problem)?.0;
         let body = read_text(body, MAX_ANSWER)?;
         let value: Value = serde_json::from_str(&body).map_err(|_| Problem::WrongAddress)?;
         let models = value["data"].as_array().ok_or(Problem::WrongAddress)?;
@@ -98,33 +123,54 @@ impl Connection {
         Ok(names)
     }
 
-    /// Ask for a reply to `messages`, passing on its text as it arrives.
+    /// Ask for a reply, passing on its text as it arrives. Returns the tools it calls.
+    ///
+    /// A server that refuses the tools is asked once more without them. If it takes that,
+    /// `on_no_tools` is told before any of the reply.
     pub fn reply(
         &self,
         agent: &Agent,
-        messages: &[Value],
+        prompt: &Prompt,
         on_text: &mut dyn FnMut(&str),
-    ) -> Result<(), Problem> {
-        match self.ask(agent, messages)? {
-            Answer::Whole(body) => read_whole(&body, on_text),
-            Answer::Events(events) => read_events(events, self.key(), on_text),
+        on_no_tools: &mut dyn FnMut(),
+    ) -> Result<Vec<ToolCall>, Problem> {
+        let mut tools = !prompt.tools.is_empty();
+        let answer = match self.ask(agent, &prompt.messages, &prompt.tools) {
+            Err(failed) if failed.refused_tools && tools => {
+                let messages = prompt.without_tools.as_ref().unwrap_or(&prompt.messages);
+                let answer = self.ask(agent, messages, &[]);
+                let answer = answer.map_err(|failed| failed.problem)?;
+                tools = false;
+                on_no_tools();
+                answer
+            }
+            answer => answer.map_err(|failed| failed.problem)?,
+        };
+        match answer {
+            Answer::Whole(body) => read_whole(&body, tools, on_text),
+            Answer::Events(events) => read_events(events, self.key(), tools, on_text),
         }
     }
 
     /// Send a short message to prove the address, key, and model work together. Stops at the first
     /// sign of a reply.
     pub fn check(&self, agent: &Agent) -> Result<(), Problem> {
-        match self.ask(agent, &[json!({"role": "user", "content": "Hi"})])? {
-            Answer::Whole(body) => match read_whole(&body, &mut |_| {}) {
-                Err(Problem::Empty) => Ok(()),
-                result => result,
+        let hello = [json!({"role": "user", "content": "Hi"})];
+        let answer = self.ask(agent, &hello, &[]);
+        match answer.map_err(|failed| failed.problem)? {
+            Answer::Whole(body) => match read_whole(&body, false, &mut |_| {}) {
+                Ok(_) | Err(Problem::Empty) => Ok(()),
+                Err(problem) => Err(problem),
             },
             Answer::Events(events) => first_event(events, self.key()),
         }
     }
 
-    fn ask(&self, agent: &Agent, messages: &[Value]) -> Result<Answer, Problem> {
-        let request = json!({"model": self.model, "messages": messages, "stream": true});
+    fn ask(&self, agent: &Agent, messages: &[Value], tools: &[Value]) -> Result<Answer, Failed> {
+        let mut request = json!({"model": self.model, "messages": messages, "stream": true});
+        if !tools.is_empty() {
+            request["tools"] = json!(tools);
+        }
         let mut post = agent
             .post(self.endpoint.url("chat/completions"))
             .header("Content-Type", "application/json");
@@ -136,22 +182,25 @@ impl Connection {
             .map_err(|e| Problem::from_transport(&e))?;
         let (body, kind) = self.success(answer)?;
         if kind.contains("application/json") {
-            return read_text(body, MAX_ANSWER).map(Answer::Whole);
+            return Ok(Answer::Whole(read_text(body, MAX_ANSWER)?));
         }
         if kind.contains("text/html") {
-            return Err(Problem::WrongAddress);
+            return Err(Problem::WrongAddress.into());
         }
         let reader = BufReader::with_capacity(BUFFER, body.into_reader());
         Ok(Answer::Events(Box::new(reader)))
     }
 
     /// The body and content type of a successful answer.
-    fn success(&self, answer: Response<Body>) -> Result<(Body, String), Problem> {
+    fn success(&self, answer: Response<Body>) -> Result<(Body, String), Failed> {
         let status = answer.status();
         let (parts, body) = answer.into_parts();
         if !status.is_success() {
             let words = read_text(body, MAX_ERROR).unwrap_or_default();
-            return Err(Problem::from_answer(status.as_u16(), &words, self.key()));
+            return Err(Failed {
+                problem: Problem::from_answer(status.as_u16(), &words, self.key()),
+                refused_tools: refuses_tools(status.as_u16(), &words),
+            });
         }
         let kind = parts.headers.get("content-type");
         let kind = kind.and_then(|kind| kind.to_str().ok()).unwrap_or_default();
