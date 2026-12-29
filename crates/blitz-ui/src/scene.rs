@@ -21,8 +21,8 @@ use crate::expenses::EXPENSES_URL;
 use crate::geometry::Rect;
 use crate::icons::Icon;
 use crate::model::{
-    DownloadState, NEW_TAB_URL, PageError, SHORTCUTS, UiModel, display_url, host, site_icon,
-    tab_title,
+    DownloadState, NEW_TAB_URL, PageError, SHORTCUTS, UiModel, WindowControlsStyle, display_url,
+    host, site_icon, tab_title,
 };
 use crate::state::{PopoverKind, UiState};
 use crate::text::{Face, TextEngine, TextStyle};
@@ -57,12 +57,12 @@ pub const READING_LINE: f32 = 21.0;
 /// Smallest window the layout supports.
 pub const MIN_WINDOW: (f32, f32) = (820.0, 600.0);
 
-const TAB_WIDTH: f32 = 195.0;
+const TAB_WIDTH: f32 = 197.0;
+const TAB_MIN_WIDTH: f32 = 48.0;
+/// Narrower tabs show no title.
 const TAB_NARROW_THRESHOLD: f32 = 90.0;
-const TAB_NARROW_WIDTH: f32 = 48.0;
-const TAB_NARROW_SELECTED_WIDTH: f32 = 164.0;
-/// The selected tab is this much wider than inactive tabs to fit its angled shoulders.
-const TAB_SELECTED_EXTRA: f32 = 12.0;
+/// Narrower tabs have no room for both the site icon and the close button.
+const TAB_ICON_AND_CLOSE_WIDTH: f32 = 72.0;
 const TAB_GAP: f32 = 4.0;
 const WINDOW_BUTTONS_WIDTH: f32 = 138.0;
 /// Empty strip kept free so the window can always be dragged.
@@ -272,6 +272,8 @@ pub struct TabItem {
     pub close: Option<Rect>,
     pub title: String,
     pub icon: Icon,
+    /// Where the icon starts inside the tab, or `None` when the close button takes its place.
+    pub icon_x: Option<f32>,
     pub selected: bool,
     pub narrow: bool,
     pub sleeping: bool,
@@ -382,6 +384,8 @@ pub struct Scene {
     pub retry_button: Option<Rect>,
     pub tab_clip: Rect,
     pub tabs: Vec<TabItem>,
+    /// How far the tab strip has slid to the left.
+    pub tab_scroll: f32,
     pub new_tab: Rect,
     pub bar_items: Vec<BarItem>,
     pub folder_divider: Option<f32>,
@@ -600,93 +604,64 @@ impl Scene {
 
     fn place_tabs(&mut self, model: &UiModel, state: &UiState, text: &mut TextEngine) {
         let bar = self.title_bar;
-        let mac_controls = model.window_controls == crate::model::WindowControlsStyle::MacOs;
-        let buttons_x = if mac_controls {
-            bar.right() - 10.0
+        let mac_controls = model.window_controls == WindowControlsStyle::MacOs;
+        let (left, buttons_x) = if mac_controls {
+            (84.0, bar.right() - 10.0)
         } else {
-            bar.right() - WINDOW_BUTTONS_WIDTH
+            (10.0, bar.right() - WINDOW_BUTTONS_WIDTH)
         };
-        let left = if mac_controls { 84.0 } else { 10.0 };
-        // Room for tabs after the new tab button (30 px plus a 10 px gap) and the drag strip.
-        let room = (buttons_x - DRAG_STRIP - 40.0 - left).max(TAB_NARROW_WIDTH);
-        let count = model.tabs.len().max(1);
+        // Room for tabs after the new tab button (30 px plus 10 px gap) and the drag strip.
+        let room = (buttons_x - DRAG_STRIP - 40.0 - left).max(TAB_MIN_WIDTH);
+        let count = model.tabs.len().max(1) as f32;
         let active = model
             .tabs
             .iter()
             .position(|t| Some(t.id) == model.active_tab);
 
-        let ideal =
-            (room - TAB_SELECTED_EXTRA - TAB_GAP * (count.saturating_sub(1) as f32)) / count as f32;
-        let narrow_mode = count > 1 && ideal < TAB_NARROW_THRESHOLD;
-        let (inactive_w, selected_w, gap) = if narrow_mode {
-            let sel = TAB_NARROW_SELECTED_WIDTH.min(room);
-            (TAB_NARROW_WIDTH, sel, 0.0)
-        } else {
-            let w = ideal.clamp(TAB_NARROW_WIDTH, TAB_WIDTH);
-            (w, w + TAB_SELECTED_EXTRA, TAB_GAP)
-        };
+        // Every tab is equally wide, so selecting one moves nothing.
+        let ideal = (room - TAB_GAP * (count - 1.0)) / count;
+        let width = ideal.clamp(TAB_MIN_WIDTH, TAB_WIDTH);
+        let step = width + TAB_GAP;
+        let narrow = width < TAB_NARROW_THRESHOLD;
+        let icon_and_close = width >= TAB_ICON_AND_CLOSE_WIDTH;
 
-        self.tab_clip = Rect::new(
-            if mac_controls { left - 10.0 } else { 0.0 },
-            bar.y,
-            if mac_controls {
-                room + 20.0
-            } else {
-                left + room + 10.0
-            },
-            bar.h,
-        );
+        let clip_left = if mac_controls { left - 10.0 } else { 0.0 };
+        self.tab_clip = Rect::new(clip_left, bar.y, left + room + 10.0 - clip_left, bar.h);
 
-        let tab_width = |index: usize| {
-            if active == Some(index) {
-                selected_w
-            } else {
-                inactive_w
-            }
-        };
-        let extra_gap = |index: usize| {
-            if narrow_mode
-                && (active == Some(index) || (index + 1 < count && active == Some(index + 1)))
-            {
-                8.0
-            } else {
-                gap
-            }
-        };
-
-        let overflow = active.map_or(0.0, |idx| {
-            let mut end = 0.0;
-            for i in 0..=idx {
-                end += tab_width(i);
-                if i < idx {
-                    end += extra_gap(i);
-                }
-            }
-            (end - room).max(0.0)
+        // With more tabs than fit at minimum width, slide the strip only as far as it takes to show
+        // the active one. A tab that is already visible stays where it is.
+        let scroll = active.map_or(state.tab_scroll, |index| {
+            let start = index as f32 * step;
+            state.tab_scroll.min(start).max(start + width - room)
         });
+        self.tab_scroll = scroll.min(count * step - TAB_GAP - room).max(0.0);
 
-        let mut x = left - overflow;
+        let mut x = left - self.tab_scroll;
         for (index, tab) in model.tabs.iter().enumerate() {
             let selected = active == Some(index);
-            let w = tab_width(index);
-            let narrow = narrow_mode && !selected;
             let sleeping = model.is_tab_sleeping(tab);
             let loading = model.is_tab_loading(tab.id);
             let shared_with_ai = state.shared_tabs.contains(&tab.id);
-            let rect = Rect::new(x, bar.y + 7.0, w, bar.h - 7.0);
-            let close = (!narrow && !sleeping)
-                .then(|| rect.child(w - if selected { 48.0 } else { 33.0 }, 0.0, 36.0, 41.0));
-            let title_room = if narrow {
-                0.0
-            } else if sleeping {
-                w - 36.0 - 34.0
+            let rect = Rect::new(x, bar.y + 7.0, width, bar.h - 7.0);
+            // The smallest tabs have room for one thing: the site, or the close button once selected.
+            let icon_x = if icon_and_close {
+                Some(14.0)
             } else {
-                close.map_or(w - 8.0, |c| c.x - rect.x + 8.0) - 36.0
+                (!selected).then_some((width - 16.0) / 2.0)
             };
+            let close_x = if icon_and_close {
+                width - 38.0
+            } else {
+                (width - 36.0) / 2.0
+            };
+            // On a sleeping tab the moon stands here, and turns into the close button when pointed at.
+            let close = (selected || !narrow).then(|| rect.child(close_x, 0.0, 36.0, 41.0));
             let title = if narrow {
                 String::new()
             } else {
-                text.fit(tab_title(tab), LABEL, title_room.max(0.0))
+                // The moon is wider than the cross.
+                let title_right = width - if sleeping { 34.0 } else { 30.0 };
+                text.fit(tab_title(tab), LABEL, (title_right - 36.0).max(0.0))
             };
             let mut a11y_label = tab_title(tab).to_string();
             if sleeping {
@@ -701,12 +676,13 @@ impl Scene {
                 close,
                 title,
                 icon: site_icon(&tab.url),
+                icon_x,
                 selected,
                 narrow,
                 sleeping,
                 loading,
                 shared_with_ai,
-                separator: !narrow_mode && index > 0 && !selected && active != Some(index - 1),
+                separator: !narrow && index > 0 && !selected && active != Some(index - 1),
             });
             self.add(Target::Tab(tab.id), rect, Role::Tab, a11y_label);
             self.set_last(true, Some(selected));
@@ -714,30 +690,18 @@ impl Scene {
                 let label = format!("Close {}", tab_title(tab));
                 self.add(Target::CloseTab(tab.id), close, Role::Button, label);
             }
-            x += w + extra_gap(index);
+            x += step;
         }
 
-        let new_tab_x = (x - if count > 0 { gap } else { 0.0 }).min(left + room)
-            + if narrow_mode { 8.0 } else { 10.0 };
-        self.new_tab = Rect::new(
-            new_tab_x.min(buttons_x - DRAG_STRIP - 30.0),
-            bar.y + 11.0,
-            30.0,
-            30.0,
-        );
-        // Tabs scrolled under the new tab button must not be clickable there.
-        let clip_left = self.tab_clip.x;
-        let clip_right = (self.new_tab.x - 4.0).min(self.tab_clip.right());
+        let new_tab_x = (x - TAB_GAP).min(left + room) + 10.0;
+        self.new_tab = Rect::new(new_tab_x, bar.y + 11.0, 30.0, 30.0);
+        // Tabs scrolled under the new tab button or the window buttons must not be clickable there.
+        let clip_right = self.new_tab.x - 4.0;
         self.regions.retain_mut(|region| {
-            if matches!(region.target, Some(Target::Tab(_) | Target::CloseTab(_))) {
-                let right = region.rect.right().min(clip_right);
-                let start = region.rect.x.max(clip_left);
-                region.rect.x = start;
-                region.rect.w = right - start;
-                region.rect.w > 0.0
-            } else {
-                true
-            }
+            let right = region.rect.right().min(clip_right);
+            region.rect.x = region.rect.x.max(clip_left);
+            region.rect.w = right - region.rect.x;
+            region.rect.w > 0.0
         });
         let new_tab = self.new_tab;
         self.add(Target::NewTab, new_tab, Role::Button, "New tab");
@@ -2000,9 +1964,9 @@ mod tests {
         assert_eq!(scene.nav_pill, Rect::new(14.0, 57.0, 88.0, 38.0));
         assert_eq!(scene.refresh_rect, Rect::new(110.0, 57.0, 38.0, 38.0));
         assert_eq!(scene.page, Rect::new(0.0, 142.0, 1440.0, 758.0));
-        assert_eq!(scene.tabs[0].rect, Rect::new(10.0, 7.0, 207.0, 41.0));
-        assert_eq!(scene.tabs[1].rect.x.to_bits(), 221.0_f32.to_bits());
-        assert_eq!(scene.tabs[5].rect.x.to_bits(), 1017.0_f32.to_bits());
+        assert_eq!(scene.tabs[0].rect, Rect::new(10.0, 7.0, 197.0, 41.0));
+        assert_eq!(scene.tabs[1].rect.x.to_bits(), 211.0_f32.to_bits());
+        assert_eq!(scene.tabs[5].rect.x.to_bits(), 1015.0_f32.to_bits());
         assert_eq!(scene.new_tab, Rect::new(1222.0, 11.0, 30.0, 30.0));
         let start = scene.start.expect("start page");
         assert_eq!(start.search, Rect::new(391.0, 446.0, 658.0, 56.0));
@@ -2031,13 +1995,36 @@ mod tests {
     }
 
     #[test]
-    fn narrow_window_collapses_inactive_tabs_to_icons() {
-        let scene = build(820.0, 600.0, &model(9), &UiState::default());
+    fn narrow_window_collapses_tabs_to_icons() {
+        let scene = build(820.0, 600.0, &model(14), &UiState::default());
         assert_eq!(scene.address, Rect::new(266.0, 56.0, 288.0, 40.0));
-        assert_eq!(scene.tabs[0].rect.w.to_bits(), 164.0_f32.to_bits());
-        assert!(!scene.tabs[0].narrow);
-        assert!(scene.tabs[1].narrow);
-        assert_eq!(scene.tabs[1].rect.w.to_bits(), 48.0_f32.to_bits());
+        for tab in &scene.tabs {
+            assert_eq!(tab.rect.w.to_bits(), 48.0_f32.to_bits());
+            assert!(tab.narrow && tab.title.is_empty());
+            // The selected tab swaps its icon for the close button.
+            assert_eq!(tab.icon_x.is_none(), tab.selected);
+            assert_eq!(tab.close.is_some(), tab.selected);
+        }
+    }
+
+    #[test]
+    fn selecting_a_visible_tab_moves_nothing() {
+        // Few tabs, shrunken tabs, and more tabs than fit.
+        for count in [6, 14, 60] {
+            let mut model = model(count);
+            let mut state = UiState::default();
+            model.active_tab = Some(TabId(count));
+            let before = build(1000.0, 700.0, &model, &state);
+            state.tab_scroll = before.tab_scroll;
+            for id in count - 5..count {
+                model.active_tab = Some(TabId(id));
+                let after = build(1000.0, 700.0, &model, &state);
+                assert_eq!(after.new_tab, before.new_tab);
+                for (a, b) in after.tabs.iter().zip(&before.tabs) {
+                    assert_eq!(a.rect, b.rect);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2062,6 +2049,18 @@ mod tests {
                 assert!(apart, "{} overlaps {}", a.label, b.label);
             }
         }
+    }
+
+    #[test]
+    fn a_sleeping_tab_can_be_closed_where_its_moon_is() {
+        let mut model = model(3);
+        model.tabs[1].state = TabState::Hibernated;
+        model.tabs[1].url = "https://example.com".to_string();
+        let scene = build(1440.0, 900.0, &model, &UiState::default());
+        let tab = &scene.tabs[1];
+        assert!(tab.sleeping && !tab.narrow);
+        let hit = scene.hit(tab.rect.right() - 20.0, tab.rect.y + 20.0);
+        assert_eq!(hit.and_then(|r| r.target), Some(Target::CloseTab(tab.id)));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 mod chat;
 mod context;
+mod tabs;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -225,6 +226,8 @@ pub struct UiState {
     pub(crate) menu_anchor: Rect,
     /// The clipboard has text. The app checks when a text field's menu opens.
     pub can_paste: bool,
+    /// How far the tab strip has slid, so it only moves again when it has to.
+    pub(crate) tab_scroll: f32,
 }
 
 impl Default for UiState {
@@ -261,6 +264,7 @@ impl Default for UiState {
             popover: None,
             menu_anchor: Rect::default(),
             can_paste: true,
+            tab_scroll: 0.0,
         }
     }
 }
@@ -417,6 +421,11 @@ pub struct Ui {
     pub(crate) ai_motion: Transition,
     pub(crate) switch_motion: Transition,
     pub(crate) reload_motion: Transition,
+    pub(crate) tab_slide: Option<tabs::TabSlide>,
+    pub(crate) tab_hover: Vec<tabs::HoverFade>,
+    /// The page the star belongs to, and whether it is bookmarked.
+    star: Option<(String, bool)>,
+    pub(crate) star_motion: Transition,
     pub(crate) ads_counter: RollingCounter,
     pub(crate) trackers_counter: RollingCounter,
     pub(crate) tab_flight: Option<TabFlight>,
@@ -468,6 +477,10 @@ impl Ui {
             ai_motion: Transition::at(0.0),
             switch_motion: Transition::at(1.0),
             reload_motion: Transition::at(0.0),
+            tab_slide: None,
+            tab_hover: Vec::new(),
+            star: None,
+            star_motion: Transition::at(0.0),
             ads_counter: RollingCounter::default(),
             trackers_counter: RollingCounter::default(),
             tab_flight: None,
@@ -570,7 +583,11 @@ impl Ui {
             now,
         );
 
-        self.scene = Scene::build(width, height, model, &self.state, &mut self.text);
+        let scene = Scene::build(width, height, model, &self.state, &mut self.text);
+        let before = std::mem::replace(&mut self.scene, scene);
+        self.state.tab_scroll = self.scene.tab_scroll;
+        self.slide_tabs(&before);
+        self.fill_star(model, now);
         if let Some(ContextMenu::Field(field)) = self.context_menu()
             && self
                 .scene
@@ -597,7 +614,27 @@ impl Ui {
         }
         let (x, y) = self.pointer;
         self.hovered = self.hit(x, y);
+        self.fade_tab_hover(now);
         self.update_tooltip(model, now);
+    }
+
+    /// Fill the star when the page on screen is bookmarked, and empty it when that is undone.
+    /// Going to another page shows that page's star at once.
+    fn fill_star(&mut self, model: &UiModel, now: Instant) {
+        let saved = self.scene.region(Target::Star).and_then(|r| r.selected);
+        let star = saved.and_then(|saved| Some((model.active()?.url.clone(), saved)));
+        if star == self.star {
+            return;
+        }
+        let fill = if saved == Some(true) { 1.0 } else { 0.0 };
+        let same_page = matches!((&self.star, &star), (Some((a, _)), Some((b, _))) if a == b);
+        if same_page {
+            let duration = self.motion_duration(motion::MOVE);
+            self.star_motion.go(fill, duration, Easing::Out, now);
+        } else {
+            self.star_motion = Transition::at(fill);
+        }
+        self.star = star;
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Target> {
@@ -781,6 +818,7 @@ impl Ui {
             &self.ai_motion,
             &self.switch_motion,
             &self.reload_motion,
+            &self.star_motion,
             &self.voice_motion,
         ];
         let spinner_active = !self.state.reduced_motion
@@ -793,6 +831,8 @@ impl Ui {
             || self.ads_counter.is_active(now)
             || self.trackers_counter.is_active(now)
             || self.tab_flight.as_ref().is_some_and(|f| f.is_active(now))
+            || self.tab_slide.is_some()
+            || self.tab_hover.iter().any(|fade| fade.is_active(now))
             || self
                 .ai_suggestion_stagger
                 .is_some_and(|s| now.saturating_duration_since(s) < motion::STAGGER_MAX)
@@ -875,6 +915,7 @@ impl Ui {
         let changed = hovered != self.hovered;
         self.hovered = hovered;
         if changed {
+            self.fade_tab_hover(now);
             if let Some(prev) = self.tooltip_target
                 && self.is_tooltip_visible(prev, now)
             {
@@ -903,6 +944,7 @@ impl Ui {
     pub fn pointer_left(&mut self) {
         self.pointer = (-1.0, -1.0);
         self.hovered = None;
+        self.fade_tab_hover(Instant::now());
         self.tooltip_target = None;
         self.tooltip_since = None;
         self.scene.tooltip = None;

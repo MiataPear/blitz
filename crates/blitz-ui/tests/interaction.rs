@@ -2093,3 +2093,33 @@ fn nothing_moves_while_a_menu_is_open() {
     app.right_click_at(x, y);
     assert_eq!(app.ui.next_frame(app.now + Duration::from_secs(2)), None);
 }
+
+#[test]
+fn bookmarking_a_page_animates_the_star_once() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    let star = |app: &Harness| {
+        let region = app.ui.scene().region(Target::Star).expect("star");
+        region.selected
+    };
+    assert_eq!(star(&app), Some(false));
+    paint_at(&mut app, 1000);
+
+    let commands = app.key(Key::Char('d'), CTRL);
+    assert!(matches!(
+        commands.as_slice(),
+        [UiCommand::Browser(BrowserCommand::ToggleBookmark { url, .. })] if url == "https://servo.org/"
+    ));
+    app.model.bookmarks = vec![Bookmark {
+        id: 1,
+        url: "https://servo.org/".to_string(),
+        title: String::new(),
+        folder: "default".to_string(),
+        created_at: 0,
+    }];
+    app.now = Instant::now();
+    app.layout();
+    assert_eq!(star(&app), Some(true));
+    assert!(paint_at(&mut app, 0).is_some());
+    let done = paint_at(&mut app, 300);
+    assert!(done.is_none(), "filled in under 300 ms");
+}

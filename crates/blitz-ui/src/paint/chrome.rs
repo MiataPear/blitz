@@ -6,9 +6,9 @@ use femtovg::{LineCap, Paint, Path, Renderer};
 
 use crate::geometry::{Corner, Rect, angled_tab_path};
 use crate::icons::Icon;
-use crate::model::{NEW_TAB_URL, display_url};
+use crate::model::{NEW_TAB_URL, WindowControlsStyle, display_url};
 use crate::paint::Painter;
-use crate::scene::{ADDRESS_TEXT, LABEL, Target};
+use crate::scene::{ADDRESS_TEXT, LABEL, TabItem, Target};
 use crate::text::{Face, TextStyle};
 use crate::theme::{self, with_alpha};
 
@@ -25,107 +25,69 @@ impl<R: Renderer> Painter<'_, R> {
         let clip = scene.tab_clip;
         self.canvas
             .intersect_scissor(clip.x, clip.y, clip.w, clip.h);
-        for tab in &scene.tabs {
-            let target = Target::Tab(tab.id);
-            let hovered = self.hovered(target) || self.hovered(Target::CloseTab(tab.id));
+        let shown = self.ui.shown_tabs(scene);
+        let mut highlight_before = 0.0_f32;
+        for view in &shown.tabs {
+            let tab = &view.item;
+            let highlight = self.ui.hover_amount(Target::Tab(tab.id), self.now);
+            self.canvas.save();
+            self.canvas.set_global_alpha(view.opacity);
+            if let Some(left) = view.clip_left {
+                let width = (clip.right() - left).max(0.0);
+                self.canvas.intersect_scissor(left, clip.y, width, clip.h);
+            }
             if tab.selected {
                 let path = angled_tab_path(tab.rect);
                 self.canvas
                     .fill_path(&path, &Paint::color(theme::SURFACE_TOOLBAR));
-            } else if hovered {
+            } else if highlight > 0.0 {
                 let hover = Rect::new(tab.rect.x, tab.rect.y + 4.0, tab.rect.w, 32.0);
                 self.shape(
                     hover,
                     theme::RADIUS_TAB_HOVER,
                     Corner::Round,
-                    theme::SURFACE_SEARCH,
+                    with_alpha(theme::SURFACE_SEARCH, highlight),
                 );
             }
-            if tab.separator {
+            // The highlight of a hovered tab stands in for the lines on both sides of it.
+            let line = 1.0 - highlight.max(highlight_before);
+            highlight_before = highlight;
+            if tab.separator && line > 0.0 {
                 let rect = Rect::new(tab.rect.x - 3.0, 17.0, 1.0, 19.0);
-                self.rect(rect, theme::SURFACE_CONTROL);
+                self.rect(rect, with_alpha(theme::SURFACE_CONTROL, line));
             }
-
-            let icon_x = if tab.narrow {
-                16.0
-            } else if tab.selected {
-                14.0
-            } else {
-                12.0
-            };
-            let icon_rect = Rect::new(tab.rect.x + icon_x, tab.rect.y + 12.0, 16.0, 16.0);
-            if tab.loading {
-                let angle = self.spinner_angle();
-                self.icon_rotated(Icon::Loading, icon_rect, angle, Some(theme::ICON_NEUTRAL));
-            } else {
-                if tab.sleeping {
-                    self.canvas.save();
-                    self.canvas.set_global_alpha(0.5);
-                }
-                self.icon(tab.icon, icon_rect, None);
-                if tab.sleeping {
-                    self.canvas.restore();
-                }
-            }
-
-            // Shared with Bolt's white sparkle badge.
-            if tab.shared_with_ai {
-                let badge = if tab.selected {
-                    (
-                        Icon::SharedBadgeSelected,
-                        Rect::new(tab.rect.x + 22.0, tab.rect.y + 19.0, 14.0, 14.0),
-                    )
-                } else {
-                    (
-                        Icon::SharedBadge,
-                        Rect::new(tab.rect.x + 20.0, tab.rect.y + 19.0, 14.0, 14.0),
-                    )
-                };
-                self.icon(badge.0, badge.1, None);
-            }
-
-            // Narrow sleeping moon badge.
-            if tab.narrow && tab.sleeping {
-                let bx = tab.rect.x + 24.0;
-                let by = tab.rect.y + 19.0;
-                self.circle(bx + 7.0, by + 7.0, 7.0, theme::SURFACE_TABS);
-                self.icon(Icon::Moon, Rect::new(bx + 1.5, by + 1.5, 11.0, 11.0), None);
+            if let Some(icon_x) = tab.icon_x {
+                self.tab_icon(tab, tab.rect.x + icon_x, view.opacity);
             }
 
             if !tab.narrow {
                 let color = if tab.sleeping {
                     theme::TEXT_MUTED
-                } else if tab.selected || hovered {
+                } else if tab.selected || highlight > 0.5 {
                     theme::TEXT_PRIMARY
                 } else {
                     theme::TEXT_SECONDARY
                 };
-                self.text(
-                    &tab.title,
-                    LABEL,
-                    color,
-                    tab.rect.x + 36.0,
-                    tab.rect.y + 12.0,
-                );
-                if tab.sleeping {
-                    self.icon(
-                        Icon::Moon,
-                        Rect::new(tab.rect.right() - 28.0, tab.rect.y + 12.0, 16.0, 16.0),
-                        None,
-                    );
-                } else if let Some(close) = tab.close {
-                    let (cx, cy) = (close.x + 18.0, tab.rect.y + 20.5);
-                    if self.hovered(Target::CloseTab(tab.id)) {
-                        let circle = Rect::centered(cx, cy, 22.0, 22.0);
-                        self.rounded(circle, 9.0, theme::STROKE_ADDRESS);
-                    }
-                    self.cross(cx, cy, 3.9, 0.9, theme::ICON_WINDOW);
+                let (x, y) = (tab.rect.x + 36.0, tab.rect.y + 12.0);
+                self.canvas.save();
+                if self.ui.tab_slide.is_some() {
+                    // The title is cut to fit the final width, which a growing tab has yet to reach.
+                    let right = tab.rect.right() - if tab.sleeping { 34.0 } else { 30.0 };
+                    let width = (right - x).max(0.0);
+                    self.canvas
+                        .intersect_scissor(x, tab.rect.y, width, tab.rect.h);
                 }
+                self.text(&tab.title, LABEL, color, x, y);
+                self.canvas.restore();
             }
+            if let Some(close) = tab.close {
+                self.tab_close(tab, close, view.opacity);
+            }
+            self.canvas.restore();
         }
         self.canvas.restore();
 
-        let button = scene.new_tab;
+        let button = shown.new_tab;
         let color = if self.hovered(Target::NewTab) {
             theme::SURFACE_CONTROL
         } else {
@@ -145,8 +107,78 @@ impl<R: Renderer> Painter<'_, R> {
         self.window_buttons();
     }
 
+    /// The close button. On a sleeping tab it is a moon until the pointer or keyboard gets to it.
+    fn tab_close(&mut self, tab: &TabItem, close: Rect, opacity: f32) {
+        let target = Target::CloseTab(tab.id);
+        let (cx, cy) = (close.x + 18.0, tab.rect.y + 20.5);
+        let pointed = self.ui.hover_amount(target, self.now);
+        if pointed > 0.0 {
+            let circle = Rect::centered(cx, cy, 22.0, 22.0);
+            self.rounded(circle, 9.0, with_alpha(theme::STROKE_ADDRESS, pointed));
+        }
+        let focused = self.ui.focus_visible && self.ui.focus == Some(target);
+        let awake = tab.narrow || !tab.sleeping || focused;
+        let cross = if awake { 1.0 } else { pointed };
+        // The one arriving grows to full size while the one leaving shrinks.
+        let size = |shown: f32| {
+            if self.ui.state.reduced_motion {
+                1.0
+            } else {
+                0.7 + 0.3 * shown
+            }
+        };
+        let (moon_size, cross_size) = (size(1.0 - cross), size(cross));
+        if cross < 1.0 {
+            self.scaled((cx, cy), moon_size, |p| {
+                p.canvas.set_global_alpha(opacity * (1.0 - cross));
+                p.icon(Icon::Moon, Rect::centered(cx, cy - 0.5, 16.0, 16.0), None);
+            });
+        }
+        if cross > 0.0 {
+            self.scaled((cx, cy), cross_size, |p| {
+                p.cross(cx, cy, 3.9, 0.9, with_alpha(theme::ICON_WINDOW, cross));
+            });
+        }
+    }
+
+    /// The site icon with its badges, or a spinner while the page loads.
+    fn tab_icon(&mut self, tab: &TabItem, x: f32, opacity: f32) {
+        let icon_rect = Rect::new(x, tab.rect.y + 12.0, 16.0, 16.0);
+        if tab.loading {
+            let angle = self.spinner_angle();
+            self.icon_rotated(Icon::Loading, icon_rect, angle, Some(theme::ICON_NEUTRAL));
+        } else {
+            if tab.sleeping {
+                self.canvas.save();
+                self.canvas.set_global_alpha(opacity * 0.5);
+            }
+            self.icon(tab.icon, icon_rect, None);
+            if tab.sleeping {
+                self.canvas.restore();
+            }
+        }
+
+        // Shared with Bolt's white sparkle badge.
+        let badge = icon_rect.child(8.0, 7.0, 14.0, 14.0);
+        if tab.shared_with_ai {
+            let icon = if tab.selected {
+                Icon::SharedBadgeSelected
+            } else {
+                Icon::SharedBadge
+            };
+            self.icon(icon, badge, None);
+        }
+
+        // Narrow sleeping moon badge.
+        if tab.narrow && tab.sleeping {
+            let (cx, cy) = badge.center();
+            self.circle(cx, cy, 7.0, theme::SURFACE_TABS);
+            self.icon(Icon::Moon, badge.child(1.5, 1.5, 11.0, 11.0), None);
+        }
+    }
+
     fn window_buttons(&mut self) {
-        if self.model.window_controls == crate::model::WindowControlsStyle::MacOs {
+        if self.model.window_controls == WindowControlsStyle::MacOs {
             self.mac_window_buttons();
             return;
         }
@@ -419,16 +451,25 @@ impl<R: Renderer> Painter<'_, R> {
             self.text_centered(&label, ADDRESS_TEXT, theme::TEXT_ADDRESS, cx, rect.y + 11.0);
             if self.scene.region(Target::Star).is_some() {
                 let star = rect.child(rect.w - 33.0, 10.0, 20.0, 20.0);
-                let saved = self.scene.region(Target::Star).and_then(|r| r.selected) == Some(true);
-                let tint = if saved {
-                    Some(theme::ACCENT_MAIN)
-                } else if self.hovered(Target::Star) {
-                    Some(theme::TEXT_PRIMARY)
+                let fill = self.ui.star_motion.value(self.now);
+                let rest = if self.hovered(Target::Star) {
+                    theme::TEXT_PRIMARY
                 } else {
-                    None
+                    theme::ICON_NEUTRAL
                 };
+                let outline = theme::mix(rest, theme::ACCENT_MAIN, fill);
                 let scale = self.press_scale(Target::Star);
-                self.scaled(star.center(), scale, |p| p.icon(Icon::Star, star, tint));
+                self.scaled(star.center(), scale, |p| {
+                    if fill > 0.0 {
+                        // Grows from the middle until it meets the outline.
+                        let (cx, cy) = star.center();
+                        let size = star.w * (0.3 + 0.7 * fill);
+                        let solid = Rect::centered(cx, cy, size, size);
+                        let color = with_alpha(theme::ACCENT_MAIN, fill);
+                        p.art.icons.draw_solid(p.canvas, Icon::Star, solid, color);
+                    }
+                    p.icon(Icon::Star, star, Some(outline));
+                });
             }
         }
     }

@@ -123,6 +123,24 @@ impl IconSet {
         canvas.restore();
     }
 
+    /// Fill the outline of `icon` with one colour.
+    pub fn draw_solid<R: Renderer>(
+        &self,
+        canvas: &mut Canvas<R>,
+        icon: Icon,
+        rect: Rect,
+        color: Color,
+    ) {
+        let drawing = self.drawing(icon);
+        canvas.save();
+        canvas.translate(rect.x, rect.y);
+        canvas.scale(rect.w / drawing.width, rect.h / drawing.height);
+        for shape in &drawing.shapes {
+            canvas.fill_path(&shape.path, &Paint::color(color));
+        }
+        canvas.restore();
+    }
+
     /// Draw `icon` rotated around the centre of `rect`.
     pub fn draw_rotated<R: Renderer>(
         &self,

@@ -1,0 +1,469 @@
+//! Movement in the tab strip. New tabs slide out from behind the tab before them and closed ones
+//! slide back, while the rest make room or close the gap. Highlights fade with the pointer.
+
+use std::time::{Duration, Instant};
+
+use blitz_runtime::blitz_core::TabId;
+
+use crate::geometry::Rect;
+use crate::motion::{self, Easing, Transition};
+use crate::scene::{Scene, TabItem, Target};
+use crate::state::Ui;
+
+/// How far a selected tab's shoulder reaches over the tab before it.
+const SHOULDER_OVERLAP: f32 = 6.0;
+
+/// The most a single frame moves the slide along, so a slow frame pauses it instead of skipping it.
+const LONGEST_STEP: Duration = Duration::from_millis(34);
+
+/// The tab strip on its way to the layout in [`Scene`]. Clicks already use the final layout.
+#[derive(Debug)]
+pub(crate) struct TabSlide {
+    /// Where each tab was drawn when the last one opened or closed.
+    from: Vec<(TabId, Rect)>,
+    button_from: Rect,
+    /// Tabs still coming out from behind their neighbour.
+    entering: Vec<TabId>,
+    /// Closed tabs still going back behind theirs.
+    leaving: Vec<Leaving>,
+    elapsed: Duration,
+    /// When the last frame was drawn. `None` until the first one, however long that takes.
+    drawn: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct Leaving {
+    /// The tab as it was last drawn.
+    item: TabItem,
+    /// The tab it goes behind, or `None` for the edge of the window.
+    behind: Option<TabId>,
+    opacity: f32,
+}
+
+/// The tab strip as it should be drawn right now.
+#[derive(Debug, Clone)]
+pub(crate) struct ShownTabs {
+    pub(crate) tabs: Vec<ShownTab>,
+    pub(crate) new_tab: Rect,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ShownTab {
+    pub(crate) item: TabItem,
+    /// Nothing left of this may be drawn, so the tab stays behind its neighbour.
+    pub(crate) clip_left: Option<f32>,
+    pub(crate) opacity: f32,
+}
+
+/// How strongly a tab or its close button shows that the pointer is on it.
+#[derive(Debug)]
+pub(crate) struct HoverFade {
+    target: Target,
+    amount: Transition,
+}
+
+impl HoverFade {
+    pub(crate) fn is_active(&self, now: Instant) -> bool {
+        self.amount.is_active(now)
+    }
+}
+
+/// `item` moved to `rect`, with its close button at the same distance from the right edge.
+fn moved(item: &TabItem, rect: Rect) -> TabItem {
+    let mut moved = item.clone();
+    moved.close = item.close.map(|close| Rect {
+        x: rect.right() - (item.rect.right() - close.x),
+        ..close
+    });
+    moved.rect = rect;
+    moved
+}
+
+impl TabSlide {
+    fn show(&self, scene: &Scene) -> ShownTabs {
+        let t = self.elapsed.as_secs_f32() / motion::TAB_SLIDE.as_secs_f32();
+        let t = Easing::Glide.apply(t);
+        let mix = |from: f32, to: f32| from + (to - from) * t;
+
+        // Closed tabs go behind `edge`, which itself ends up at `edge_to`.
+        let leave = |tabs: &mut Vec<ShownTab>, behind: Option<TabId>, edge: f32, edge_to: f32| {
+            for closed in self.leaving.iter().filter(|c| c.behind == behind) {
+                let from = closed.item.rect;
+                let x = mix(from.x, edge_to - from.w);
+                tabs.push(ShownTab {
+                    item: moved(&closed.item, Rect { x, ..from }),
+                    clip_left: Some(edge - SHOULDER_OVERLAP * (1.0 - t)),
+                    opacity: closed.opacity * (1.0 - t),
+                });
+            }
+        };
+
+        let mut tabs = Vec::with_capacity(scene.tabs.len() + self.leaving.len());
+        let start = scene.tabs.first().map_or(0.0, |tab| tab.rect.x);
+        leave(&mut tabs, None, start, start);
+        let mut edge = None;
+        for tab in &scene.tabs {
+            let to = tab.rect;
+            let from = self.from.iter().find(|(id, _)| *id == tab.id);
+            let from = from.map_or(to, |(_, rect)| *rect);
+            let rect = Rect::new(mix(from.x, to.x), to.y, mix(from.w, to.w), to.h);
+            tabs.push(ShownTab {
+                item: moved(tab, rect),
+                clip_left: edge
+                    .filter(|_| self.entering.contains(&tab.id))
+                    .map(|edge: f32| edge - SHOULDER_OVERLAP * t),
+                opacity: 1.0,
+            });
+            leave(&mut tabs, Some(tab.id), rect.right(), to.right());
+            edge = Some(rect.right());
+        }
+        ShownTabs {
+            tabs,
+            new_tab: Rect {
+                x: mix(self.button_from.x, scene.new_tab.x),
+                ..scene.new_tab
+            },
+        }
+    }
+}
+
+impl Ui {
+    /// The tab strip of `scene`, moved while a tab opens or closes.
+    pub(crate) fn shown_tabs(&self, scene: &Scene) -> ShownTabs {
+        if let Some(slide) = &self.tab_slide {
+            return slide.show(scene);
+        }
+        let resting = |item: &TabItem| ShownTab {
+            item: item.clone(),
+            clip_left: None,
+            opacity: 1.0,
+        };
+        ShownTabs {
+            tabs: scene.tabs.iter().map(resting).collect(),
+            new_tab: scene.new_tab,
+        }
+    }
+
+    /// Move the slide along by the time since the last frame. The first frame shows its start.
+    pub(crate) fn advance_tab_slide(&mut self, now: Instant) {
+        let Some(slide) = &mut self.tab_slide else {
+            return;
+        };
+        if let Some(drawn) = slide.drawn {
+            slide.elapsed += now.saturating_duration_since(drawn).min(LONGEST_STEP);
+        }
+        slide.drawn = Some(now);
+        if slide.elapsed >= motion::TAB_SLIDE {
+            self.tab_slide = None;
+        }
+    }
+
+    /// Start sliding when the layout that replaced `before` has other tabs.
+    pub(crate) fn slide_tabs(&mut self, before: &Scene) {
+        let after = &self.scene.tabs;
+        let has = |tabs: &[TabItem], id: TabId| tabs.iter().any(|tab| tab.id == id);
+        let kept = before.tabs.iter().filter(|tab| has(after, tab.id)).count();
+        // Nothing slides when the window opens or is resized.
+        if kept == 0 || before.size != self.scene.size || self.state.reduced_motion {
+            self.tab_slide = None;
+            return;
+        }
+        if kept == before.tabs.len() && kept == after.len() {
+            return;
+        }
+
+        // Tabs that were still sliding continue from wherever they had got to.
+        let shown = self.shown_tabs(before);
+        let mut entering: Vec<TabId> = after
+            .iter()
+            .map(|tab| tab.id)
+            .filter(|id| !has(&before.tabs, *id))
+            .collect();
+        if let Some(slide) = self.tab_slide.take() {
+            entering.extend(slide.entering);
+        }
+
+        let mut leaving = Vec::new();
+        let mut behind = None;
+        for tab in &shown.tabs {
+            if has(after, tab.item.id) {
+                behind = Some(tab.item.id);
+            } else {
+                leaving.push(Leaving {
+                    item: tab.item.clone(),
+                    behind,
+                    opacity: tab.opacity,
+                });
+            }
+        }
+
+        let mut from: Vec<(TabId, Rect)> = Vec::with_capacity(after.len());
+        for tab in after {
+            let known = shown.tabs.iter().find(|old| old.item.id == tab.id);
+            let start = known.map_or_else(
+                || Rect {
+                    // Hidden behind the tab before it, right edges together.
+                    x: from.last().map_or(tab.rect.x, |(_, rect)| rect.right()) - tab.rect.w,
+                    ..tab.rect
+                },
+                |old| old.item.rect,
+            );
+            from.push((tab.id, start));
+        }
+        self.tab_slide = Some(TabSlide {
+            from,
+            button_from: shown.new_tab,
+            entering,
+            leaving,
+            elapsed: Duration::ZERO,
+            drawn: None,
+        });
+    }
+
+    /// Follow the pointer to another tab or close button.
+    pub(crate) fn fade_tab_hover(&mut self, now: Instant) {
+        let pointed = match self.hovered {
+            Some(Target::Tab(id)) => [Some(Target::Tab(id)), None],
+            Some(Target::CloseTab(id)) => [Some(Target::Tab(id)), Some(Target::CloseTab(id))],
+            _ => [None, None],
+        };
+        self.tab_hover
+            .retain(|fade| fade.amount.target() > 0.0 || fade.is_active(now));
+        for target in pointed.into_iter().flatten() {
+            if !self.tab_hover.iter().any(|fade| fade.target == target) {
+                self.tab_hover.push(HoverFade {
+                    target,
+                    amount: Transition::at(0.0),
+                });
+            }
+        }
+        for fade in &mut self.tab_hover {
+            let to = if pointed.contains(&Some(fade.target)) {
+                1.0
+            } else {
+                0.0
+            };
+            if fade.amount.target().to_bits() != f32::to_bits(to) {
+                fade.amount.go(to, motion::HOVER, Easing::Glide, now);
+            }
+        }
+    }
+
+    /// From 0 to 1: whether the pointer is on a tab or its close button.
+    pub(crate) fn hover_amount(&self, target: Target, now: Instant) -> f32 {
+        self.tab_hover
+            .iter()
+            .find(|fade| fade.target == target)
+            .map_or(0.0, |fade| fade.amount.value(now))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{NEW_TAB_URL, UiModel};
+    use blitz_runtime::TabSnapshot;
+    use blitz_runtime::blitz_core::TabState;
+
+    const FRAME: Duration = Duration::from_millis(16);
+
+    fn add_tab(model: &mut UiModel) {
+        let id = TabId(model.tabs.iter().map(|tab| tab.id.0).max().unwrap_or(0) + 1);
+        model.tabs.push(TabSnapshot {
+            id,
+            url: NEW_TAB_URL.to_string(),
+            title: String::new(),
+            state: TabState::Background,
+            pinned: false,
+            can_go_back: false,
+            can_go_forward: false,
+        });
+        model.active_tab = Some(id);
+    }
+
+    fn open(count: usize) -> (Ui, UiModel) {
+        let (mut ui, mut model) = (Ui::new(), UiModel::default());
+        for _ in 0..count {
+            add_tab(&mut model);
+        }
+        layout(&mut ui, &model);
+        (ui, model)
+    }
+
+    fn layout(ui: &mut Ui, model: &UiModel) {
+        ui.layout(1440.0, 900.0, model);
+    }
+
+    fn shown(ui: &Ui) -> ShownTabs {
+        ui.shown_tabs(&ui.scene)
+    }
+
+    /// Draw `count` frames, one every 16 ms.
+    fn frames(ui: &mut Ui, now: &mut Instant, count: usize) {
+        for _ in 0..count {
+            ui.advance_tab_slide(*now);
+            *now += FRAME;
+        }
+    }
+
+    /// How much of a tab sticks out from behind the one before it.
+    fn visible_width(tab: &ShownTab) -> f32 {
+        let left = tab.clip_left.unwrap_or(f32::MIN).max(tab.item.rect.x);
+        tab.item.rect.right() - left
+    }
+
+    fn assert_at_rest(ui: &Ui) {
+        assert!(ui.tab_slide.is_none());
+        let end = shown(ui);
+        assert_eq!(end.new_tab, ui.scene.new_tab);
+        assert_eq!(end.tabs.len(), ui.scene.tabs.len());
+        for (shown, tab) in end.tabs.iter().zip(&ui.scene.tabs) {
+            assert_eq!(shown.item.rect, tab.rect);
+            assert_eq!(shown.clip_left, None);
+        }
+    }
+
+    #[test]
+    fn a_new_tab_slides_out_from_behind_the_last_one() {
+        // Tabs at full width, tabs that shrink to make room, and tabs that scroll.
+        for count in [2, 9, 60] {
+            let (mut ui, mut model) = open(count);
+            assert!(ui.tab_slide.is_none(), "tabs from last time just appear");
+            let before = ui.scene.clone();
+            add_tab(&mut model);
+            layout(&mut ui, &model);
+
+            let start = shown(&ui);
+            assert_eq!(start.new_tab, before.new_tab);
+            for (shown, old) in start.tabs.iter().zip(&before.tabs) {
+                assert_eq!(shown.item.rect, old.rect);
+            }
+            let [.., last, new] = start.tabs.as_slice() else {
+                panic!("two tabs");
+            };
+            assert!((new.item.rect.right() - last.item.rect.right()).abs() < 0.01);
+            assert_eq!(new.clip_left, Some(last.item.rect.right()));
+
+            frames(&mut ui, &mut Instant::now(), 20);
+            assert_at_rest(&ui);
+        }
+    }
+
+    #[test]
+    fn a_closed_tab_slides_back_while_the_rest_close_the_gap() {
+        for count in [3, 9, 60] {
+            for closed in [0, 1, count - 1] {
+                let (mut ui, mut model) = open(count);
+                let before = shown(&ui);
+                let id = model.tabs.remove(closed).id;
+                model.active_tab = Some(model.tabs[0].id);
+                layout(&mut ui, &model);
+
+                // At first everything is where it was, and the closed tab is still there.
+                let start = shown(&ui);
+                assert_eq!(start.new_tab, before.new_tab);
+                assert_eq!(start.tabs.len(), count);
+                for (now, old) in start.tabs.iter().zip(&before.tabs) {
+                    assert_eq!(now.item.id, old.item.id);
+                    assert!((now.item.rect.x - old.item.rect.x).abs() < 0.01);
+                }
+
+                let mut now = Instant::now();
+                frames(&mut ui, &mut now, 6);
+                let middle = shown(&ui);
+                let ghost = &middle.tabs[closed];
+                assert_eq!(ghost.item.id, id);
+                assert!(visible_width(ghost) < ghost.item.rect.w * 0.9);
+                assert!(ghost.opacity > 0.0 && ghost.opacity < 1.0);
+
+                frames(&mut ui, &mut now, 20);
+                assert_at_rest(&ui);
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_first_frame_does_not_use_up_the_slide() {
+        let (mut ui, mut model) = open(3);
+        add_tab(&mut model);
+        layout(&mut ui, &model);
+        let start = shown(&ui).new_tab.x;
+        let end = ui.scene.new_tab.x;
+
+        // Measured on Windows: the frame after a new tab page's first one comes 99 ms later.
+        let now = Instant::now() + Duration::from_millis(500);
+        ui.advance_tab_slide(now);
+        assert!((shown(&ui).new_tab.x - start).abs() < 0.01);
+        ui.advance_tab_slide(now + Duration::from_millis(99));
+        let progress = (shown(&ui).new_tab.x - start) / (end - start);
+        assert!(progress > 0.0 && progress < 0.5, "{progress}");
+        assert!(ui.next_frame(now).is_some());
+    }
+
+    #[test]
+    fn opening_and_closing_quickly_does_not_make_tabs_jump() {
+        let (mut ui, mut model) = open(4);
+        let mut now = Instant::now();
+        // Two new tabs, then two closed ones, each before the last movement is over.
+        for step in 0..4 {
+            if step < 2 {
+                add_tab(&mut model);
+            } else {
+                model.tabs.remove(1);
+            }
+            let before = shown(&ui);
+            layout(&mut ui, &model);
+            let after = shown(&ui);
+            assert!((after.new_tab.x - before.new_tab.x).abs() < 0.01);
+            for old in &before.tabs {
+                let same = after.tabs.iter().find(|tab| tab.item.id == old.item.id);
+                let same = same.expect("a closed tab stays until it is out of sight");
+                assert!((same.item.rect.x - old.item.rect.x).abs() < 0.01);
+                assert!((same.opacity - old.opacity).abs() < 0.01);
+            }
+            frames(&mut ui, &mut now, 4);
+        }
+        frames(&mut ui, &mut now, 20);
+        assert_at_rest(&ui);
+    }
+
+    #[test]
+    fn nothing_slides_with_reduced_motion() {
+        let (mut ui, mut model) = open(3);
+        ui.state.reduced_motion = true;
+        add_tab(&mut model);
+        layout(&mut ui, &model);
+        assert_at_rest(&ui);
+        model.tabs.remove(0);
+        layout(&mut ui, &model);
+        assert_at_rest(&ui);
+    }
+
+    #[test]
+    fn highlights_fade_from_one_tab_to_the_next() {
+        let (mut ui, _) = open(4);
+        let now = Instant::now();
+        let [a, b] = [0, 1].map(|index| (ui.scene.tabs[index].id, ui.scene.tabs[index].rect));
+        let amount = |ui: &Ui, id, at| ui.hover_amount(Target::Tab(id), at);
+
+        ui.pointer_moved(a.1.x + 40.0, a.1.y + 20.0, now);
+        assert!(amount(&ui, a.0, now) < 0.01);
+        let half = now + motion::HOVER / 4;
+        assert!((0.1..0.9).contains(&amount(&ui, a.0, half)));
+        assert!(ui.next_frame(half).is_some());
+
+        let later = now + motion::HOVER;
+        ui.pointer_moved(b.1.x + 40.0, b.1.y + 20.0, later);
+        let half = later + motion::HOVER / 4;
+        assert!((0.1..0.9).contains(&amount(&ui, a.0, half)));
+        assert!((0.1..0.9).contains(&amount(&ui, b.0, half)));
+
+        // The close button belongs to its tab, so the tab stays highlighted.
+        let close = ui.scene.tabs[1].close.expect("close").center();
+        let end = later + motion::HOVER;
+        ui.pointer_moved(close.0, close.1, end);
+        let end = end + motion::HOVER;
+        assert!(amount(&ui, a.0, end) < 0.01 && amount(&ui, b.0, end) > 0.99);
+        assert!(ui.hover_amount(Target::CloseTab(b.0), end) > 0.99);
+    }
+}

@@ -19,6 +19,7 @@ monochrome dark palette and driven by `blitz-runtime`.
 - `model.rs` — `UiModel`, `DownloadItem`, `DownloadState`, `PageError`, `Protection`, and helpers.
 - `scene.rs` — Taffy window band layout, tab collapse (narrow windows), suggestions dropdown, headerless menus vs headered panels, history day grouping, downloads panel, AI panel checklist/conversation/docked tabs, tooltips, and interactive `Region`s.
 - `state.rs` — `Ui`, `UiState`, `UiCommand`, keyboard navigation (`Up`/`Down`, `Esc` layering, `Ctrl+J`), AI state/notices, tooltip/copy timers.
+- `state/tabs.rs` — a new tab sliding out from behind the one before it while the rest make room.
 - `scene/ai.rs` — Bolt's panel: start view, conversation, tasks, approval card, docked tabs, attachments, and the chat bar.
 - `agent.rs` — what Bolt's agents report (`AgentEvent`), what people ask of them (`AgentCommand`), and the `Task` shown from both.
 - `scene/chats.rs`, `paint/chats.rs` — the saved chats, shown in place of the conversation.
@@ -47,6 +48,13 @@ monochrome dark palette and driven by `blitz-runtime`.
 cargo run --release -p blitz-app
 ```
 
+This includes Servo, which takes a long time and a lot of memory to build. To work on the interface
+alone, leave it out; pages then show a placeholder:
+
+```bash
+cargo run -p blitz-app --no-default-features --features capture -- --demo
+```
+
 Linux needs a display and OpenGL. Set `BLITZ_PROFILE` to a folder to keep settings, history, and
 bookmarks there instead of the platform default.
 
@@ -71,7 +79,7 @@ who shares one must follow GPL-3.0 for it. Release builds leave it out. Linux ne
 `libasound2-dev` to build it. Speech takes about 55 MB of memory while in use, and is unloaded
 after a minute. A panic inside tinyasr would close the browser, because release builds abort.
 
-Scenes: `new-tab`, `narrow`, `typing-address`, `typing-search`, `menu`, `history`,
+Scenes: `new-tab`, `narrow`, `tab-hover`, `moon-hover`, `bookmarked`, `typing-address`, `typing-search`, `menu`, `history`,
 `downloads-empty`, `downloads`, `folder`, `more-bookmarks`, `edit`, `shield`, `shield-paused`,
 `ai-disconnected`, `ai`, `ai-one-tab`, `ai-two-tabs`, `ai-reading`, `ai-answer`, `ai-error`,
 `expenses`, `bolt-moving`, `bolt-working`, `bolt-approval`, `bolt-paused`, `bolt-finished`, `bolt-listening`,
@@ -113,6 +121,28 @@ or `#`.
    regions, so a control that can be clicked can also be reached by keyboard and screen reader.
 4. `Ui::paint` draws the scene with FemtoVG. Text is shaped by Cosmic Text.
 5. Input goes to `Ui`, which returns `UiCommand`s. The app runs them and starts again at 1.
+
+## Tabs and the bookmark star
+
+- Every tab has the same width, selected or not, so selecting one never moves the others.
+- When tabs get narrow, the selected one shows its close button in place of its icon.
+- The lines on both sides of a tab fade out while the pointer is on it, as its highlight fades in.
+- A sleeping tab shows a moon where others have their close button. Pointing at the moon, or
+  reaching it with the keyboard, turns it into that button.
+- A new tab slides out from behind the one before it, and a closed tab slides back and fades while
+  the rest close the gap. Both take 260 ms, with the keyboard too. Clicks already use the final
+  layout.
+- The slide counts frames that were shown, not time since the click. The first frame of the new tab
+  page takes about 100 ms to draw, and would otherwise use up most of the movement.
+- The star fills when a page is bookmarked, and empties when that is undone.
+- "Reduce motion" turns the slide and the filling into instant changes.
+
+## Web pages
+
+With the `servo-backend` feature, Servo draws the page into its own GPU buffer. The interface is
+painted into another one that is see-through where `UiModel::engine_shows_page` is `true`, and is laid
+over the page. The pointer, keyboard, and input methods go to the page when nothing in the interface
+wants them; browser shortcuts and right-click menus stay with Blitz.
 
 ## Performance rules
 

@@ -157,8 +157,8 @@ impl Capture {
             .unwrap_or_else(Instant::now);
         let tab = match self.scene.as_str() {
             "typing-address" | "address" => 2,
-            "page" | "right-page" | "page-error" | "ai-one-tab" | "ai-two-tabs" | "ai-reading"
-            | "ai-answer" | "ai-error" => 1,
+            "page" | "bookmarked" | "right-page" | "page-error" | "ai-one-tab" | "ai-two-tabs"
+            | "ai-reading" | "ai-answer" | "ai-error" => 1,
             _ if self.works_on_expenses() => backend.model.tabs.len() - 1,
             _ => 0,
         };
@@ -170,6 +170,14 @@ impl Capture {
             trackers_blocked: 12,
         });
         backend.dispatch(BrowserCommand::ActivateTab(id));
+        if self.scene == "bookmarked" {
+            let (title, url) = TABS[tab];
+            backend.dispatch(BrowserCommand::ToggleBookmark {
+                url: url.to_string(),
+                title: title.to_string(),
+                folder: "Reading".to_string(),
+            });
+        }
         let model = &mut backend.model;
         model.clock = "21:08".to_string();
         model.now_unix_secs = chrono::Local::now().timestamp();
@@ -213,7 +221,19 @@ impl Capture {
                 });
             }
             "search-engines" => ui.open_popover(PopoverKind::SearchEngines, past),
-            "expenses" => {}
+            "expenses" | "bookmarked" => {}
+            "tab-hover" => {
+                let tab = ui.scene().region(Target::Tab(model.tabs[3].id));
+                let (x, y) = tab.map_or((0.0, 0.0), |tab| tab.rect.center());
+                ui.pointer_moved(x, y, past);
+            }
+            // The moon of a sleeping tab, turned into its close button.
+            "moon-hover" => {
+                let asleep = ui.scene().tabs.iter().find(|tab| tab.sleeping);
+                let close = asleep.and_then(|tab| tab.close);
+                let (x, y) = close.map_or((0.0, 0.0), |close| close.center());
+                ui.pointer_moved(x, y, past);
+            }
             scene if scene.starts_with("right-") => stage_right_click(ui, model, past, scene),
             scene if scene.starts_with("bolt-") => stage_bolt(ui, model, past, scene),
             scene if scene.starts_with("chat") => stage_chat(ui, model, past, scene),

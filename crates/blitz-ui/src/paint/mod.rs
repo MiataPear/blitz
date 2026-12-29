@@ -251,6 +251,7 @@ impl Ui {
         self.advance_wallpaper(now);
         self.advance_butterfly(now);
         self.tick(model, now);
+        self.advance_tab_slide(now);
         self.sync_cursors(now);
         if !self.popover_motion.is_active(now) {
             self.closing = None;
