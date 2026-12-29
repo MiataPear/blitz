@@ -18,6 +18,7 @@
       if (which === "stringify") JSON.stringify = junk.stringify;
       if (which === "object") JSON.stringify = () => window;
       if (which === "registry") junk.registry();
+      if (which === "empty") document.documentElement.remove();
       if (which === "map") Array.prototype.map = () => { throw "no"; };
       if (which === "toJSON") Array.prototype.toJSON = Object.prototype.toJSON = () => "spoiled";
     </script>

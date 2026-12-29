@@ -8,7 +8,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use blitz_core::page::{
     Item, ItemKind, ItemRef, PageFailure, PageReading, PageRect, Seen, Submits,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const SCRIPT: &str = include_str!("page.js");
 
@@ -54,8 +54,13 @@ pub fn answer(raw: &str) -> Result<Value, PageFailure> {
     match value.get("fail") {
         None => Ok(value),
         Some(why) => Err(match why.as_str() {
+            Some("NotReady") => PageFailure::NotReady,
             Some("Gone") => PageFailure::Gone,
             Some("Hidden") => PageFailure::Hidden,
+            Some("Changed") => PageFailure::Changed,
+            Some("Covered") => PageFailure::Covered(text(&value, "by", MAX_NAME)?),
+            Some("NoSuchOption") => PageFailure::NoSuchOption,
+            Some("Secret") => PageFailure::Secret,
             _ => PageFailure::Broken,
         }),
     }
@@ -107,6 +112,45 @@ pub fn located(value: &Value) -> Result<(Seen, PageRect), PageFailure> {
         return Err(PageFailure::Broken);
     }
     Ok((Seen { item, form }, rect))
+}
+
+/// What the script compares an item with before acting on it, in the words of its own answers.
+#[must_use]
+pub fn seen(seen: &Seen) -> Value {
+    let item = &seen.item;
+    let kind = match item.kind {
+        ItemKind::Link => "link",
+        ItemKind::Button => "button",
+        ItemKind::Field => "field",
+        ItemKind::Area => "area",
+        ItemKind::Checkbox => "checkbox",
+        ItemKind::Radio => "radio",
+        ItemKind::Dropdown => "dropdown",
+        ItemKind::Other => "other",
+    };
+    let submits = match item.submits {
+        Submits::No => "no",
+        Submits::Search => "search",
+        Submits::Form => "form",
+    };
+    json!({
+        "document": item.at.document, "number": item.at.number, "kind": kind, "name": item.name,
+        "value": item.value, "options": item.options, "secret": item.secret, "submits": submits,
+        "destination": item.destination, "form": seen.form,
+    })
+}
+
+/// Check an answer to `target`: where to click, in logical pixels from the top left.
+pub fn point(value: &Value) -> Result<(f32, f32), PageFailure> {
+    Ok((place(value, "x")?, place(value, "y")?))
+}
+
+/// Check an answer to `select`: what to type.
+pub fn typed(value: &Value) -> Result<String, PageFailure> {
+    field(value, "text")?
+        .as_str()
+        .map(ToString::to_string)
+        .ok_or(PageFailure::Broken)
 }
 
 fn items(value: &Value, document: u64) -> Result<Vec<Item>, PageFailure> {
@@ -281,6 +325,10 @@ mod tests {
         assert_eq!(answer("{\"fail\":\"Gone\"}"), Err(PageFailure::Gone));
         assert_eq!(answer("{\"fail\":\"Hidden\"}"), Err(PageFailure::Hidden));
         assert_eq!(answer("{\"fail\":[1]}"), Err(PageFailure::Broken));
+        let covered = json!({ "fail": "Covered", "by": "x".repeat(500) }).to_string();
+        let by = "x".repeat(MAX_NAME);
+        assert_eq!(answer(&covered), Err(PageFailure::Covered(by)));
+        assert_eq!(answer("{\"fail\":\"Covered\"}"), Err(PageFailure::Broken));
         assert_eq!(answer("not JSON"), Err(PageFailure::Broken));
         let huge = format!("\"{}\"", "a".repeat(MAX_ANSWER));
         assert_eq!(answer(&huge), Err(PageFailure::Broken));
@@ -305,6 +353,32 @@ mod tests {
             json!({ "x": null, "y": 0, "w": 1, "h": 5 }),
         ] {
             assert_eq!(located(&answer(rect)), Err(PageFailure::Broken));
+        }
+    }
+
+    #[test]
+    fn what_was_seen_goes_back_as_it_came() {
+        for (kind, submits) in [
+            ("link", "no"),
+            ("button", "form"),
+            ("field", "search"),
+            ("area", "form"),
+            ("checkbox", "no"),
+            ("radio", "no"),
+            ("dropdown", "no"),
+            ("other", "no"),
+        ] {
+            let mut item = entry(&json!(3));
+            item["kind"] = json!(kind);
+            item["submits"] = json!(submits);
+            let answer = json!({
+                "document": 7, "item": item, "form": [["Name", "Ada"]],
+                "rect": { "x": 0, "y": 0, "w": 1, "h": 1 },
+            });
+            let (was_seen, _) = located(&answer).expect("a place");
+            item["document"] = json!(7);
+            item["form"] = json!([["Name", "Ada"]]);
+            assert_eq!(seen(&was_seen), item);
         }
     }
 

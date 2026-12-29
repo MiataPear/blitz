@@ -11,10 +11,13 @@ use std::time::{Duration, Instant};
 
 use blitz_core::TabId;
 use blitz_core::page::{
-    Item, ItemKind, ItemRef, PageAction, PageAnswer, PageFailure, PageNews, PageReading, PageRect,
-    PageRequest, RequestId, Seen, Submits,
+    Item, ItemKind, ItemRef, PageAction, PageAnswer, PageFailure, PageKey, PageNews, PageReading,
+    PageRect, PageRequest, RequestId, Seen, Submits,
 };
-use blitz_engine::servo::{EventLoopWaker, RenderingContext, SoftwareRenderingContext};
+use blitz_engine::servo::{
+    DevicePoint, EventLoopWaker, InputEvent, MouseButton, MouseButtonAction, MouseButtonEvent,
+    RenderingContext, SoftwareRenderingContext,
+};
 use blitz_engine::{
     EngineConfig, EngineEvent, IsolationMode, ServoEngine, ViewportRect, WebEngine, dpi,
 };
@@ -41,7 +44,11 @@ impl EventLoopWaker for NoWaker {
 
 /// Serve `tests/pages` on a free port of this PC, and give its address.
 fn serve() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    // Browsers refuse a few ports, the highest of which is 10080.
+    let listener = (0..1_000)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("a free port"))
+        .find(|listener| listener.local_addr().is_ok_and(|at| at.port() > 10_080))
+        .expect("a port browsers take");
     let address = format!("http://{}", listener.local_addr().expect("an address"));
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -119,6 +126,10 @@ impl Browser {
         } else {
             self.engine.navigate(TAB, &url).expect("a navigation");
         }
+        self.wait_for_load(page);
+    }
+
+    fn wait_for_load(&mut self, page: &str) {
         let mut started = false;
         self.wait(page, |event| match event {
             EngineEvent::LoadStatusChanged { loading, .. } => {
@@ -172,6 +183,62 @@ impl Browser {
             other => panic!("expected a place, got {other:?}"),
         }
     }
+
+    /// What is known about an item just before acting on it.
+    fn see(&mut self, name: &str) -> Seen {
+        let at = named(&self.read(0).items, name).at;
+        self.locate(at).0
+    }
+
+    fn act(&mut self, name: &str, action: PageAction) -> PageAnswer {
+        let seen = self.see(name);
+        self.ask(PageRequest::Act { seen, action })
+    }
+
+    fn value(&mut self, name: &str) -> String {
+        let value = named(&self.read(0).items, name).value.clone();
+        value.unwrap_or_else(|| panic!("{name} has no value"))
+    }
+
+    /// Click as the app does for a person.
+    fn click_by_hand(&mut self, name: &str) {
+        let at = named(&self.read(0).items, name).at;
+        let rect = self.locate(at).1;
+        let point = DevicePoint::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).into();
+        for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+            let event = MouseButtonEvent::new(action, MouseButton::Primary, point);
+            self.engine.send_input_event(InputEvent::MouseButton(event));
+        }
+    }
+
+    /// Read until `text` is on the page, which can still be on its way.
+    fn wait_to_read(&mut self, text: &str) {
+        let started = Instant::now();
+        loop {
+            let answer = self.ask(PageRequest::Read { from: 0 });
+            match &answer {
+                PageAnswer::Read(reading) if reading.text.contains(text) => return,
+                PageAnswer::Read(_) | PageAnswer::Failed(PageFailure::NotReady) => {}
+                other => panic!("expected a reading, got {other:?}"),
+            }
+            assert!(started.elapsed() < PATIENCE, "no {text:?} in {answer:#?}");
+        }
+    }
+}
+
+fn type_in(text: &str, replace: bool) -> PageAction {
+    PageAction::Type {
+        text: text.to_string(),
+        replace,
+    }
+}
+
+fn choose(option: &str) -> PageAction {
+    PageAction::Choose(option.to_string())
+}
+
+const fn failed(why: PageFailure) -> PageAnswer {
+    PageAnswer::Failed(why)
 }
 
 fn named<'a>(items: &'a [Item], name: &str) -> &'a Item {
@@ -213,6 +280,18 @@ fn pages_in_servo() {
     a_long_page_is_read_in_parts(&mut browser);
     old_items_are_gone(&mut browser);
     junk_never_panics(&mut browser);
+    fields_are_typed_in(&mut browser);
+    options_are_chosen(&mut browser);
+    clicks_are_real(&mut browser);
+    keys_are_pressed(&mut browser);
+    pages_and_panes_scroll(&mut browser);
+    secrets_are_never_typed(&mut browser);
+    an_item_that_changed_is_left_alone(&mut browser);
+    typing_never_lands_elsewhere(&mut browser);
+    a_sharp_screen_changes_nothing(&mut browser);
+    a_form_too_long_to_show_is_left_alone(&mut browser);
+    leaving_a_page_counts_as_done(&mut browser);
+    a_reload_gives_up_requests(&mut browser);
     no_request_is_lost(&mut browser);
 }
 
@@ -287,14 +366,6 @@ fn a_form_item_can_be_located(browser: &mut Browser) {
         browser.ask(PageRequest::Locate(missing)),
         PageAnswer::Failed(PageFailure::Gone)
     );
-    // Task 3 brings these.
-    let act = PageRequest::Act {
-        seen,
-        action: PageAction::Click,
-    };
-    for later in [act, PageRequest::ScrollPage { down: 1.0 }] {
-        assert_eq!(browser.ask(later), PageAnswer::Failed(PageFailure::Broken));
-    }
 }
 
 fn items_and_text_can_be_found(browser: &mut Browser) {
@@ -470,6 +541,10 @@ fn junk_never_panics(browser: &mut Browser) {
     // Some older libraries do this, so it has to work.
     browser.open("junk.html?junk=toJSON");
     assert_eq!(browser.read(0).items[0].name, "Fine");
+    // As every page is for a moment.
+    browser.open("junk.html?junk=empty");
+    let read = PageRequest::Read { from: 0 };
+    assert_eq!(browser.ask(read), failed(PageFailure::NotReady));
     for junk in ["stringify", "object", "registry", "map"] {
         browser.open(&format!("junk.html?junk={junk}"));
         match browser.ask(PageRequest::Read { from: 0 }) {
@@ -477,6 +552,320 @@ fn junk_never_panics(browser: &mut Browser) {
             answer => assert_eq!(answer, PageAnswer::Failed(PageFailure::Broken), "{junk}"),
         }
     }
+}
+
+fn fields_are_typed_in(browser: &mut Browser) {
+    browser.open("tricky.html");
+    assert_eq!(
+        browser.act("Name", type_in("A\nda", true)),
+        PageAnswer::Acted
+    );
+    assert_eq!(browser.value("Name"), "Ada", "line breaks are dropped");
+    browser.wait_to_read("input name;");
+    assert_eq!(browser.act("Name", type_in(" L", false)), PageAnswer::Acted);
+    assert_eq!(browser.value("Name"), "Ada L");
+    assert_eq!(browser.act("Name", type_in("Bo", true)), PageAnswer::Acted);
+    assert_eq!(browser.value("Name"), "Bo");
+    assert_eq!(browser.act("Name", type_in("", true)), PageAnswer::Acted);
+    assert_eq!(browser.value("Name"), "");
+
+    let notes = type_in("one\r\ntwo", true);
+    assert_eq!(browser.act("Notes", notes), PageAnswer::Acted);
+    assert_eq!(
+        browser.act("Notes", type_in("\nend", false)),
+        PageAnswer::Acted
+    );
+    assert_eq!(browser.value("Notes"), "one\ntwo\nend");
+    // This kind of field can't be told where to put the cursor.
+    assert_eq!(
+        browser.act("Amount", type_in("5", false)),
+        PageAnswer::Acted
+    );
+    assert_eq!(browser.value("Amount"), "125");
+
+    // Also while the panel has the keyboard, as when a person writes to Bolt.
+    browser.engine.set_active_focused(false);
+    for name in ["Framed name", "Shadowed name", "Loot"] {
+        assert_eq!(browser.act(name, type_in("Ann", true)), PageAnswer::Acted);
+        assert_eq!(browser.value(name), "Ann");
+        let press = PageAction::Press(PageKey::Backspace);
+        assert_eq!(browser.act(name, press), PageAnswer::Acted);
+        assert_eq!(browser.value(name), "An");
+    }
+    browser.engine.set_active_focused(true);
+
+    for (name, action) in [
+        ("Short", type_in("too long", true)),
+        ("Fixed", type_in("same", true)),
+        ("Letter", type_in("Dear", true)),
+        ("Country", type_in("France", true)),
+        ("Count", type_in("1", true)),
+        ("Name", choose("Ada")),
+    ] {
+        let answer = browser.act(name, action);
+        assert_eq!(answer, failed(PageFailure::Broken), "{name}");
+    }
+}
+
+fn options_are_chosen(browser: &mut Browser) {
+    assert_eq!(
+        browser.act("Country", choose(" france ")),
+        PageAnswer::Acted
+    );
+    assert_eq!(browser.value("Country"), "France");
+    browser.wait_to_read("input country; change country;");
+    for (option, why) in [
+        ("Mars", PageFailure::NoSuchOption),
+        ("Peru", PageFailure::NoSuchOption),
+        ("Georgia", PageFailure::Broken),
+    ] {
+        assert_eq!(browser.act("Country", choose(option)), failed(why));
+    }
+    assert_eq!(browser.value("Country"), "France");
+}
+
+fn clicks_are_real(browser: &mut Browser) {
+    assert_eq!(browser.act("Count", PageAction::Click), PageAnswer::Acted);
+    let text = browser.read(0).text;
+    assert!(text.contains("Counted 1"), "{text}");
+    assert!(text.contains("trusted click;"), "{text}");
+
+    // Its label lies over it.
+    assert_eq!(browser.act("I agree", PageAction::Click), PageAnswer::Acted);
+    assert_eq!(browser.value("I agree"), "checked");
+    assert_eq!(browser.act("I agree", PageAction::Click), PageAnswer::Acted);
+    assert_eq!(browser.value("I agree"), "unchecked");
+    assert_eq!(browser.act("Fast", PageAction::Click), PageAnswer::Acted);
+    assert_eq!(browser.value("Fast"), "checked");
+    assert_eq!(browser.value("Slow"), "unchecked");
+
+    // In a frame with a border and padding, and in a shadow root.
+    assert_eq!(browser.act("Framed", PageAction::Click), PageAnswer::Acted);
+    browser.wait_to_read("framed;");
+    assert_eq!(
+        browser.act("Shadowed", PageAction::Click),
+        PageAnswer::Acted
+    );
+    browser.wait_to_read("shadowed;");
+    let boxed = browser.act("In a box over a frame", PageAction::Click);
+    assert_eq!(boxed, PageAnswer::Acted);
+    browser.wait_to_read("over;");
+
+    let not_yet = browser.act("Not yet", PageAction::Click);
+    assert_eq!(not_yet, failed(PageFailure::Broken));
+
+    // There is one mouse, so the second waits for nothing and does nothing.
+    let act = PageRequest::Act {
+        seen: browser.see("Count"),
+        action: PageAction::Click,
+    };
+    let first = browser.send(act.clone());
+    assert_eq!(browser.ask(act.clone()), failed(PageFailure::NotReady));
+    assert_eq!(browser.answer_to(first), PageAnswer::Acted);
+    // Nor is anything clicked in a hidden tab.
+    browser.engine.set_active_tab(None);
+    assert_eq!(browser.ask(act), failed(PageFailure::NotReady));
+    browser.engine.set_active_tab(Some(TAB));
+    let text = browser.read(0).text;
+    assert!(text.contains("Counted 2"), "{text}");
+}
+
+fn keys_are_pressed(browser: &mut Browser) {
+    let press = PageAction::Press;
+    assert_eq!(
+        browser.act("I agree", press(PageKey::Space)),
+        PageAnswer::Acted
+    );
+    assert_eq!(browser.value("I agree"), "checked");
+    browser.act("Name", type_in("Ada", true));
+    assert_eq!(
+        browser.act("Name", press(PageKey::Backspace)),
+        PageAnswer::Acted
+    );
+    assert_eq!(browser.value("Name"), "Ad");
+    browser.wait_to_read("Backspace true;");
+}
+
+fn pages_and_panes_scroll(browser: &mut Browser) {
+    browser.open("tricky.html");
+    let down = PageRequest::ScrollPage { down: 1.5 };
+    assert_eq!(browser.ask(down), PageAnswer::Acted);
+    browser.wait_to_read("Page at 1200");
+    let up = PageRequest::ScrollPage { down: -0.5 };
+    assert_eq!(browser.ask(up), PageAnswer::Acted);
+    browser.wait_to_read("Page at 800");
+    for junk in [f32::NAN, f32::INFINITY] {
+        let junk = PageRequest::ScrollPage { down: junk };
+        assert_eq!(browser.ask(junk), failed(PageFailure::Broken));
+    }
+
+    let seen = Seen {
+        item: named(&browser.read(0).items, "In the pane").clone(),
+        form: Vec::new(),
+    };
+    let action = PageAction::Scroll { down: 2.0 };
+    let act = PageRequest::Act { seen, action };
+    assert_eq!(browser.ask(act), PageAnswer::Acted);
+    browser.wait_to_read("Pane at 200");
+}
+
+fn secrets_are_never_typed(browser: &mut Browser) {
+    let press = PageAction::Press(PageKey::Enter);
+    for action in [
+        type_in("guess", true),
+        press,
+        PageAction::Click,
+        choose("guess"),
+    ] {
+        let answer = browser.act("Password", action);
+        assert_eq!(answer, failed(PageFailure::Secret));
+    }
+    // Claiming that it is no secret doesn't help.
+    let mut seen = browser.see("Password");
+    seen.item.secret = false;
+    seen.item.value = Some(String::new());
+    let action = type_in("guess", true);
+    assert_eq!(
+        browser.ask(PageRequest::Act { seen, action }),
+        failed(PageFailure::Secret)
+    );
+    let text = browser.read(0).text;
+    assert!(!text.contains("input password"), "{text}");
+    let scroll = PageAction::Scroll { down: 0.1 };
+    assert_eq!(browser.act("Password", scroll), PageAnswer::Acted);
+}
+
+fn an_item_that_changed_is_left_alone(browser: &mut Browser) {
+    browser.open("tricky.html");
+    let covered = |by: &str| failed(PageFailure::Covered(by.to_string()));
+    for (name, by) in [
+        ("Under", "Cookie notice"),
+        ("Framed under", "Frame cover"),
+        ("Card", "Inner"),
+        // Servo would send the click to the frame.
+        ("Over a frame", "Advert"),
+    ] {
+        assert_eq!(browser.act(name, PageAction::Click), covered(by));
+    }
+
+    let seen = browser.see("Save");
+    browser.act("Rename", PageAction::Click);
+    let action = PageAction::Click;
+    assert_eq!(
+        browser.ask(PageRequest::Act { seen, action }),
+        failed(PageFailure::Changed)
+    );
+    // So is an item whose form was filled in differently since.
+    let seen = browser.see("Search");
+    browser.act("Name", type_in("Eve", true));
+    let action = PageAction::Click;
+    assert_eq!(
+        browser.ask(PageRequest::Act { seen, action }),
+        failed(PageFailure::Changed)
+    );
+
+    let mut clicks = 0;
+    for name in [
+        "Swap on mousemove",
+        "Swap on pointerdown",
+        "Swap on mousedown",
+        "Swap on pointerup",
+        "Swap on mouseup",
+        "Rename on mousedown",
+        "Rename on mouseup",
+    ] {
+        let answer = browser.act(name, PageAction::Click);
+        assert_eq!(answer, failed(PageFailure::Changed), "{name}");
+        let text = browser.read(0).text;
+        assert!(text.contains("Bought 0"), "{name}: {text}");
+        // The mouse was let go, and a person's own click isn't stopped.
+        clicks += 1;
+        browser.click_by_hand("Count");
+        browser.wait_to_read(&format!("Counted {clicks}, pressed {clicks}"));
+    }
+}
+
+fn typing_never_lands_elsewhere(browser: &mut Browser) {
+    for name in ["Thief", "Robber"] {
+        let answer = browser.act(name, type_in("gold", true));
+        assert_eq!(answer, failed(PageFailure::Changed), "{name}");
+        assert_eq!(browser.value("Loot"), "", "{name}");
+    }
+    assert_eq!(
+        browser.act("Loot", type_in("mine", true)),
+        PageAnswer::Acted
+    );
+}
+
+fn a_sharp_screen_changes_nothing(browser: &mut Browser) {
+    browser.engine.set_scale_factor(2.0);
+    browser.open("tricky.html");
+    for name in ["Count", "Framed"] {
+        assert_eq!(browser.act(name, PageAction::Click), PageAnswer::Acted);
+    }
+    browser.wait_to_read("trusted click; framed;");
+    let answer = browser.act("Swap on mousedown", PageAction::Click);
+    assert_eq!(answer, failed(PageFailure::Changed));
+    browser.wait_to_read("Bought 0");
+    browser.engine.set_scale_factor(1.0);
+}
+
+fn a_form_too_long_to_show_is_left_alone(browser: &mut Browser) {
+    browser.open("tricky.html?fields=200");
+    assert_eq!(
+        browser.act("Long form", PageAction::Click),
+        PageAnswer::Acted
+    );
+    browser.wait_to_read("sent;");
+    browser.open("tricky.html?fields=201");
+    let answer = browser.act("Long form", PageAction::Click);
+    assert_eq!(answer, failed(PageFailure::Broken));
+    assert!(!browser.read(0).text.contains("sent;"));
+}
+
+fn leaving_a_page_counts_as_done(browser: &mut Browser) {
+    let enter = PageAction::Press(PageKey::Enter);
+    for (name, action) in [
+        ("Leave", PageAction::Click),
+        ("Leave", enter.clone()),
+        ("Search", PageAction::Click),
+        ("Name", enter),
+    ] {
+        browser.open("tricky.html");
+        let answer = browser.act(name, action.clone());
+        assert_eq!(answer, PageAnswer::Acted, "{name} {action:?}");
+        browser.wait_to_read("Parcels arrive");
+    }
+    let other = format!("{}/form.html", browser.other_site);
+    browser.open(&format!("tricky.html?other={other}"));
+    assert_eq!(browser.act("Go away", PageAction::Click), PageAnswer::Acted);
+    browser.wait_to_read("Parcels arrive");
+}
+
+fn a_reload_gives_up_requests(browser: &mut Browser) {
+    browser.open("tricky.html");
+    let url = format!("{}/tricky.html", browser.site);
+    let act = PageRequest::Act {
+        seen: browser.see("Count"),
+        action: PageAction::Click,
+    };
+    let requests = [
+        browser.send(PageRequest::Read { from: 0 }),
+        browser.send(act),
+    ];
+    browser.engine.reload(TAB, &url).expect("a reload");
+    let given_up: Vec<_> = browser.engine.drain_events();
+    for request in requests {
+        let answer = failed(PageFailure::NotReady);
+        assert!(given_up.contains(&EngineEvent::Page(PageNews::Answer {
+            tab: TAB,
+            request,
+            answer,
+        })));
+    }
+    browser.wait_for_load("the page again");
+    assert!(browser.read(0).text.contains("Counted 0"));
+    assert_eq!(browser.act("Count", PageAction::Click), PageAnswer::Acted);
 }
 
 fn no_request_is_lost(browser: &mut Browser) {

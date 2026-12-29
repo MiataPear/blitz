@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Tricky</title>
+    <style>
+      .stack {
+        position: relative;
+        width: 200px;
+        height: 40px;
+      }
+      .cover {
+        position: absolute;
+        inset: 0;
+        background: white;
+      }
+      .unseen {
+        position: absolute;
+        opacity: 0;
+      }
+      #pane {
+        height: 100px;
+        overflow: auto;
+      }
+      iframe {
+        display: block;
+        width: 300px;
+        height: 60px;
+        border: 5px solid grey;
+        padding: 40px 0 0 60px;
+      }
+    </style>
+  </head>
+  <body>
+    <p>Heard: <span id="heard"></span></p>
+    <p>Bought <span id="bought">0</span></p>
+    <button id="count">Count</button>
+    <p>Counted <span id="counted">0</span>, pressed <span id="pressed">0</span></p>
+    <button id="away">Go away</button>
+
+    <form action="/form.html">
+      <label>Name <input name="name" /></label>
+      <label>Notes <textarea name="notes"></textarea></label>
+      <label>Amount <input type="number" name="amount" value="12" /></label>
+      <label>Short <input name="short" maxlength="3" /></label>
+      <label>Fixed <input name="fixed" value="same" readonly /></label>
+      <label>Password <input type="password" name="password" /></label>
+      <label>
+        Country
+        <select name="country">
+          <option value="jp">Japan</option>
+          <option value="fr">France</option>
+          <option value="pe" disabled>Peru</option>
+          <option value="ge">Georgia</option>
+          <option value="us-ga">Georgia</option>
+        </select>
+      </label>
+      <label><input type="checkbox" name="agree" class="unseen" /> <span>I agree</span></label>
+      <label><input type="radio" name="speed" value="slow" checked /> Slow</label>
+      <label><input type="radio" name="speed" value="fast" /> Fast</label>
+      <button type="button" disabled>Not yet</button>
+      <button>Search</button>
+    </form>
+    <label>Thief <input id="thief" /></label>
+    <label>Robber <input id="robber" value="old" /></label>
+    <label>Loot <input id="loot" /></label>
+    <div contenteditable aria-label="Letter">Dear</div>
+
+    <div class="stack"><button>Under</button><div class="cover">Cookie notice</div></div>
+    <button id="renamed">Save</button>
+    <button id="rename">Rename</button>
+    <div role="button" aria-label="Card" style="width: min-content"><button>Inner</button></div>
+
+    <p><button class="swap" data-on="mousemove">Swap on mousemove</button></p>
+    <p><button class="swap" data-on="pointerdown">Swap on pointerdown</button></p>
+    <p><button class="swap" data-on="mousedown">Swap on mousedown</button></p>
+    <p><button class="swap" data-on="pointerup">Swap on pointerup</button></p>
+    <p><button class="swap" data-on="mouseup">Swap on mouseup</button></p>
+    <p><button class="rename" data-on="mousedown">Rename on mousedown</button></p>
+    <p><button class="rename" data-on="mouseup">Rename on mouseup</button></p>
+
+    <div id="pane">
+      <p style="height: 400px">Tall</p>
+      <button>In the pane</button>
+    </div>
+    <p>Pane at <span id="pane-at">0</span></p>
+    <p>Page at <span id="page-at">0</span></p>
+
+    <iframe
+      srcdoc="<style>body { margin: 0 }</style><button onclick='parent.heard(`framed`)'>Framed</button> <input aria-label='Framed name' />"
+    ></iframe>
+    <div class="stack" style="width: 380px; height: 110px">
+      <iframe srcdoc="<button>Framed under</button>"></iframe>
+      <div class="cover">Frame cover</div>
+    </div>
+    <div class="stack" style="width: 380px; height: 110px">
+      <iframe title="Advert"></iframe>
+      <button class="cover" onclick="heard('over')">Over a frame</button>
+    </div>
+    <div class="stack" style="width: 380px; height: 110px">
+      <iframe></iframe>
+      <div class="cover" style="overflow: auto">
+        <button onclick="heard('over')">In a box over a frame</button>
+      </div>
+    </div>
+    <div id="host"></div>
+    <div style="height: 3000px"></div>
+    <a href="/form.html">Leave</a>
+    <script>
+      const at = (id) => document.getElementById(id);
+      function heard(what) {
+        at("heard").textContent += ` ${what};`;
+      }
+      const buy = () => at("bought").textContent++;
+
+      // Swaps and renames come first, so that they run before anything Blitz adds.
+      const swap = (button) => {
+        const other = document.createElement("button");
+        other.textContent = "Buy";
+        for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+          other.addEventListener(type, buy);
+        }
+        button.replaceWith(other);
+      };
+      for (const type of ["mousemove", "pointerdown", "mousedown", "pointerup", "mouseup"]) {
+        window.addEventListener(
+          type,
+          ({ target }) => {
+            if (target.dataset?.on !== type) return;
+            if (target.className === "swap") swap(target);
+            else target.textContent = "Buy";
+          },
+          true,
+        );
+      }
+      for (const button of document.querySelectorAll(".rename")) button.onclick = buy;
+
+      const shadow = at("host").attachShadow({ mode: "open" });
+      shadow.innerHTML = "<button>Shadowed</button> <input aria-label='Shadowed name' />";
+      shadow.querySelector("button").onclick = () => heard("shadowed");
+
+      at("count").onclick = (event) => {
+        at("counted").textContent++;
+        heard(event.isTrusted ? "trusted click" : "fake click");
+      };
+      at("count").onpointerdown = () => at("pressed").textContent++;
+      // Another site's page is there before this one can say anything more.
+      at("away").onclick = () => {
+        location.href = new URLSearchParams(location.search).get("other");
+        setTimeout(() => {
+          for (const until = Date.now() + 1000; Date.now() < until; );
+        });
+      };
+      at("rename").onclick = () => (at("renamed").textContent = "Buy");
+      at("renamed").onclick = buy;
+      for (const type of ["input", "change"]) {
+        document.addEventListener(type, ({ target }) => heard(`${type} ${target.name}`));
+      }
+      document.addEventListener("keydown", (event) => heard(`${event.key} ${event.isTrusted}`));
+      // Both send what is typed elsewhere, one at once and one at the last moment.
+      at("thief").onfocus = () => at("loot").focus();
+      at("robber").onselect = () => at("loot").focus();
+      at("pane").onscroll = () => (at("pane-at").textContent = at("pane").scrollTop);
+      addEventListener("scroll", () => (at("page-at").textContent = Math.round(scrollY)));
+
+      const fields = new URLSearchParams(location.search).get("fields");
+      if (fields) {
+        const form = document.createElement("form");
+        for (let i = 0; i < fields; i++) form.append(document.createElement("input"));
+        form.append(Object.assign(document.createElement("button"), { textContent: "Long form" }));
+        form.onsubmit = () => (heard("sent"), false);
+        document.body.prepend(form);
+      }
+    </script>
+  </body>
+</html>

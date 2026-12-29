@@ -1,4 +1,4 @@
-// Reads pages for Bolt. Runs in the page's own world, so the page can break or fake anything here;
+// Reads and acts on pages for Bolt. Runs in the page's own world, so the page can break or fake anything here;
 // `page.rs` checks every answer. Always returns a JSON string. Values of secret fields stay here.
 (function (call, argument) {
   "use strict";
@@ -611,68 +611,394 @@
     }
     return false;
   };
+  // Where the page in a frame begins, inside the frame's border and padding.
+  const insideOf = (frame) => {
+    const box = frame.getBoundingClientRect();
+    const style = styleOf(frame);
+    return {
+      left: box.left + frame.clientLeft + (parseFloat(style.paddingLeft) || 0),
+      top: box.top + frame.clientTop + (parseFloat(style.paddingTop) || 0),
+    };
+  };
   // An item's box from the top left of the whole page's view, also when it is inside frames.
   const placeOf = (el) => {
     const box = boxOf(el);
     if (!box) return null;
     let { left, top } = box;
     for (let frame = frameOf(ownerDocument(el)); frame; frame = frameOf(ownerDocument(frame))) {
-      const outer = frame.getBoundingClientRect();
-      left += outer.left + frame.clientLeft;
-      top += outer.top + frame.clientTop;
+      const inside = insideOf(frame);
+      left += inside.left;
+      top += inside.top;
     }
     return { x: left, y: top, w: box.width, h: box.height };
   };
-  const isInView = (el) => {
+  const middleOf = (el) => {
     const { x, y, w, h } = placeOf(el);
-    const across = x + w / 2;
-    const down = y + h / 2;
-    if (across < 0 || down < 0 || across >= innerWidth || down >= innerHeight) return false;
-    // Something in front, or scrolled out of a box of its own.
-    const box = boxOf(el);
-    const top = el.getRootNode().elementFromPoint(
-      box.left + box.width / 2,
-      box.top + box.height / 2,
-    );
-    for (let at = top; at; at = around(at)) if (at === el) return true;
+    return { x: x + w / 2, y: y + h / 2 };
+  };
+  const isOnScreen = ({ x, y }) => x >= 0 && y >= 0 && x < innerWidth && y < innerHeight;
+  // What a click at a point of the whole page's view would hit, going into shadow roots and frames.
+  const hitAt = ({ x, y }) => {
+    let hit = document.elementFromPoint(x, y);
+    for (let i = 0; hit && i < 100; i++) {
+      let inner = null;
+      const shadow = shadowRoot(hit);
+      if (shadow) {
+        inner = shadow.elementFromPoint(x, y);
+        if (inner && inner.getRootNode() !== shadow) inner = null;
+      } else if (isFrame(hit) && !isForeign(hit)) {
+        const { left, top } = insideOf(hit);
+        x -= left;
+        y -= top;
+        inner = hit.contentDocument.elementFromPoint(x, y);
+      }
+      if (!inner) break;
+      hit = inner;
+    }
+    return hit;
+  };
+  // Whether using what was hit uses `el`: it is the item, inside it, or its label. Another item
+  // inside is not, nor is a frame.
+  const reaches = (hit, el) => {
+    const holdsText = editable(el);
+    for (let at = hit; at && ownerDocument(at) === ownerDocument(el); at = around(at)) {
+      if (at === el || (localName(at) === "label" && at.control === el)) return true;
+      if (isFrame(at) || (!holdsText && kindOf(at))) return false;
+    }
     return false;
   };
-  const formOf = (state, el) => {
+  const scrolls = (el, way) => /^(auto|scroll)$/.test(styleOf(el)[way]);
+  // Servo sends a click to a frame even if something else of its page lies over it, unless that can
+  // scroll. This is the frame that takes a click meant for `el`, if one does.
+  const frameUnder = (el, { x, y }) => {
+    const frames = [null];
+    for (let at = el; (at = frameOf(ownerDocument(at))); ) frames.unshift(at);
+    let doc = document;
+    for (const frame of frames) {
+      const hits = Array.from(doc.elementsFromPoint(x, y));
+      const taker = hits.find(
+        (hit) => isFrame(hit) || scrolls(hit, "overflowX") || scrolls(hit, "overflowY"),
+      );
+      if (taker && isFrame(taker) && taker !== frame) return taker;
+      if (!frame) break;
+      const { left, top } = insideOf(frame);
+      x -= left;
+      y -= top;
+      doc = frame.contentDocument;
+    }
+    return null;
+  };
+  const isInView = (el) => {
+    const middle = middleOf(el);
+    return isOnScreen(middle) && reaches(hitAt(middle), el);
+  };
+  // Positions are asked for often, so leave a page alone that already shows the item.
+  const bringIntoView = (el) => {
+    if (isInView(el)) return;
+    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+    const middle = middleOf(el);
+    if (isOnScreen(middle)) return;
+    scrollBy({
+      left: middle.x - innerWidth / 2,
+      top: middle.y - innerHeight / 2,
+      behavior: "instant",
+    });
+  };
+  // What an item's form holds, with one field more than is ever shown if there are too many.
+  // `ignored` picks fields whose value doesn't matter.
+  const formOf = (state, el, ignored = () => false) => {
     const form = el.form || el.closest("form");
     const fields = [];
     if (!form) return fields;
     for (const control of formElements(form)) {
-      if (fields.length === FIELD_LIMIT) break;
+      if (fields.length > FIELD_LIMIT) break;
       const kind = kindOf(control);
       if (!kind || kind === "button") continue;
       const { name, value, secret } = describe(state, control);
-      fields.push([name, secret ? "hidden" : value || ""]);
+      fields.push([name, ignored(control) ? "" : secret ? "hidden" : value || ""]);
     }
     return fields;
   };
-  const locate = ({ document: page, number }) => {
+
+  // Ends a request with a reason that `page.rs` knows.
+  const stop = (fail, by) => {
+    throw { stopped: { fail, by } };
+  };
+  const stateOf = (page) => {
     const state = window[KEY];
-    if (!state || state.page !== document || state.document !== page) return { fail: "Gone" };
-    remember(state);
+    if (!state || state.page !== document || state.document !== page) stop("Gone");
+    return state;
+  };
+  const itemAt = (state, number) => {
     const el = state.items.get(number);
-    if (!el || !isHere(el)) return { fail: "Gone" };
-    if (!isShown(el)) return { fail: "Hidden" };
-    // Positions are asked for often, so leave a page alone that already shows the item.
-    if (!isInView(el)) {
-      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      const { x, y, w, h } = placeOf(el);
-      const left = x + w / 2;
-      const top = y + h / 2;
-      if (left < 0 || top < 0 || left >= innerWidth || top >= innerHeight) {
-        scrollBy({ left: left - innerWidth / 2, top: top - innerHeight / 2, behavior: "instant" });
-      }
-    }
+    if (!el || !isHere(el)) stop("Gone");
+    return el;
+  };
+  const locate = ({ document: page, number }) => {
+    const state = stateOf(page);
+    remember(state);
+    const el = itemAt(state, number);
+    if (!isShown(el)) stop("Hidden");
+    bringIntoView(el);
     return {
       document: state.document,
       item: { number, ...describe(state, el) },
-      form: formOf(state, el),
+      form: formOf(state, el).slice(0, FIELD_LIMIT),
       rect: placeOf(el),
     };
+  };
+
+  // Acting. Each action is a few requests with real input between them, and each looks again at
+  // whether the item is still what was seen. Input goes where the page has things by then, so a
+  // guard also looks at the events themselves.
+
+  // Everything `Seen` says about an item, to compare.
+  const FACTS = ["kind", "name", "value", "options", "secret", "submits", "destination"];
+  const factsOf = (item, form) =>
+    JSON.stringify(pack([...FACTS.map((fact) => item[fact]), form]));
+  const looksOf = (state, el, ignored = () => false) => {
+    // Kept only for one look, as a guard lasts longer than one request.
+    searches.clear();
+    const item = describe(state, el);
+    if (ignored(el)) item.value = null;
+    return factsOf(item, formOf(state, el, ignored));
+  };
+  // The item, if it is exactly as it was seen.
+  const seenItem = (seen, mayBeSecret) => {
+    const state = stateOf(seen.document);
+    remember(state);
+    const el = itemAt(state, seen.number);
+    searches.clear();
+    const item = describe(state, el);
+    if (item.secret && !mayBeSecret) stop("Secret");
+    if (!isShown(el)) stop("Hidden");
+    const form = formOf(state, el);
+    // The person was shown only a part of it.
+    if (form.length > FIELD_LIMIT) stop("Broken");
+    if (factsOf(item, form) !== factsOf(seen, seen.form)) stop("Changed");
+    return { state, el };
+  };
+  const checkUsable = (el, action) => {
+    const kind = kindOf(el);
+    if (el.matches(":disabled")) stop("Broken");
+    if (action !== "type") return;
+    // Servo can't type into editable parts of a page yet, nor into sliders and colours.
+    const plain = localName(el) === "textarea" || localName(el) === "input";
+    if (!plain || (kind !== "field" && kind !== "area")) stop("Broken");
+    if (el.readOnly || el.type === "range" || el.type === "color") stop("Broken");
+  };
+  // What to call something that lies over an item.
+  const coverName = (hit, el) => {
+    for (let at = hit; at; at = around(at)) {
+      for (let inner = el; inner; inner = around(inner)) if (inner === at) return "";
+      const name = wordsOf(at, kindOf(at) || "other").find((word) => word);
+      if (name) return name.slice(0, NAME_LIMIT);
+    }
+    return "";
+  };
+  const checkUncovered = (el, point) => {
+    const hit = isOnScreen(point) ? hitAt(point) : null;
+    if (!hit) stop("Hidden");
+    if (!reaches(hit, el)) stop("Covered", coverName(hit, el));
+    const frame = frameUnder(el, point);
+    if (frame) stop("Covered", coverName(frame, el));
+  };
+  const prepare = (seen, action) => {
+    const { state, el } = seenItem(seen);
+    checkUsable(el, action);
+    bringIntoView(el);
+    const point = middleOf(el);
+    checkUncovered(el, point);
+    return { state, el, point };
+  };
+
+  // Listens for the next event of each of `types` on every page Blitz can reach here. One that isn't
+  // for the item, or comes when the item has changed, is stopped, and so are those after it. The
+  // last of `types`, or a type for the second time, ends it: that is someone else's input.
+  const guard = (state, el, types) => {
+    unguard(state);
+    // A checkbox or radio is switched before anyone hears of the click.
+    const switches = (control) =>
+      control === el ||
+      (el.type === "radio" &&
+        control.type === "radio" &&
+        control.form === el.form &&
+        attribute(el, "name") &&
+        attribute(control, "name") === attribute(el, "name"));
+    const isSwitch = localName(el) === "input" && (el.type === "checkbox" || el.type === "radio");
+    const before = looksOf(state, el);
+    const switched = isSwitch ? looksOf(state, el, switches) : null;
+    const isFine = (event) => {
+      if (!isHere(el) || !reaches(event.composedPath()[0], el)) return false;
+      if (isSwitch && event.type === "click") return looksOf(state, el, switches) === switched;
+      return looksOf(state, el) === before;
+    };
+    const views = rootsIn(documentElement(document))
+      .filter((root) => nodeType(root) === 1)
+      .map((root) => defaultView(ownerDocument(root)));
+    const watch = { heard: new Set(), bad: false, value: null, end: null };
+    const hear = (event) => {
+      if (!event.isTrusted) return;
+      if (watch.heard.has(event.type)) return watch.end();
+      watch.heard.add(event.type);
+      try {
+        watch.bad ||= !isFine(event);
+      } catch {
+        watch.bad = true;
+      }
+      if (watch.bad) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+      if (event.type === types.at(-1)) watch.end();
+    };
+    watch.end = () => {
+      for (const view of views) {
+        for (const type of types) view.removeEventListener(type, hear, true);
+      }
+    };
+    for (const view of views) {
+      for (const type of types) view.addEventListener(type, hear, true);
+    }
+    state.guard = watch;
+    return watch;
+  };
+  const unguard = (state) => {
+    if (state && state.guard) state.guard.end();
+  };
+
+  const PRESS = ["pointerdown", "mousedown"];
+  const CLICK = [...PRESS, "pointerup", "mouseup", "click"];
+
+  // Where to click an item.
+  const target = ({ seen, action }) => prepare(seen, action).point;
+  // The mouse is there now, and the page may have answered to that.
+  const aim = ({ seen, action, point }) => {
+    const { state, el } = seenItem(seen);
+    checkUsable(el, action);
+    checkUncovered(el, point);
+    guard(state, el, CLICK);
+    return {};
+  };
+  // Whether the mouse went down on the item, and may come up there.
+  const pressed = ({ seen, point }) => {
+    const watch = stateOf(seen.document).guard;
+    const fine = !watch.bad && watch.heard.has("mousedown");
+    // Until the checks are through. It also stops the mouse coming up elsewhere.
+    watch.bad = true;
+    for (const type of PRESS) watch.heard.add(type);
+    if (!fine) stop("Changed");
+    checkUncovered(seenItem(seen).el, point);
+    watch.bad = false;
+    return {};
+  };
+  // Whether the last input was for the item, as far as anyone can tell.
+  const landed = ({ document: page }) => {
+    const state = stateOf(page);
+    unguard(state);
+    if (state.guard.bad) stop("Changed");
+    return {};
+  };
+  // Ends a guard whose input will never come.
+  const release = () => {
+    unguard(window[KEY]);
+    return {};
+  };
+
+  const hasFocus = (el) => {
+    let at = document.activeElement;
+    for (let i = 0; at && at !== el && i < 100; i++) {
+      const shadow = shadowRoot(at);
+      const inner = shadow || (isFrame(at) && !isForeign(at) ? at.contentDocument : null);
+      at = inner && inner.activeElement;
+    }
+    return at === el;
+  };
+  // Gets a clicked field ready, and gives what to type into it.
+  const select = ({ seen, text, replace }) => {
+    const { state, el } = seenItem(seen);
+    checkUsable(el, "type");
+    if (!hasFocus(el)) stop("Changed");
+    const value = String(el.value);
+    let typed = text;
+    if (replace) {
+      el.select();
+    } else {
+      try {
+        el.setSelectionRange(value.length, value.length);
+      } catch {
+        // Numbers and addresses don't say where their cursor is, so type all of it again.
+        el.select();
+        typed = value + text;
+      }
+    }
+    // Selecting can run scripts of the page.
+    if (!hasFocus(el)) stop("Changed");
+    guard(state, el, ["beforeinput"]).value = value;
+    return { text: typed };
+  };
+  // Whether the text is in the field now.
+  const typed = ({ document: page, number, text, replace }) => {
+    const state = stateOf(page);
+    unguard(state);
+    const watch = state.guard;
+    if (watch.bad) stop("Changed");
+    const value = String(itemAt(state, number).value);
+    const fine = text
+      ? watch.heard.has("beforeinput") && value.includes(text) && (replace || value !== watch.value)
+      : value === (replace ? "" : watch.value);
+    if (!fine) stop("Broken");
+    return {};
+  };
+
+  const focus = ({ seen }) => {
+    const { el } = prepare(seen);
+    el.focus();
+    if (!hasFocus(el)) stop("Broken");
+    // The page may have answered to that.
+    guard(seenItem(seen).state, el, ["keydown"]);
+    return {};
+  };
+
+  const choose = ({ seen, option: wanted }) => {
+    const { el } = prepare(seen);
+    if (localName(el) !== "select") stop("Broken");
+    const same = (text) => clean(text).toLowerCase() === clean(wanted).toLowerCase();
+    const matches = Array.from(el.querySelectorAll("option")).filter(
+      (option) =>
+        !option.matches(":disabled, optgroup:disabled *") &&
+        // Long ones are cut in what agents read.
+        (same(option.text) || same(clean(option.text).slice(0, NAME_LIMIT))),
+    );
+    if (!matches.length) stop("NoSuchOption");
+    // Two that read the same but mean different things.
+    if (matches.some((option) => option.value !== matches[0].value)) stop("Broken");
+    if (matches.some((option) => option.selected)) return {};
+    matches[0].selected = true;
+    const { Event } = defaultView(ownerDocument(el));
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return {};
+  };
+
+  const scrollScreens = (box, down) => {
+    if (!Number.isFinite(down)) stop("Broken");
+    box.scrollBy({ top: down * box.clientHeight, behavior: "instant" });
+  };
+  const scroll = ({ seen, down }) => {
+    const { el } = seenItem(seen, true);
+    let at = el;
+    for (; at; at = around(at)) {
+      if (at.scrollHeight <= at.clientHeight) continue;
+      if (at === ownerDocument(at).scrollingElement) break;
+      if (scrolls(at, "overflowY")) break;
+    }
+    scrollScreens(at || document.scrollingElement, down);
+    return {};
+  };
+  const scrollPage = ({ down }) => {
+    scrollScreens(document.scrollingElement, down);
+    return {};
   };
 
   // Older libraries give arrays and objects a `toJSON` that spoils them, and half a character is
@@ -685,9 +1011,20 @@
     return value;
   };
 
+  const calls = {
+    read, find, locate, target, aim, pressed, landed, release, select, typed, focus, choose, scroll,
+    scrollPage,
+  };
   try {
-    return JSON.stringify(pack({ read, find, locate }[call](argument)));
-  } catch {
+    // A new page has nothing at all for a moment.
+    if (!documentElement(document)) stop("NotReady");
+    return JSON.stringify(pack(calls[call](argument)));
+  } catch (error) {
+    try {
+      if (error.stopped) return JSON.stringify(pack(error.stopped));
+    } catch {
+      // The page threw something odd.
+    }
     return '{"fail":"Broken"}';
   }
 })

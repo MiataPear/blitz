@@ -41,14 +41,20 @@ mod live {
     use std::time::{Duration, Instant};
 
     use blitz_core::TabId;
-    use blitz_core::page::{PageAnswer, PageFailure, PageNews, PageRequest, RequestId};
+    use blitz_core::page::{
+        ItemKind, PageAction, PageAnswer, PageFailure, PageKey, PageNews, PageRequest, RequestId,
+        Seen,
+    };
     use euclid::Scale;
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use servo::{
-        ClipboardDelegate, CreateNewWebViewRequest, Cursor, EventLoopWaker, InputEvent, JSValue,
-        JavaScriptEvaluationError, LoadStatus, OffscreenRenderingContext, Opts, Preferences,
-        RenderingContext, Servo, ServoBuilder, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+        ClipboardDelegate, Code, CreateNewWebViewRequest, Cursor, DevicePoint, EventLoopWaker,
+        ImeEvent, InputEvent, InputEventId, InputEventResult, JSValue, JavaScriptEvaluationError,
+        Key, KeyState, KeyboardEvent, LoadStatus, Location, Modifiers, MouseButton,
+        MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey, OffscreenRenderingContext,
+        Opts, Preferences, RenderingContext, Servo, ServoBuilder, WebView, WebViewBuilder,
+        WebViewDelegate, WebViewId, WebViewPoint,
     };
     use url::Url;
 
@@ -77,6 +83,59 @@ mod live {
         tab: TabId,
         request: RequestId,
         since: Instant,
+        /// Input that carries this out is on its way, and can't be taken back. If the page then goes
+        /// away without a word, that counts as done, or an agent would do it twice.
+        delivered: bool,
+    }
+
+    /// Input on its way to an item. It takes several steps, and the page has its say after each.
+    struct Act {
+        tab: TabId,
+        request: RequestId,
+        /// What the item has to look like, for the page script.
+        seen: Value,
+        action: PageAction,
+        step: Step,
+        /// Where the mouse goes, in logical pixels from the top left.
+        point: (f32, f32),
+        /// What to type, once the script has said.
+        text: String,
+        /// Whether the mouse button is down.
+        holding: bool,
+    }
+
+    /// What an [`Act`] waits for: an answer from the page script, or a page to have handled input.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Step {
+        /// The script finds where to click.
+        Target,
+        Move,
+        /// The script checks the item under the mouse, and sets a guard.
+        Aim,
+        Down,
+        /// The script checks that the mouse went down on the item.
+        Pressed,
+        Up,
+        /// The script tells whether the click was for the item.
+        Clicked,
+        /// The script puts the cursor in the field.
+        Select,
+        Commit,
+        /// The script reads the field back.
+        Typed,
+        /// The script gives the item keyboard focus.
+        Focus,
+        Key,
+        /// The script tells whether the key was for the item.
+        Keyed,
+        KeyUp,
+    }
+
+    /// What happened to an [`Act`]. Kept until Servo is done, as nothing can be asked of it before.
+    enum Arrival {
+        Script(RequestId, Step, Result<Value, PageFailure>),
+        /// A page has handled the input that was waited for. `false` if it never got it.
+        Input(bool),
     }
 
     struct SharedState {
@@ -90,6 +149,9 @@ mod live {
         unadopted: RefCell<VecDeque<WebView>>,
         /// Servo drops a script's answer when its page goes away, so requests are kept here too.
         waiting: RefCell<Vec<Waiting>>,
+        arrivals: RefCell<VecDeque<Arrival>>,
+        /// The input that the current [`Act`] waits for.
+        awaited_input: Cell<Option<InputEventId>>,
     }
 
     impl SharedState {
@@ -103,6 +165,8 @@ mod live {
                 animating_views: RefCell::new(HashMap::new()),
                 unadopted: RefCell::new(VecDeque::new()),
                 waiting: RefCell::new(Vec::new()),
+                arrivals: RefCell::new(VecDeque::new()),
+                awaited_input: Cell::new(None),
             }
         }
 
@@ -128,17 +192,34 @@ mod live {
             }));
         }
 
-        /// Fail the page requests that `lost` picks.
+        /// Fail the page requests that `lost` picks, except those that were carried out.
         fn give_up(&self, why: &PageFailure, lost: impl Fn(&Waiting) -> bool) {
-            let requests: Vec<RequestId> = self
+            let requests: Vec<(RequestId, bool)> = self
                 .waiting
                 .borrow()
                 .iter()
                 .filter(|one| lost(one))
-                .map(|one| one.request)
+                .map(|one| (one.request, one.delivered))
                 .collect();
-            for request in requests {
-                self.answer(request, PageAnswer::Failed(why.clone()));
+            for (request, delivered) in requests {
+                let answer = if delivered {
+                    PageAnswer::Acted
+                } else {
+                    PageAnswer::Failed(why.clone())
+                };
+                self.answer(request, answer);
+            }
+        }
+
+        fn is_waiting(&self, request: RequestId) -> bool {
+            let waiting = self.waiting.borrow();
+            waiting.iter().any(|one| one.request == request)
+        }
+
+        fn mark_delivered(&self, request: RequestId) {
+            let mut waiting = self.waiting.borrow_mut();
+            if let Some(one) = waiting.iter_mut().find(|one| one.request == request) {
+                one.delivered = true;
             }
         }
     }
@@ -212,6 +293,22 @@ mod live {
             }
         }
 
+        fn notify_input_event_handled(
+            &self,
+            _: WebView,
+            event: InputEventId,
+            result: InputEventResult,
+        ) {
+            if self.shared.awaited_input.get() == Some(event) {
+                self.shared.awaited_input.set(None);
+                let arrived = !result.contains(InputEventResult::DispatchFailed);
+                self.shared
+                    .arrivals
+                    .borrow_mut()
+                    .push_back(Arrival::Input(arrived));
+            }
+        }
+
         /// `target="_blank"` links and `window.open`.
         fn request_create_new(&self, parent: WebView, request: CreateNewWebViewRequest) {
             let webview = request
@@ -275,6 +372,8 @@ mod live {
         active_tab: Option<TabId>,
         scale_factor: f32,
         dns: DnsResolver,
+        /// One at a time, as there is one mouse and one keyboard.
+        act: Option<Box<Act>>,
     }
 
     impl fmt::Debug for ServoEngine {
@@ -351,6 +450,7 @@ mod live {
                 active_tab: None,
                 scale_factor: scale_factor.max(1.0),
                 dns: DnsResolver::system(256, 600),
+                act: None,
             }
         }
 
@@ -534,6 +634,8 @@ mod live {
             }
             if let Some(webview) = self.views.get(&tab_id) {
                 webview.reload();
+                self.shared
+                    .give_up(&PageFailure::NotReady, |one| one.tab == tab_id);
                 Ok(())
             } else {
                 self.navigate(tab_id, url)
@@ -596,12 +698,21 @@ mod live {
                 tab,
                 request,
                 since: Instant::now(),
+                delivered: false,
             });
+            let fail = |why| self.shared.answer(request, PageAnswer::Failed(why));
             let Some(webview) = self.views.get(&tab) else {
-                self.shared
-                    .answer(request, PageAnswer::Failed(PageFailure::Asleep));
-                return;
+                return fail(PageFailure::Asleep);
             };
+            if let PageRequest::Act { seen, action } = &what {
+                if let Err(why) = check_action(seen, action) {
+                    return fail(why);
+                }
+                // A hidden page would keep the input until it is shown again.
+                if self.act.is_some() || self.active_tab != Some(tab) {
+                    return fail(PageFailure::NotReady);
+                }
+            }
             let fresh = page::fresh_document();
             let (call, argument) = match &what {
                 PageRequest::Read { from } => ("read", json!({ "fresh": fresh, "from": from })),
@@ -610,11 +721,20 @@ mod live {
                     "locate",
                     json!({ "document": at.document, "number": at.number }),
                 ),
-                PageRequest::Act { .. } | PageRequest::ScrollPage { .. } => {
-                    self.shared
-                        .answer(request, PageAnswer::Failed(PageFailure::Broken));
-                    return;
-                }
+                PageRequest::Act { seen, action } => match action {
+                    PageAction::Choose(option) => (
+                        "choose",
+                        json!({ "seen": page::seen(seen), "option": option }),
+                    ),
+                    PageAction::Scroll { down } => {
+                        ("scroll", json!({ "seen": page::seen(seen), "down": down }))
+                    }
+                    PageAction::Click | PageAction::Type { .. } | PageAction::Press(_) => {
+                        let action = typable(action.clone(), &seen.item.kind);
+                        return self.begin(tab, request, seen, action);
+                    }
+                },
+                PageRequest::ScrollPage { down } => ("scrollPage", json!({ "down": down })),
             };
             // Servo's evaluator is borrowed while this runs, so it must not evaluate anything.
             let shared = Rc::clone(&self.shared);
@@ -662,6 +782,7 @@ mod live {
             self.shared.give_up(&PageFailure::NotReady, |one| {
                 one.since.elapsed() >= PAGE_PATIENCE
             });
+            self.go_on();
         }
 
         fn reclaim_memory(&mut self) {
@@ -692,21 +813,342 @@ mod live {
         }
     }
 
+    /// Clicking, typing and pressing keys: real input, with checks by the page script in between.
+    impl ServoEngine {
+        fn begin(&mut self, tab: TabId, request: RequestId, seen: &Seen, action: PageAction) {
+            let first = match action {
+                PageAction::Press(_) => Step::Focus,
+                _ => Step::Target,
+            };
+            self.act = Some(Box::new(Act {
+                tab,
+                request,
+                seen: page::seen(seen),
+                action,
+                step: first,
+                point: (0.0, 0.0),
+                text: String::new(),
+                holding: false,
+            }));
+            self.take_step(first);
+        }
+
+        /// Take in what has happened to the current [`Act`] since the last spin.
+        fn go_on(&mut self) {
+            while let Some(act) = &mut self.act {
+                if !self.shared.is_waiting(act.request) {
+                    self.let_go();
+                    return;
+                }
+                if self.active_tab != Some(act.tab) {
+                    let request = act.request;
+                    self.shared
+                        .give_up(&PageFailure::NotReady, |one| one.request == request);
+                    continue;
+                }
+                let Some(arrival) = self.shared.arrivals.borrow_mut().pop_front() else {
+                    return;
+                };
+                let next = match arrival {
+                    Arrival::Script(request, step, result) => {
+                        if (request, step) != (act.request, act.step) {
+                            continue;
+                        }
+                        act.after_script(result)
+                    }
+                    // A page that left because of a key hears no more of it.
+                    Arrival::Input(false) if act.step == Step::KeyUp => Ok(None),
+                    Arrival::Input(true) => act.after_input(),
+                    Arrival::Input(false) => Err(PageFailure::NotReady),
+                };
+                let answer = match next {
+                    Ok(Some(next)) => {
+                        self.take_step(next);
+                        continue;
+                    }
+                    Ok(None) => PageAnswer::Acted,
+                    Err(why) => PageAnswer::Failed(why),
+                };
+                self.shared.answer(act.request, answer);
+            }
+        }
+
+        /// Ask the page script or send the input of a step.
+        fn take_step(&mut self, step: Step) {
+            let Some(act) = &mut self.act else {
+                return;
+            };
+            let Some(webview) = self.views.get(&act.tab) else {
+                return;
+            };
+            act.step = step;
+            if step.is_last_input(&act.action) {
+                self.shared.mark_delivered(act.request);
+            }
+            let Some(input) = act.input() else {
+                let (call, argument) = act.script();
+                let shared = Rc::clone(&self.shared);
+                let request = act.request;
+                webview.evaluate_javascript(page::script(call, &argument), move |result| {
+                    let result = script_answer(result);
+                    shared
+                        .arrivals
+                        .borrow_mut()
+                        .push_back(Arrival::Script(request, step, result));
+                });
+                return;
+            };
+            match step {
+                Step::Down => act.holding = true,
+                Step::Up => act.holding = false,
+                _ => {}
+            }
+            let sent = webview.notify_input_event(input);
+            self.shared.awaited_input.set(Some(sent));
+        }
+
+        /// End the current [`Act`], leaving neither the mouse button down nor a guard behind.
+        fn let_go(&mut self) {
+            self.shared.awaited_input.set(None);
+            self.shared.arrivals.borrow_mut().clear();
+            let Some(act) = self.act.take() else {
+                return;
+            };
+            let Some(webview) = self.views.get(&act.tab) else {
+                return;
+            };
+            if act.holding {
+                // As far away as possible, so that it is no click. The guard keeps it from the page.
+                let size = self.rendering_context.size();
+                let far = |at: f32, length: u32| {
+                    let end = length as f32 - 1.0;
+                    if at * self.scale_factor < end / 2.0 {
+                        end
+                    } else {
+                        0.0
+                    }
+                };
+                let point =
+                    DevicePoint::new(far(act.point.0, size.width), far(act.point.1, size.height));
+                webview.notify_input_event(mouse_button(MouseButtonAction::Up, point.into()));
+            } else if act.input().is_none() {
+                // A guard has to outlast input that is still on its way.
+                webview.evaluate_javascript(page::script("release", &json!({})), |_| {});
+            }
+        }
+    }
+
+    impl Step {
+        /// Whether this step's input is what carries `action` out.
+        fn is_last_input(self, action: &PageAction) -> bool {
+            match self {
+                Self::Up => *action == PageAction::Click,
+                Self::Commit | Self::Key => true,
+                _ => false,
+            }
+        }
+    }
+
+    impl Act {
+        /// The input that the current step sends, or `None` if it asks the script something.
+        fn input(&self) -> Option<InputEvent> {
+            let point = WebViewPoint::Page(self.point.into());
+            Some(match self.step {
+                Step::Move => InputEvent::MouseMove(MouseMoveEvent::new(point)),
+                Step::Down => mouse_button(MouseButtonAction::Down, point),
+                Step::Up => mouse_button(MouseButtonAction::Up, point),
+                Step::Commit => InputEvent::Ime(ImeEvent::Commit(self.text.clone())),
+                Step::Key | Step::KeyUp => {
+                    let PageAction::Press(key) = &self.action else {
+                        return None;
+                    };
+                    let state = if self.step == Step::Key {
+                        KeyState::Down
+                    } else {
+                        KeyState::Up
+                    };
+                    key_event(state, key)
+                }
+                _ => return None,
+            })
+        }
+
+        /// The call that the current step makes to the page script.
+        fn script(&self) -> (&'static str, Value) {
+            let seen = &self.seen;
+            let (text, replace) = match &self.action {
+                PageAction::Type { text, replace } => (text.as_str(), *replace),
+                _ => ("", false),
+            };
+            let action = match self.action {
+                PageAction::Type { .. } => "type",
+                _ => "click",
+            };
+            let point = json!({ "x": self.point.0, "y": self.point.1 });
+            match self.step {
+                Step::Target => ("target", json!({ "seen": seen, "action": action })),
+                Step::Aim => (
+                    "aim",
+                    json!({ "seen": seen, "action": action, "point": point }),
+                ),
+                Step::Pressed => ("pressed", json!({ "seen": seen, "point": point })),
+                Step::Select => (
+                    "select",
+                    json!({ "seen": seen, "text": text, "replace": replace }),
+                ),
+                Step::Typed => (
+                    "typed",
+                    json!({
+                        "document": seen["document"], "number": seen["number"],
+                        "text": text, "replace": replace,
+                    }),
+                ),
+                Step::Focus => ("focus", json!({ "seen": seen })),
+                _ => ("landed", json!({ "document": seen["document"] })),
+            }
+        }
+
+        /// The step after a script has answered, or `None` when all is done.
+        fn after_script(
+            &mut self,
+            result: Result<Value, PageFailure>,
+        ) -> Result<Option<Step>, PageFailure> {
+            let value = match result {
+                Ok(value) => value,
+                Err(why) => return self.after_failure(why),
+            };
+            Ok(match self.step {
+                Step::Target => {
+                    self.point = page::point(&value)?;
+                    Some(Step::Move)
+                }
+                Step::Aim => Some(Step::Down),
+                Step::Pressed => Some(Step::Up),
+                Step::Clicked if self.action != PageAction::Click => Some(Step::Select),
+                Step::Select => {
+                    self.text = page::typed(&value)?;
+                    Some(Step::Commit)
+                }
+                Step::Focus => Some(Step::Key),
+                Step::Keyed => Some(Step::KeyUp),
+                _ => None,
+            })
+        }
+
+        /// What it means that a script has failed. Once the last input got there, only the page saying
+        /// that it went wrong counts: often it can't say more because of that input.
+        fn after_failure(&self, why: PageFailure) -> Result<Option<Step>, PageFailure> {
+            let is_wrong = match self.step {
+                Step::Clicked if self.action != PageAction::Click => true,
+                Step::Clicked | Step::Keyed => why == PageFailure::Changed,
+                Step::Typed => matches!(why, PageFailure::Changed | PageFailure::Broken),
+                _ => true,
+            };
+            match why {
+                _ if !is_wrong => Ok(None),
+                // The item was there a moment ago.
+                PageFailure::Gone if !matches!(self.step, Step::Target | Step::Focus) => {
+                    Err(PageFailure::Changed)
+                }
+                why => Err(why),
+            }
+        }
+
+        /// The step after a page has handled input, or `None` when all is done.
+        fn after_input(&self) -> Result<Option<Step>, PageFailure> {
+            Ok(Some(match self.step {
+                Step::Move => Step::Aim,
+                Step::Down => Step::Pressed,
+                Step::Up => Step::Clicked,
+                Step::Commit => Step::Typed,
+                Step::Key => Step::Keyed,
+                Step::KeyUp => return Ok(None),
+                _ => return Err(PageFailure::Broken),
+            }))
+        }
+    }
+
+    /// Whether an action makes sense for what was seen.
+    fn check_action(seen: &Seen, action: &PageAction) -> Result<(), PageFailure> {
+        let kind = &seen.item.kind;
+        match action {
+            PageAction::Scroll { .. } => Ok(()),
+            _ if seen.item.secret => Err(PageFailure::Secret),
+            PageAction::Type { .. } if !matches!(kind, ItemKind::Field | ItemKind::Area) => {
+                Err(PageFailure::Broken)
+            }
+            PageAction::Choose(_) if *kind != ItemKind::Dropdown => Err(PageFailure::Broken),
+            _ => Ok(()),
+        }
+    }
+
+    /// What to type, with line breaks as the item takes them: a field holds one line.
+    fn typable(action: PageAction, kind: &ItemKind) -> PageAction {
+        match action {
+            PageAction::Type { text, replace } => {
+                let text = if *kind == ItemKind::Field {
+                    text.replace(['\r', '\n'], "")
+                } else {
+                    text.replace("\r\n", "\n").replace('\r', "\n")
+                };
+                PageAction::Type { text, replace }
+            }
+            other => other,
+        }
+    }
+
+    fn mouse_button(action: MouseButtonAction, point: WebViewPoint) -> InputEvent {
+        InputEvent::MouseButton(MouseButtonEvent::new(action, MouseButton::Primary, point))
+    }
+
+    fn key_event(state: KeyState, key: &PageKey) -> InputEvent {
+        let (key, code) = match key {
+            PageKey::Enter => (Key::Named(NamedKey::Enter), Code::Enter),
+            PageKey::Tab => (Key::Named(NamedKey::Tab), Code::Tab),
+            PageKey::Escape => (Key::Named(NamedKey::Escape), Code::Escape),
+            PageKey::Space => (Key::Character(" ".to_string()), Code::Space),
+            PageKey::Backspace => (Key::Named(NamedKey::Backspace), Code::Backspace),
+            PageKey::Up => (Key::Named(NamedKey::ArrowUp), Code::ArrowUp),
+            PageKey::Down => (Key::Named(NamedKey::ArrowDown), Code::ArrowDown),
+            PageKey::Left => (Key::Named(NamedKey::ArrowLeft), Code::ArrowLeft),
+            PageKey::Right => (Key::Named(NamedKey::ArrowRight), Code::ArrowRight),
+            PageKey::PageUp => (Key::Named(NamedKey::PageUp), Code::PageUp),
+            PageKey::PageDown => (Key::Named(NamedKey::PageDown), Code::PageDown),
+            PageKey::Home => (Key::Named(NamedKey::Home), Code::Home),
+            PageKey::End => (Key::Named(NamedKey::End), Code::End),
+        };
+        InputEvent::Keyboard(KeyboardEvent::new_without_event(
+            state,
+            key,
+            code,
+            Location::Standard,
+            Modifiers::empty(),
+            false,
+            false,
+        ))
+    }
+
+    /// The page script's own answer, or why there is none.
+    fn script_answer(
+        result: Result<JSValue, JavaScriptEvaluationError>,
+    ) -> Result<Value, PageFailure> {
+        match result {
+            Ok(JSValue::String(raw)) => page::answer(&raw),
+            Err(
+                JavaScriptEvaluationError::WebViewNotReady
+                | JavaScriptEvaluationError::DocumentNotFound
+                | JavaScriptEvaluationError::InternalError,
+            ) => Err(PageFailure::NotReady),
+            _ => Err(PageFailure::Broken),
+        }
+    }
+
     /// Check what the page script returned for `what`.
     fn page_answer(
         what: &PageRequest,
         result: Result<JSValue, JavaScriptEvaluationError>,
     ) -> Result<PageAnswer, PageFailure> {
-        let raw = match result {
-            Ok(JSValue::String(raw)) => raw,
-            Err(
-                JavaScriptEvaluationError::WebViewNotReady
-                | JavaScriptEvaluationError::DocumentNotFound
-                | JavaScriptEvaluationError::InternalError,
-            ) => return Err(PageFailure::NotReady),
-            _ => return Err(PageFailure::Broken),
-        };
-        let value = page::answer(&raw)?;
+        let value = script_answer(result)?;
         match what {
             PageRequest::Read { .. } => page::reading(&value).map(PageAnswer::Read),
             PageRequest::Find(_) => page::found(&value).map(PageAnswer::Found),
@@ -719,7 +1161,7 @@ mod live {
                     Err(PageFailure::Broken)
                 }
             }
-            PageRequest::Act { .. } | PageRequest::ScrollPage { .. } => Err(PageFailure::Broken),
+            PageRequest::Act { .. } | PageRequest::ScrollPage { .. } => Ok(PageAnswer::Acted),
         }
     }
 
@@ -796,6 +1238,42 @@ mod live {
             Cursor::NeResize | Cursor::SwResize | Cursor::NeswResize => PageCursor::ResizeNESW,
             Cursor::NwResize | Cursor::SeResize | Cursor::NwseResize => PageCursor::ResizeNWSE,
             _ => PageCursor::Default,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn input_that_is_on_its_way_counts_as_done_when_the_page_goes() {
+            let shared = SharedState::new();
+            for number in [1, 2] {
+                shared.waiting.borrow_mut().push(Waiting {
+                    tab: TabId(1),
+                    request: RequestId(number),
+                    since: Instant::now(),
+                    delivered: false,
+                });
+            }
+            shared.mark_delivered(RequestId(2));
+            for _ in 0..2 {
+                shared.give_up(&PageFailure::NotReady, |one| one.tab == TabId(1));
+            }
+            let answer = |number, answer| {
+                EngineEvent::Page(PageNews::Answer {
+                    tab: TabId(1),
+                    request: RequestId(number),
+                    answer,
+                })
+            };
+            assert_eq!(
+                *shared.events.borrow(),
+                [
+                    answer(1, PageAnswer::Failed(PageFailure::NotReady)),
+                    answer(2, PageAnswer::Acted),
+                ]
+            );
         }
     }
 }
