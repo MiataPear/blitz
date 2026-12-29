@@ -9,7 +9,7 @@ const GAP: &str = "*";
 const MAX_GAP: usize = 3;
 
 /// Whole words and phrases, by language. Each has all the meanings of the English list.
-const WORDS: [&str; 19] = [
+const WORDS: [&str; 20] = [
     // English
     "buy, purchase, order, checkout, check out, pay, donate, bid, subscribe, send, submit, post, \
      publish, reply, comment, share, tweet, delete, remove, erase, cancel, unsubscribe, book, \
@@ -90,6 +90,8 @@ const WORDS: [&str; 19] = [
     "खरीदें, खरीदे, खरीदो, भुगतान, पे करें, ऑर्डर, आर्डर, भेजें, भेजे, भेजो, प्रकाशित, पोस्ट, \
      हटाएं, हटाये, हटाओ, मिटाएं, मिटाये, डिलीट, पुष्टि, कन्फर्म, स्वीकार, सहमत, साइन अप, \
      पंजीकरण, रजिस्टर, खाता * बनाएं, अकाउंट * बनाएं, सबमिट, दान, बोली लगाएं, सब्सक्राइब, सदस्यता लें, जमा करें, जवाब दें, उत्तर दें, रिप्लाई, टिप्पणी, कमेंट, शेयर करें, साझा, रद्द, कैंसिल, अनसब्सक्राइब, बुक करें, आरक्षित, आरक्षण, शामिल हों, जुड़ें, ज्वाइन, अनुमति, एक्सेस दें, मंज़ूरी, अधिकृत, सहमति, ट्रांसफर, निकालें, निकासी, आवेदन, अप्लाई",
+    // Ordering or booking again, where the first two words alone mean "reset"
+    "đặt lại đơn, đặt lại hàng, đặt lại món, đặt lại bàn, đặt lại phòng, đặt lại vé, đặt lại lịch",
     // Endings that some languages add to a listed word
     "siparişi tamamla, siparişi onayla, silin, gönderin, onaylayın, ödemeyi tamamla",
     // What sites write in the middle of other languages
@@ -127,7 +129,8 @@ const ALONE: &str = "gửi, đăng, đặt, nộp, öde, płacę, płać, dona";
 const NOW: &str = "now, ahora, ya, agora, já, jetzt, nu, teraz, ngay, sekarang, maintenant, ora, \
      hemen, şimdi, сейчас, зараз, الان, अभी";
 
-/// Phrases that hold a listed word and mean something harmless. They are passed over.
+/// Phrases that hold a listed word and mean something harmless. They are passed over, unless one of
+/// `NOW` is next to them: "Alle boeken" is "all books", and "Nu alle boeken" is "book all now".
 const HARMLESS: &str = "comment ça, comment faire, comment puis, comment puisje, comment fonctionne, comment utiliser, \
      in order to, in plaats, in ordine alfabetico, mùa xuân, mùa hè, mùa đông, \
      refund policy, refund status, return and refund policy, booking com, booking reference, \
@@ -164,13 +167,20 @@ const HARMLESS_MARKED: &str = "đăng nhập, đăng xuất, bài đăng, đã �
 const MOSTLY: &str = "评论, 評論, 留言, 加入, コメント, シェア, 게시, 댓글, 해지";
 
 /// As `HARMLESS`, for `MOSTLY`. Counts are left out: "댓글 12개".
-const HARMLESS_ANYWHERE: &str = "全部评论, 查看评论, 查看全部评论, 最新评论, 热门评论, 用户评论, 商品评论, 条评论, 评论区, 评论数, \
-     全部評論, 查看評論, 最新評論, 熱門評論, 用戶評論, 則評論, 評論區, 評論數, 查看留言, 全部留言, 則留言, 留言板, \
+const HARMLESS_ANYWHERE: &str = "全部评论, 查看评论, 查看全部评论, 最新评论, 热门评论, 用户评论, 商品评论, 评论区, 评论数, \
+     全部評論, 查看評論, 最新評論, 熱門評論, 用戶評論, 評論區, 評論數, 查看留言, 全部留言, 留言板, \
      加入购物车, 加入購物車, 加入收藏, 加入心愿单, 加入願望清單, 加入对比, 加入比較, \
      コメント一覧, コメントを見る, コメント欄, コメント数, 件のコメント, コメント件, \
      市場シェア, シェアハウス, シェア率, \
      게시판, 게시물, 게시글, 게시일, 게시자, 가게시, 무게시, 댓글개, 개의댓글, 댓글보기, 댓글목록, 댓글수, 전체댓글, \
      최신댓글, 해지는, 해지고, 해지면, 해지다, 해지기, 해진, 해질, 해집";
+
+/// Chinese for so many comments. Without a number before it, it can mean "write a comment".
+const COUNTED: [&str; 3] = ["条评论", "則評論", "則留言"];
+
+/// "Undo" in Chinese, and what makes it "take access away".
+const UNDO: [&str; 2] = ["撤销", "撤銷"];
+const ACCESS: [&str; 5] = ["访问", "訪問", "权限", "權限", "存取"];
 
 /// Chinese, Japanese and Korean, which count anywhere in a name.
 const ANYWHERE: &str = "购买, 購買, 購买, 买, 買, 支付, 付款, 缴费, 繳費, 结账, 結帳, 結賬, 结算, 結算, 下单, 下單, \
@@ -184,9 +194,9 @@ const ANYWHERE: &str = "购买, 購買, 購买, 买, 買, 支付, 付款, 缴费
      汇款, 匯款, 提现, 提現, 取款, 提款, 寄付, 寄附, 募金, 入札, 提出, 返信, コメントする, コメントを書, コメントを送, \
      コメントを投稿, 共有, シェアする, 取り消, キャンセル, 解約, 退会, 配信停止, 予約, 参加, アカウント作成, アカウントを作成, 認可, \
      許諾, 権限を付与, 振込, 振り込, 送金, 引き出, 出金, 応募, 기부, 후원, 입찰, 답장, 답글, 댓글쓰기, 댓글달기, \
-     댓글작성, 공유, 취소, 계약해지, 구독해지, 서비스해지, 해지하기, 해지신청, 게시물올리기, 게시글올리기, 철회, 탈퇴, 예약, 예매, 참여, 참가, \
+     댓글작성, 공유, 취소, 계약해지, 구독해지, 서비스해지, 해지하기, 해지신청, 게시물올리기, 게시글올리기, 게시물업로드, 게시물작성, 게시물저장, 철회, 탈퇴, 예약, 예매, 참여, 참가, \
      계정만들기, 계정생성, 허용, 허가, 권한부여, 송금, 이체, 입금, 출금, 인출, 신청, 지원하기, \
-     报名, 報名, 清空回收站, 清空垃圾桶, 退款, 出售, 卖出, 賣出, 立即卖, 撤销, 撤銷, 吊销, 吊銷, \
+     报名, 報名, 清空回收站, 清空垃圾桶, 退款, 出售, 卖出, 賣出, 立即卖, 吊销, 吊銷, \
      ゴミ箱を空, 返金, 払い戻, 売る, 売却, 出品する, 無効にする, 取り消す, \
      휴지통비우기, 환불, 판매하기, 팔기, 권한해제, 권한취소, 접근해제";
 
@@ -327,7 +337,14 @@ fn holds_word(name: &str) -> bool {
     if lists.anywhere.iter().any(|word| all.contains(word)) {
         return true;
     }
-    let mut rest: String = all.chars().filter(|c| !c.is_numeric()).collect();
+    let holds_one = |words: &[&str]| words.iter().any(|word| all.contains(word));
+    if holds_one(&UNDO) && holds_one(&ACCESS) {
+        return true;
+    }
+    let mut rest: String = without_counts(&all)
+        .chars()
+        .filter(|c| !c.is_numeric())
+        .collect();
     for phrase in &lists.harmless_anywhere {
         rest = rest.replace(phrase.as_str(), " ");
     }
@@ -358,8 +375,8 @@ fn holds_word(name: &str) -> bool {
         return true;
     }
     for phrase in &lists.harmless {
-        cut(&mut words, phrase);
-        cut(&mut joined, phrase);
+        cut_unless(&mut words, phrase, &lists.now);
+        cut_unless(&mut joined, phrase, &lists.now);
     }
     let holds = |name: &[String]| {
         (0..name.len()).any(|start| {
@@ -421,14 +438,47 @@ fn begins(name: &[String], phrase: &[String]) -> bool {
 
 /// Take every copy of a phrase out of a name.
 fn cut(name: &mut Vec<String>, phrase: &[String]) {
+    cut_unless(name, phrase, &[]);
+}
+
+/// Take every copy of a phrase out of a name that isn't next to one of `kept_by`.
+fn cut_unless(name: &mut Vec<String>, phrase: &[String], kept_by: &[Vec<String>]) {
     let mut at = 0;
     while at < name.len() {
-        if name[at..].starts_with(phrase) {
+        let is_kept = |beside: Option<&String>| {
+            beside.is_some_and(|word| kept_by.iter().any(|one| one.as_slice() == [word.as_str()]))
+        };
+        let before = at.checked_sub(1).and_then(|before| name.get(before));
+        if name[at..].starts_with(phrase)
+            && !is_kept(before)
+            && !is_kept(name.get(at + phrase.len()))
+        {
             name.drain(at..at + phrase.len());
         } else {
             at += 1;
         }
     }
+}
+
+/// A name without its `COUNTED` words that have a number before them, as in "1.2万条评论".
+fn without_counts(name: &str) -> String {
+    let mut kept = name.to_string();
+    for phrase in COUNTED {
+        let mut parts = kept.split(phrase);
+        let mut without = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            let number = without.trim_end_matches(['万', '萬', '千', '多', '余', '餘']);
+            // A space keeps apart what the phrase stood between.
+            without.push_str(if number.ends_with(char::is_numeric) {
+                " "
+            } else {
+                phrase
+            });
+            without.push_str(part);
+        }
+        kept = without;
+    }
+    kept
 }
 
 /// Letters of `ALONE` with marks, taken apart. The marks are in the order of their numbers.
@@ -1183,6 +1233,33 @@ mod tests {
             .filter(|name| !is_consequential(name))
             .collect();
         assert_eq!(missed, [""; 0]);
+    }
+
+    /// A page writes the names, so a harmless phrase must take nothing but itself out of one.
+    #[test]
+    fn a_harmless_phrase_covers_no_act() {
+        let missed: Vec<&str> = "게시물 업로드|게시물 작성|게시물 저장|发条评论|写条评论|發則評論|Đặt lại đơn hàng|\
+            Nu alle boeken|Alle boeken nu|Comment ça marche - Publier|게시판 게시|\
+            Refund policy, delete|12条评论 发条评论|Đặt lại - Đặt|Gui ngay|Ngay gui|撤销访问|撤銷權限|\
+            撤销所有应用的访问权限"
+            .split('|')
+            .map(str::trim)
+            .filter(|name| !is_consequential(name))
+            .collect();
+        assert_eq!(missed, [""; 0]);
+        for name in [
+            "12条评论",
+            "1.2万条评论",
+            "3 則評論",
+            "5則留言",
+            "게시물 12개",
+            "Alle boeken",
+            "Đặt lại",
+            "撤销",
+            "撤銷上一步",
+        ] {
+            assert!(!is_consequential(name), "{name}");
+        }
     }
 
     const LONGER: &str = "지금 게시|글 게시|Pubblica recensione|Geschiedenis wissen|Chat wissen|\
