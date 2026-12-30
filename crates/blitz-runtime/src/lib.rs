@@ -5,6 +5,8 @@
 //! immutable [`BrowserSnapshot`] state without coupling to SQLite, hibernation rules,
 //! or Servo engine internals.
 
+use std::collections::VecDeque;
+
 use blitz_config::{BlitzConfig, SearchEngine};
 use blitz_core::page::PageNews;
 use blitz_core::{AddressState, BoundedCache, TabId, TabManager, TabPolicy, TabState};
@@ -312,11 +314,16 @@ impl<E: WebEngine> BrowserController<E> {
     /// navigations, page titles, cursors, and frame readiness) into [`TabManager`] & SQLite.
     pub fn spin_and_sync(&mut self, now_secs: u64) -> Result<EngineSync, RuntimeError> {
         self.engine.spin_event_loop();
-        let events = self.engine.drain_events();
         let mut sync = EngineSync::default();
         let mut session_dirty = false;
 
-        for event in events {
+        // Taking an event in can bring about others, such as what a new window holds.
+        let mut events = VecDeque::new();
+        loop {
+            events.extend(self.engine.drain_events());
+            let Some(event) = events.pop_front() else {
+                break;
+            };
             match event {
                 EngineEvent::TitleChanged { tab_id, title } => {
                     if self.tabs.set_title(tab_id, title) {
@@ -1264,6 +1271,8 @@ mod tests {
     struct ScriptedEngine {
         events: Vec<EngineEvent>,
         adopted: Vec<TabId>,
+        /// What a new window says as soon as it has a tab.
+        at_adoption: Vec<PageNews>,
         stopped: Vec<TabId>,
     }
 
@@ -1294,6 +1303,8 @@ mod tests {
         }
         fn adopt_webview(&mut self, tab_id: TabId, _: ViewportRect) {
             self.adopted.push(tab_id);
+            self.events
+                .extend(self.at_adoption.drain(..).map(EngineEvent::Page));
         }
         fn drain_events(&mut self) -> Vec<EngineEvent> {
             std::mem::take(&mut self.events)
@@ -1478,5 +1489,25 @@ mod tests {
         let tab = ctrl.snapshot().active_tab.expect("active tab");
         assert_ne!(tab, first);
         assert_eq!(sync.page, [PageNews::Opened { tab, opener: first }]);
+    }
+
+    #[test]
+    fn what_a_new_window_holds_comes_along_with_it() {
+        let (mut ctrl, opener) = scripted();
+        let held = PageNews::Held {
+            tab: TabId(2),
+            id: HeldId(1),
+            what: HeldWhat::Page {
+                url: "https://example.com/".to_string(),
+            },
+        };
+        ctrl.engine_mut().at_adoption.push(held.clone());
+        ctrl.engine_mut().events.push(EngineEvent::WebViewOpened {
+            url: String::new(),
+            opener: Some(opener),
+        });
+        let sync = ctrl.spin_and_sync(2).expect("sync");
+        let tab = ctrl.snapshot().active_tab.expect("active tab");
+        assert_eq!(sync.page, [PageNews::Opened { tab, opener }, held]);
     }
 }

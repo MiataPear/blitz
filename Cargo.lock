@@ -827,6 +827,7 @@ dependencies = [
  "accesskit 0.25.0",
  "accesskit_winit",
  "arboard",
+ "blitz-agent",
  "blitz-assistant",
  "blitz-runtime",
  "blitz-ui",
@@ -839,6 +840,7 @@ dependencies = [
  "png",
  "raw-window-handle",
  "rfd",
+ "serde_json",
  "winit",
 ]
 

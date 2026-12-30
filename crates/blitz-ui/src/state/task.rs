@@ -65,6 +65,13 @@ impl Ui {
         command.into_iter().collect()
     }
 
+    /// Bolt is about to say something more, after a task or a tool. It gets a message of its own.
+    pub fn await_reply(&mut self) {
+        if self.state.active_task().is_none() {
+            self.start_waiting();
+        }
+    }
+
     /// Take the question away without an answer, if there is one. For whenever the agents no longer
     /// ask, such as when the page took back what they asked about.
     pub fn clear_approval(&mut self) {

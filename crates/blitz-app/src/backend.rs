@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 #[cfg(feature = "servo-backend")]
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blitz_assistant::{Details, Turn};
 use blitz_runtime::blitz_config::{AssistantConfig, BlitzConfig, SearchEngine};
@@ -25,6 +25,13 @@ use blitz_ui::{NEW_TAB_URL, UiModel, WindowControlsStyle};
 
 const HISTORY_LIMIT: usize = 50;
 
+/// When the engine gives up on a page that was asked something, or on one that doesn't come. It only
+/// notices when it is pumped, and nothing else may wake the app then.
+const PATIENCE: Duration = Duration::from_millis(15_050);
+/// When the engine looks whether a page it asked for is on its way at all.
+#[cfg(feature = "servo-backend")]
+const FIRST_LOOK: Duration = Duration::from_millis(2_050);
+
 /// Active backend controller: starts as lightweight `MockEngine` before the window exists
 /// (and stays on `MockEngine` for tests / `--capture`), upgrading to live `ServoEngine`
 /// once the window's shared GPU context is ready.
@@ -43,6 +50,10 @@ pub struct Backend {
     config_path: Option<PathBuf>,
     /// News from pages that arrived while a command ran, for the next [`Self::spin_and_sync`].
     unread: Vec<PageNews>,
+    /// The engine was told something that it can have answered already.
+    may_have_answered: bool,
+    /// When to pump the engine at the latest, and for the answer to which request.
+    deadlines: Vec<(Instant, Option<RequestId>)>,
     pub model: UiModel,
 }
 
@@ -96,6 +107,8 @@ impl Backend {
             config,
             config_path,
             unread: Vec::new(),
+            may_have_answered: false,
+            deadlines: Vec::new(),
         };
         backend.refresh();
         backend.list_chats();
@@ -154,11 +167,44 @@ impl Backend {
         }
     }
 
+    /// Real pages without a window.
+    #[cfg(all(test, feature = "servo-backend"))]
+    pub fn headless(
+        config: BlitzConfig,
+        context: Rc<dyn blitz_runtime::blitz_engine::servo::RenderingContext>,
+        waker: Box<dyn EventLoopWaker>,
+    ) -> Self {
+        let size = context.size();
+        let engine = ServoEngine::headless(EngineConfig::from(&config.security), context, waker);
+        let ctrl = BrowserController::new(config.clone(), in_memory(), engine);
+        let mut backend = Self::with(config, in_memory(), None);
+        backend.controller = Some(EngineController::Servo(ctrl));
+        backend.model.engine_paints_page = true;
+        backend.dispatch(BrowserCommand::ResizeViewport(
+            blitz_runtime::blitz_engine::ViewportRect {
+                x: 0,
+                y: 0,
+                width: size.width,
+                height: size.height,
+            },
+        ));
+        backend
+    }
+
+    /// The engine without pages, to look at what it was told and to play the pages.
+    #[cfg(test)]
+    pub fn mock(&mut self) -> &mut MockEngine {
+        match self.controller.as_mut() {
+            Some(EngineController::Mock(ctrl)) => ctrl.engine_mut(),
+            _ => panic!("the engine has real pages"),
+        }
+    }
+
     pub const fn window_size(&self) -> (u32, u32) {
         (self.config.ui.window_width, self.config.ui.window_height)
     }
 
-    fn open_new_tab(&mut self) {
+    pub fn open_new_tab(&mut self) {
         self.dispatch(BrowserCommand::OpenTab {
             url: NEW_TAB_URL.to_string(),
             title: Some("New tab".to_string()),
@@ -178,7 +224,17 @@ impl Backend {
                 | BrowserCommand::GoForward(_)
                 | BrowserCommand::SetPinned { .. }
         );
+        let goes_somewhere = matches!(
+            command,
+            BrowserCommand::Navigate { .. }
+                | BrowserCommand::GoBack(_)
+                | BrowserCommand::GoForward(_)
+                | BrowserCommand::Reload(_)
+        );
         self.run(command);
+        if goes_somewhere {
+            self.expect_page();
+        }
         self.unread = self.spin_and_sync().page;
         if saves_session {
             // Saved as tabs change, so a crash does not lose them.
@@ -190,6 +246,9 @@ impl Backend {
     /// Pump the rendering engine event loop and reconcile page title/URL/cursor/frame events.
     pub fn spin_and_sync(&mut self) -> EngineSync {
         let now = unix_now();
+        self.may_have_answered = false;
+        let started = Instant::now();
+        self.deadlines.retain(|(at, _)| *at > started);
         let result = match self.controller.as_mut() {
             Some(EngineController::Mock(ctrl)) => ctrl.spin_and_sync(now),
             #[cfg(feature = "servo-backend")]
@@ -198,6 +257,11 @@ impl Backend {
         };
         match result {
             Ok(mut sync) => {
+                for news in &sync.page {
+                    if let PageNews::Answer { request, .. } = news {
+                        self.deadlines.retain(|(_, of)| *of != Some(*request));
+                    }
+                }
                 let mut page = std::mem::take(&mut self.unread);
                 page.append(&mut sync.page);
                 sync.page = page;
@@ -223,9 +287,28 @@ impl Backend {
         self.refresh();
     }
 
-    /// Whether pages have said something that nobody has heard yet.
-    pub fn has_page_news(&self) -> bool {
-        !self.unread.is_empty()
+    /// Whether to call [`Self::spin_and_sync`] now, because something may have come that nobody has
+    /// heard yet, or because the engine has to give up on something.
+    pub fn needs_sync(&self) -> bool {
+        self.may_have_answered
+            || !self.unread.is_empty()
+            || self.wakes_at().is_some_and(|at| at <= Instant::now())
+    }
+
+    /// When [`Self::needs_sync`] says yes at the latest.
+    pub fn wakes_at(&self) -> Option<Instant> {
+        self.deadlines.iter().map(|(at, _)| *at).min()
+    }
+
+    /// Look in time whether a page that was asked for comes.
+    #[allow(clippy::unused_self)] // Without real pages, every one is there at once.
+    fn expect_page(&mut self) {
+        #[cfg(feature = "servo-backend")]
+        if matches!(self.controller, Some(EngineController::Servo(_))) {
+            let now = Instant::now();
+            self.deadlines.push((now + FIRST_LOOK, None));
+            self.deadlines.push((now + PATIENCE, None));
+        }
     }
 
     fn engine_mut(&mut self) -> Option<&mut dyn WebEngine> {
@@ -237,24 +320,29 @@ impl Backend {
     }
 
     /// See [`WebEngine::page_request`].
-    #[allow(dead_code)] // Agents will ask.
     pub fn page_request(&mut self, tab: TabId, request: RequestId, what: PageRequest) {
+        self.may_have_answered = true;
+        self.deadlines
+            .push((Instant::now() + PATIENCE, Some(request)));
         if let Some(engine) = self.engine_mut() {
             engine.page_request(tab, request, what);
         }
     }
 
     /// See [`WebEngine::set_guarded`].
-    #[allow(dead_code)] // Agents will ask.
     pub fn set_guarded(&mut self, tab: TabId, guarded: bool) {
+        self.may_have_answered = true;
         if let Some(engine) = self.engine_mut() {
             engine.set_guarded(tab, guarded);
         }
     }
 
     /// See [`WebEngine::answer_held`].
-    #[allow(dead_code)] // Agents will answer.
     pub fn answer_held(&mut self, id: HeldId, allow: bool) {
+        self.may_have_answered = true;
+        if allow {
+            self.expect_page();
+        }
         if let Some(engine) = self.engine_mut() {
             engine.answer_held(id, allow);
         }
@@ -262,6 +350,7 @@ impl Backend {
 
     /// See [`WebEngine::answer_dialog`].
     pub fn answer_dialog(&mut self, id: ControlId, answer: DialogAnswer) {
+        self.may_have_answered = true;
         if let Some(engine) = self.engine_mut() {
             engine.answer_dialog(id, answer);
         }
@@ -269,6 +358,7 @@ impl Backend {
 
     /// See [`WebEngine::answer_dropdown`].
     pub fn answer_dropdown(&mut self, id: ControlId, chosen: Option<Vec<usize>>) {
+        self.may_have_answered = true;
         if let Some(engine) = self.engine_mut() {
             engine.answer_dropdown(id, chosen);
         }

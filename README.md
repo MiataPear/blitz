@@ -31,6 +31,8 @@ cargo run -p blitz-app --features capture -- --demo
 cargo run -p blitz-app --features capture -- --capture preview.png --scene new-tab --size 1440x900
 ```
 
+To try Bolt's agents without a model, see "Try it without a model" in [docs/ui.md](docs/ui.md).
+
 Set `BLITZ_PROFILE` to a custom directory to isolate settings, history, and bookmarks.
 
 ### Local Quality Gate (Native Rust or Docker fallback)

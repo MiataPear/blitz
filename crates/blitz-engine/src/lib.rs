@@ -14,7 +14,9 @@ use std::collections::HashMap;
 
 use blitz_config::SecurityConfig;
 use blitz_core::TabId;
-use blitz_core::page::{ControlId, DialogAnswer, HeldId, PageNews, PageRequest, RequestId};
+use blitz_core::page::{
+    ControlId, DialogAnswer, HeldId, PageAnswer, PageFailure, PageNews, PageRequest, RequestId,
+};
 use thiserror::Error;
 
 pub use dns::{DnsError, DnsLookup, DnsRecord, DnsResolver, DnsTransport, SystemDnsTransport};
@@ -232,6 +234,19 @@ pub struct MockEngine {
     views: HashMap<TabId, MockView>,
     events: Vec<EngineEvent>,
     dns: DnsResolver,
+    journal: Option<Vec<MockCall>>,
+}
+
+/// Something that a [`MockEngine`] was told to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MockCall {
+    Navigate(TabId, String),
+    Close(TabId),
+    Page(TabId, RequestId, PageRequest),
+    Guard(TabId, bool),
+    AnswerHeld(HeldId, bool),
+    AnswerDialog(ControlId, DialogAnswer),
+    AnswerDropdown(ControlId, Option<Vec<usize>>),
 }
 
 #[derive(Debug, Clone)]
@@ -248,6 +263,27 @@ impl MockEngine {
             views: HashMap::new(),
             events: Vec::new(),
             dns: DnsResolver::system(256, 600),
+            journal: None,
+        }
+    }
+
+    /// Write down from now on what the engine is told to do, for tests of what tells it. Whoever does
+    /// this plays the pages too: requests to them wait for an answer from [`Self::report`].
+    pub fn keep_journal(&mut self) {
+        self.journal = Some(Vec::new());
+    }
+
+    /// What was written down since the last time.
+    pub fn take_journal(&mut self) -> Vec<MockCall> {
+        self.journal
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    fn note(&mut self, call: MockCall) {
+        if let Some(journal) = &mut self.journal {
+            journal.push(call);
         }
     }
 
@@ -339,6 +375,7 @@ impl WebEngine for MockEngine {
             .get_mut(&tab_id)
             .ok_or(EngineError::UnknownTab(tab_id))?;
         view.url.clone_from(&normalized);
+        self.note(MockCall::Navigate(tab_id, normalized.clone()));
         self.arrived(tab_id, normalized);
         Ok(())
     }
@@ -358,6 +395,37 @@ impl WebEngine for MockEngine {
 
     fn destroy_webview(&mut self, tab_id: TabId) {
         self.views.remove(&tab_id);
+        self.note(MockCall::Close(tab_id));
+    }
+
+    fn page_request(&mut self, tab: TabId, request: RequestId, what: PageRequest) {
+        if self.journal.is_some() {
+            self.note(MockCall::Page(tab, request, what));
+            return;
+        }
+        // There is no page, and nobody may wait for one.
+        let answer = PageAnswer::Failed(PageFailure::Asleep);
+        self.events.push(EngineEvent::Page(PageNews::Answer {
+            tab,
+            request,
+            answer,
+        }));
+    }
+
+    fn set_guarded(&mut self, tab: TabId, guarded: bool) {
+        self.note(MockCall::Guard(tab, guarded));
+    }
+
+    fn answer_held(&mut self, id: HeldId, allow: bool) {
+        self.note(MockCall::AnswerHeld(id, allow));
+    }
+
+    fn answer_dialog(&mut self, id: ControlId, answer: DialogAnswer) {
+        self.note(MockCall::AnswerDialog(id, answer));
+    }
+
+    fn answer_dropdown(&mut self, id: ControlId, chosen: Option<Vec<usize>>) {
+        self.note(MockCall::AnswerDropdown(id, chosen));
     }
 
     fn spin_event_loop(&mut self) {}
@@ -404,5 +472,23 @@ mod tests {
 
         engine.destroy_webview(TabId(1));
         assert_eq!(engine.live_view_count(), 0);
+    }
+
+    #[test]
+    fn without_real_pages_every_request_is_answered_at_once() {
+        let mut engine = MockEngine::new(EngineConfig {
+            isolation: IsolationMode::SingleProcess,
+            enable_sandbox: false,
+            https_first: false,
+        });
+        let (tab, request) = (TabId(1), RequestId(7));
+        engine.page_request(tab, request, PageRequest::Read { from: 0 });
+        let answer = PageAnswer::Failed(PageFailure::Asleep);
+        let news = PageNews::Answer {
+            tab,
+            request,
+            answer,
+        };
+        assert_eq!(engine.drain_events(), [EngineEvent::Page(news)]);
     }
 }

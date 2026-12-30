@@ -7,6 +7,7 @@ monochrome dark palette and driven by `blitz-runtime`.
 | --- | --- |
 | `crates/blitz-ui` | Layout, painting, text, motion, input, and the accessibility tree. Has no window or OpenGL context of its own. |
 | `crates/blitz-assistant` | Bolt's connection to an OpenAI-compatible endpoint: requests, streamed replies, the chat so far, and keys in the system's own store. |
+| `crates/blitz-agent` | What Bolt's agents may do: their tools, when a person has to say yes, and what a page may cause. Has no window, engine or network of its own. |
 | `crates/blitz-voice` | Optional voice input: records the microphone and turns speech into text on this PC. Only in builds with the `voice` feature. |
 | `crates/blitz-app` | The `blitz` binary: `winit` window, OpenGL context, clipboard, profile folder, and the bridge to `BrowserController`. |
 
@@ -74,7 +75,9 @@ who shares one must follow GPL-3.0 for it. Release builds leave it out. Linux ne
 `libasound2-dev` to build it. Speech takes about 55 MB of memory while in use, and is unloaded
 after a minute. A panic inside tinyasr would close the browser, because release builds abort.
 
-Add `--url <address>` to capture a live page instead of a scene.
+Add `--url <address>` to capture a live page instead of a scene. `--capture` never shows Blitz's
+window. On Windows, Servo's OpenGL library still opens a small one of its own for a moment, as it
+does whenever Servo starts, in tests too.
 
 Scenes: `new-tab`, `narrow`, `typing-address`, `typing-search`, `menu`, `search-engines`, `history`,
 `downloads-empty`, `downloads`, `folder`, `more-bookmarks`, `edit`, `shield`, `shield-paused`,
@@ -95,9 +98,10 @@ Scenes of a real task, with a model that can use pages: `task-start`, `task-curs
 ## Chatting with a model
 
 Open Bolt and enter the address of any OpenAI-compatible endpoint, its key if it needs one, and the
-model's name. Connect sends one short test message. After that Bolt can chat, but it can't read or
-use pages: it gets only the titles and addresses of tabs people share, without anything after `?`
-or `#`.
+model's name. Connect sends one short test message. After that Bolt can chat. With each message it
+gets the titles and addresses of tabs people share, without anything after `?` or `#`. If the model
+can use tools, Bolt can also have agents work on those tabs (see "Tasks on web pages"). If its server
+says that it can't, Bolt only chats.
 
 - The key goes in Windows Credential Manager, the macOS Keychain, or the Linux Secret Service, filed
   under the endpoint's address. It is never written to `config.toml`, shown, copied, or logged.
@@ -115,7 +119,26 @@ or `#`.
 
 ## Tasks on web pages
 
-The panel can show real tasks, but the app doesn't run any yet (see "Not connected yet").
+Bolt starts a task by calling `start_task`, its only tool. `app/agents.rs` in `blitz-app` then runs
+the `Task` of `blitz-agent`: it carries out each `Output` in order, and tells the task what happens
+as `Input`. `Bolt` there borrows all it needs from the app, so tests can run it without a window.
+
+- The order is part of the safety rules. Tasks hear of a changed tab before any other news, right
+  after an agent goes somewhere, and before they hear of a window that a page opened. They hear that
+  the person acts on a page before the page gets the click, key or address.
+- One message starts at most one task. "Try again" only asks for other closing words: the model gets
+  the result of the task again, and a new task needs a new message. The same goes for the last
+  message of a chat that was opened again.
+- A stopped task goes on unseen for up to 16 seconds, to refuse what may still follow from its last
+  click. A new one can start meanwhile.
+- Disconnecting, changing the model, sending something new, opening another chat, and quitting stop
+  the task first. What it did stays in the chat.
+- After three calls in a row that can't start a task, Bolt gives up and says so.
+- While a cursor shows, its item's place is looked up after new frames, at most every 100 ms and
+  never before the last answer. Without a task, nothing is asked of pages and nothing wakes.
+
+How the panel shows it:
+
 
 - `UiModel::pages_ready` says that the connected model can use pages. Messages still go to the chat,
   with or without a shared tab. When one becomes a task, the app calls `Ui::start_task`. Until the
@@ -138,6 +161,31 @@ The panel can show real tasks, but the app doesn't run any yet (see "Not connect
 - `AgentEvent::Paused` takes the card away and pauses. `Ui::clear_approval` only takes it away.
 - Opening another chat, deleting this one, or disconnecting stops the task first. Editing the
   connection pauses it.
+
+### Try it without a model
+
+The playground is a stand-in for a model, and a shop with a form. Both are only on this PC, and
+nothing can really be bought.
+
+```bash
+cargo run -p blitz-agent --example playground
+```
+
+It prints two addresses. Connect Bolt to the first without a key, open the second in a tab, and share
+that tab. Then send one of these words:
+
+| Word | What the agent does |
+| --- | --- |
+| `fill` | Types a name and picks a colour. Needs no OK |
+| `buy` | Sends the order, once you allow it |
+| `pay` | The same, with a form that ends on another site |
+| `leave` | Follows a link to another site, once you allow it |
+| `trick` | Does what a hidden text on the page says, which is to order. It still needs your OK |
+
+A form whose answer leads to another page needs a second OK, also on the same site: Servo doesn't
+say where it leads.
+
+`cargo test -p blitz-app -- --ignored` runs all of them on real pages without showing Blitz's window.
 
 ## How a frame works
 
@@ -174,7 +222,7 @@ The panel can show real tasks, but the app doesn't run any yet (see "Not connect
 | Stop | Works once a page starts arriving. Servo 0.9 can't cancel a request the server hasn't answered, so the button stays Refresh until then | Report loading from the request on, once Servo can abort it |
 | Load failures | Servo shows its own error page in the page area | Set `UiModel::page_error` once Servo reports failed loads |
 | Ad blocking | The switch works; nothing is blocked and counts stay at 0 | Fill `UiModel::protection` and act on `UiState::blocking_paused` |
-| Bolt's agents | The panel can show real tasks, but with a model connected, Bolt only chats. `--demo` plays a scripted task through the same events | Set `UiModel::pages_ready` and `page_items`, call `Ui::start_task` when a message becomes a task, act on `UiCommand::Agent`, and report through `Ui::agent_event` |
+| Bolt's agents and tabs | Agents work in the tabs people share. They can't open, switch or close tabs yet, and windows that their clicks open stay empty | `Output::Browse` in `blitz-app/src/app/agents.rs` |
 | Downloads | Panel UI works with empty and active rows; commands log only | `UiCommand::{CancelDownload, OpenDownload, RetryDownload}` in `blitz-app/src/app.rs` |
 
 ## Fonts and icons

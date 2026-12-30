@@ -990,6 +990,58 @@ fn closing_words_that_fail_keep_the_record_and_are_asked_for_again() {
 }
 
 #[test]
+fn asking_for_other_closing_words_never_forgets_what_was_done() {
+    let server = Server::start();
+    let sent = after_call("On it.", "s", r#"{"job":1}"#, "2 kg");
+    let again = |bolt: &mut Bolt| {
+        bolt.assistant.retry();
+        let mut request = server.next();
+        assert_eq!(request.body["messages"].as_array().unwrap()[2..], sent);
+        request.reply("Two kilos.");
+        assert_eq!(bolt.event(), text("Two kilos."));
+        assert_eq!(bolt.event(), Event::Finished);
+        let saved = "✓ Weighed it\n\nTwo kilos.";
+        assert_eq!(turn_texts(bolt), ["Weigh the parcel", saved]);
+    };
+    // After it finished.
+    let mut bolt = called(&server);
+    bolt.assistant.answer_call("2 kg", "✓ Weighed it");
+    server.next().reply("It weighs 2 kg.");
+    assert_eq!(bolt.event(), text("It weighs 2 kg."));
+    assert_eq!(bolt.event(), Event::Finished);
+    again(&mut bolt);
+    again(&mut bolt);
+
+    // After the person stopped it.
+    let mut bolt = called(&server);
+    bolt.assistant.answer_call("2 kg", "✓ Weighed it");
+    let _ = server.next();
+    bolt.assistant.stop();
+    again(&mut bolt);
+
+    // A new message is about something new.
+    bolt.assistant.ask("Thanks", &[]);
+    assert_eq!(server.next().messages().len(), 4);
+}
+
+#[test]
+fn it_says_whether_the_model_can_have_tools() {
+    let server = Server::start();
+    let mut bolt = Bolt::connected(&server, &Store::default());
+    bolt.assistant.offer(tools());
+    assert!(bolt.assistant.uses_tools());
+    bolt.assistant.ask("Hi", &[]);
+    server.next().refuse_tools();
+    server.next().reply("Hello");
+    assert_eq!(bolt.event(), Event::NoTools);
+    assert!(!bolt.assistant.uses_tools());
+    bolt.assistant.use_model("small"); // The same one.
+    assert!(!bolt.assistant.uses_tools());
+    bolt.assistant.use_model("large");
+    assert!(bolt.assistant.uses_tools());
+}
+
+#[test]
 fn the_key_never_shows_in_a_tool_call() {
     let server = Server::start();
     let mut bolt = Bolt::connected(&server, &Store::default());

@@ -2,7 +2,7 @@
 //!
 //! `blitz --demo` opens the design's sample session in a throwaway profile.
 //! `blitz --capture <file.png> [--scene <name>] [--size <W>x<H>]` renders one frame and exits.
-//! With `--url <address>` it loads that page in the engine first.
+//! With `--url <address>` it loads that page in the engine first. Neither shows a window.
 
 use std::error::Error;
 use std::fs::File;
@@ -96,6 +96,11 @@ impl Capture {
             url: value("--url"),
             size: size.unwrap_or((1440, 900)),
         })
+    }
+
+    /// Whether this only writes a file. Nothing may then show on screen or take the focus.
+    pub const fn is_windowless(&self) -> bool {
+        self.file.is_some()
     }
 
     /// The design's sample session, kept in memory only.

@@ -1,12 +1,10 @@
 //! Carries messages between Bolt's panel and the model it is connected to.
 
-use std::time::Instant;
-
 use blitz_assistant::{Assistant, Details, Event, News, Problem, Secret, SharedTab};
 use blitz_runtime::blitz_core::TabId;
 use blitz_ui::{ChatCommand, ChatEvent, Message, ModelInfo, UiModel};
 
-use super::App;
+use super::agents::Bolt;
 
 const KEY_NOT_SAVED: &str = "Your key couldn’t be saved on this PC. \
      Bolt works until you close Blitz, then you’ll need to enter it again.";
@@ -14,20 +12,37 @@ const KEY_NOT_DELETED: &str = "Your old key couldn’t be deleted from this PC. 
      Look for “Blitz browser” in your system’s saved passwords to remove it.";
 const CHAT_NOT_SAVED: &str = "This chat couldn’t be saved. It is gone once you leave it.";
 const CHAT_NOT_OPENED: &str = "That chat couldn’t be opened.";
+const MODEL_CHANGED: &str = "This task stopped, because the model was changed.";
 const CHAT_NOT_DELETED: &str = "That chat couldn’t be deleted. Try again.";
 
-impl App {
+impl Bolt<'_> {
     /// Go back to the model people connected earlier.
     pub(super) fn resume_chat(&mut self) {
+        self.assistant.offer(vec![blitz_agent::start_task()]);
         if let Some(details) = self.backend.assistant()
             && self.assistant.resume(&details)
         {
             show_connection(&mut self.backend.model, details, Vec::new());
+            self.show_pages_ready();
         }
     }
 
+    /// Whether the model can use pages, as far as is known.
+    fn show_pages_ready(&mut self) {
+        let model = &mut self.backend.model;
+        model.pages_ready = model.ai_connected && self.assistant.uses_tools();
+    }
+
     pub(super) fn chat_command(&mut self, command: ChatCommand) {
-        let bolt = &mut self.assistant;
+        // A task belongs to its message and its model, so it ends before either changes.
+        match &command {
+            ChatCommand::Connect(_) | ChatCommand::UseModel(_) => self.stop_task(MODEL_CHANGED),
+            ChatCommand::Ask { .. } | ChatCommand::Retry | ChatCommand::Stop => self.stop_task(""),
+            ChatCommand::Delete(id) if self.backend.model.chat == Some(*id) => self.stop_task(""),
+            // Putting the chat away does it, and the others change nothing about it.
+            _ => {}
+        }
+        let bolt = &mut *self.assistant;
         match command {
             ChatCommand::Connect(form) => {
                 let key = Secret::new(&form.key);
@@ -39,6 +54,7 @@ impl App {
                 self.assistant.disconnect();
                 self.backend.model.ai_connected = false;
                 self.backend.model.assistant = None;
+                self.show_pages_ready();
                 self.backend.save_assistant(None);
             }
             ChatCommand::ListModels => bolt.list_models(),
@@ -49,13 +65,16 @@ impl App {
                 }
                 let details = bolt.details();
                 self.backend.save_assistant(details);
+                self.show_pages_ready();
             }
             ChatCommand::Ask { text, tabs } => {
+                self.runner.message_sent(&text);
                 bolt.ask(&text, &shared_tabs(&self.backend.model, &tabs));
                 // Saved before the answer, so a crash doesn't lose the question.
                 self.save_chat(true);
             }
             ChatCommand::Retry => {
+                self.runner.answer_wanted_again();
                 bolt.retry();
                 self.save_chat(true);
             }
@@ -68,6 +87,7 @@ impl App {
             ChatCommand::Delete(id) => {
                 if self.backend.model.chat == Some(id) {
                     self.assistant.clear();
+                    self.runner.chat_changed();
                 }
                 if !self.backend.delete_chat(id) {
                     self.ui.show_note(CHAT_NOT_DELETED.to_string());
@@ -77,7 +97,7 @@ impl App {
     }
 
     /// Save the chat as it is now. `sent` moves it to the top of the list.
-    fn save_chat(&mut self, sent: bool) {
+    pub(super) fn save_chat(&mut self, sent: bool) {
         if !self.backend.save_chat(self.assistant.turns(), sent) {
             self.ui.show_note(CHAT_NOT_SAVED.to_string());
         }
@@ -85,9 +105,11 @@ impl App {
 
     /// End any answer still being written, keep what arrived, and leave the chat.
     pub(super) fn put_chat_away(&mut self) {
+        self.stop_task("");
         self.assistant.stop();
         self.save_chat(false);
         self.assistant.clear();
+        self.runner.chat_changed();
         self.backend.model.chat = None;
     }
 
@@ -117,6 +139,7 @@ impl App {
             Event::Connected { details, models } => {
                 self.backend.save_assistant(Some(details.clone()));
                 show_connection(&mut self.backend.model, details, models);
+                self.show_pages_ready();
                 ChatEvent::Connected
             }
             Event::ConnectFailed(problem) => ChatEvent::ConnectFailed(in_full(&problem)),
@@ -124,7 +147,7 @@ impl App {
                 if let Some(info) = &mut self.backend.model.assistant {
                     info.models = models;
                 }
-                self.stale = true;
+                *self.stale = true;
                 return;
             }
             Event::Text(text) => ChatEvent::Text(text),
@@ -137,17 +160,21 @@ impl App {
             }
             Event::Named { chat, name } => {
                 self.backend.name_chat(chat, &name);
-                self.stale = true;
+                *self.stale = true;
                 return;
             }
-            Event::Failed(problem) => ChatEvent::Failed {
-                title: problem.title().to_string(),
-                detail: problem.detail(),
-                needs_edit: problem.needs_edit(),
-            },
+            Event::Failed(problem) => {
+                // What a task did is in the chat, even without closing words.
+                self.save_chat(false);
+                ChatEvent::Failed {
+                    title: problem.title().to_string(),
+                    detail: problem.detail(),
+                    needs_edit: problem.needs_edit(),
+                }
+            }
             Event::KeyNotSaved => {
                 self.ui.show_note(KEY_NOT_SAVED.to_string());
-                self.stale = true;
+                *self.stale = true;
                 return;
             }
             // After disconnecting, only the connect form is there to say it.
@@ -156,22 +183,30 @@ impl App {
             }
             Event::KeyNotDeleted => {
                 self.ui.show_note(KEY_NOT_DELETED.to_string());
-                self.stale = true;
+                *self.stale = true;
                 return;
             }
-            // Nothing offers tools or opens a line yet.
-            Event::Called(_)
-            | Event::Replied { .. }
-            | Event::LineFailed { .. }
-            | Event::NoTools => return,
+            Event::Called(call) => {
+                self.called(&call);
+                *self.stale = true;
+                return;
+            }
+            Event::Replied { line, reply } => return self.replied(line, reply),
+            Event::LineFailed { line, problem } => return self.line_failed(line, &problem),
+            Event::NoTools => {
+                self.show_pages_ready();
+                self.no_tools();
+                *self.stale = true;
+                return;
+            }
         };
-        self.ui.chat_event(event, Instant::now());
-        self.stale = true;
+        self.ui.chat_event(event, self.now);
+        *self.stale = true;
     }
 }
 
 /// The form has one line of status, so the title and detail become one text.
-fn in_full(problem: &Problem) -> String {
+pub(super) fn in_full(problem: &Problem) -> String {
     let title = problem.title();
     let mark = if title.ends_with('?') { "" } else { "." };
     format!("{title}{mark} {}", problem.detail())

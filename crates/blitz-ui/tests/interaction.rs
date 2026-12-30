@@ -2749,6 +2749,37 @@ fn card(id: u64, title: &str, detail: &str) -> AgentEvent {
     })
 }
 
+#[test]
+fn closing_words_come_as_a_message_of_their_own() {
+    let mut app = real_task();
+    app.event(AgentEvent::Said("I found it.".to_string()));
+    app.event(AgentEvent::Finished {
+        result: "Bought it.".to_string(),
+    });
+    app.ui.await_reply();
+    app.layout();
+    app.ui
+        .chat_event(ChatEvent::Text("The tea ".to_string()), app.now);
+    app.ui
+        .chat_event(ChatEvent::Text("is on its way.".to_string()), app.now);
+    app.ui.chat_event(ChatEvent::Finished, app.now);
+    let said: Vec<&str> = app
+        .ui
+        .state
+        .conversation
+        .iter()
+        .map(|message| message.text.as_str())
+        .collect();
+    let all = ["Buy the green tea", "I found it.", "The tea is on its way."];
+    assert_eq!(said, all);
+    assert_eq!(app.ui.state.ai_status, AiStatus::Idle);
+
+    // While a task runs, nothing else is being written.
+    let mut app = real_task();
+    app.ui.await_reply();
+    assert_eq!(app.ui.state.ai_status, AiStatus::Idle);
+}
+
 /// A chat that became a task with one agent on tab 1.
 fn real_task() -> Harness {
     let mut app = with_pages();

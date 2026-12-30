@@ -1275,6 +1275,23 @@ fn stop_refuses_held_loads_and_hangs_up() {
     assert!(play.yes().is_empty());
 }
 
+#[test]
+fn the_outcome_is_known_as_soon_as_a_task_is_stopped() {
+    let mut play = Play::reading();
+    assert!(!play.task.guards(TAB));
+    play.call("click", &json!({"item": 1}));
+    play.answers = false;
+    play.wait(ms(600));
+    assert!(play.task.guards(TAB) && !play.task.guards(TabId(2)));
+    assert_eq!(play.task.outcome(), None);
+    let out = play.put(Input::Stop);
+    assert_eq!(done(&out), None, "its guard has to stay on for a moment");
+    let outcome = play.task.outcome();
+    assert!(outcome.is_some());
+    assert_eq!(done(&play.wait(ms(16_000))), outcome);
+    assert!(!play.task.guards(TAB));
+}
+
 /// The act is on its way through the page, and so may be a form that it sends.
 #[test]
 fn a_guard_outlasts_the_act_that_was_just_sent() {

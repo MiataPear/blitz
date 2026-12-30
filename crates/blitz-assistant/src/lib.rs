@@ -406,6 +406,13 @@ impl Assistant {
         self.update_store(None, old);
     }
 
+    /// Whether the model can be given tools, as far as is known. It is once the server has refused
+    /// them that this says no, until the model or address changes.
+    #[must_use]
+    pub const fn uses_tools(&self) -> bool {
+        !self.no_tools
+    }
+
     fn address(&self) -> Option<&str> {
         self.connection.as_ref().map(|c| c.endpoint.base())
     }
@@ -549,7 +556,8 @@ impl Assistant {
         self.request_reply();
     }
 
-    /// Ask for another reply to the last message.
+    /// Ask for another reply to the last message. If tools were used for it, the model gets their
+    /// results again, so that they needn't be used once more.
     pub fn retry(&mut self) {
         self.stop();
         if self.turns.last().is_some_and(|turn| !turn.from_user) {
@@ -568,12 +576,14 @@ impl Assistant {
         if self.asking.take().is_none() && !waiting {
             return;
         }
-        let exchange = self.exchange.take().unwrap_or_default();
-        let said = match exchange.waiting {
+        let mut exchange = self.exchange.take().unwrap_or_default();
+        let said = match exchange.waiting.take() {
             Some((_, said)) => said,
             None => std::mem::take(&mut self.reply),
         };
         let reply = paragraphs(&exchange.record, &said);
+        // As in `finish_reply`.
+        self.exchange = Some(exchange).filter(|exchange| !exchange.record.is_empty());
         if reply.is_empty() {
             // Unanswered, so the next message should not be answered together with it.
             if let Some(question) = self.turns.last_mut() {
@@ -738,8 +748,11 @@ impl Assistant {
     fn finish_reply(&mut self, mut calls: Vec<ToolCall>) -> Event {
         let said = std::mem::take(&mut self.reply);
         if calls.is_empty() {
-            let record = self.exchange.take().unwrap_or_default().record;
-            self.turns.push(Turn::reply(paragraphs(&record, &said)));
+            // What was done stays known, so asking for another reply won't do it again.
+            self.exchange.take_if(|exchange| exchange.record.is_empty());
+            let record = self.exchange.as_ref().map_or("", |one| &one.record);
+            let reply = paragraphs(record, &said);
+            self.turns.push(Turn::reply(reply));
             return Event::Finished;
         }
         // One call at a time: a task if it asks for one, or else its first.

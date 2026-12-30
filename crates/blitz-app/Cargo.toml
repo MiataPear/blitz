@@ -29,6 +29,7 @@ dhat-heap = ["dep:dhat"]
 accesskit.workspace = true
 accesskit_winit.workspace = true
 arboard.workspace = true
+blitz-agent.workspace = true
 blitz-assistant.workspace = true
 blitz-runtime.workspace = true
 blitz-ui.workspace = true
@@ -42,3 +43,7 @@ png = { workspace = true, optional = true }
 raw-window-handle.workspace = true
 rfd = { workspace = true, optional = true }
 winit.workspace = true
+
+[dev-dependencies]
+# The playground of `blitz-agent`, which the tests start, speaks JSON.
+serde_json.workspace = true
