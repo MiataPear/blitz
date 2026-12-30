@@ -1,23 +1,34 @@
 //! New tab page, monochrome ASCII butterfly wallpaper, and page error view.
 
-use femtovg::{Paint, Path, Renderer};
+use femtovg::Path;
 
-use crate::clock;
 use crate::geometry::{Corner, Rect};
 use crate::icons::Icon;
-use crate::model::{SHORTCUTS, host};
-use crate::paint::{BODY_COLUMNS, BUTTERFLIES, BUTTERFLY, BUTTERFLY_COLUMNS, CELL, Painter};
-use crate::scene::{HEADING_TEXT, LABEL, READING_TEXT, SEARCH_TEXT, StartPage, Target};
-use crate::text::TextStyle;
+use crate::model::host;
+use crate::motion;
+use crate::paint::Painter;
+use crate::paint::list::Ink;
+use crate::scene::{
+    BODY_TEXT, CLOCK_TEXT, HEADING_TEXT, LABEL, READING_TEXT, SEARCH_TEXT, ShortcutTile, StartPage,
+    TILE, Target,
+};
+use crate::state::ShownTile;
+use crate::text::{Face, TextStyle};
 use crate::theme;
 
-impl<R: Renderer> Painter<'_, R> {
+/// Height and width of the butterfly on pages that can't be shown.
+const BUTTERFLY: f32 = 88.0;
+/// The first letter of a shortcut without an icon.
+const LETTER_TEXT: TextStyle = TextStyle::new(Face::Medium, 20.0);
+/// Height of its capitals: 0.727 of the font size in Inter.
+const LETTER_HEIGHT: f32 = 14.5;
+
+impl Painter<'_> {
     pub(crate) fn page(&mut self) {
         let scene = self.scene;
         let page = scene.page;
-        self.canvas.save();
-        self.canvas
-            .intersect_scissor(page.x, page.y, page.w, page.h);
+        self.list.save();
+        self.list.clip(page);
         if let Some(start) = &scene.start {
             self.start_page(start);
         } else if let Some(err) = &scene.page_error {
@@ -28,14 +39,14 @@ impl<R: Renderer> Painter<'_, R> {
             self.page_placeholder(page);
         }
         self.page_cursors();
-        self.canvas.restore();
+        self.list.restore();
     }
 
     /// Shown for real pages until the engine paints them.
     fn page_placeholder(&mut self, page: Rect) {
         let url = self.model.active().map_or("", |tab| &tab.url);
         let (cx, cy) = page.center();
-        self.static_butterfly(cx, cy - 110.0, theme::DECOR_BUTTERFLY);
+        self.still_butterfly((cx, cy - 112.0, BUTTERFLY), theme::DECOR_BUTTERFLY);
         let name = self.ui.text.fit(host(url), HEADING_TEXT, page.w - 80.0);
         self.text_centered(&name, HEADING_TEXT, theme::TEXT_PRIMARY, cx, cy - 14.0);
         let detail = "The web engine isn’t connected yet, so this page can’t be shown.";
@@ -46,7 +57,7 @@ impl<R: Renderer> Painter<'_, R> {
     fn error_page(&mut self, page: Rect, err_host: &str, detail: &str) {
         let (cx, cy) = page.center();
         let block_top = cy - 114.0;
-        self.static_butterfly(cx, block_top, theme::ACCENT_MAIN);
+        self.still_butterfly((cx, block_top - 2.0, BUTTERFLY), theme::ACCENT_MAIN);
         let title = format!("Can’t reach {err_host}");
         let fitted = self.ui.text.fit(&title, HEADING_TEXT, page.w - 80.0);
         self.text_centered(
@@ -69,10 +80,13 @@ impl<R: Renderer> Painter<'_, R> {
     }
 
     fn start_page(&mut self, start: &StartPage) {
-        if self.ui.state.wallpaper {
-            self.wallpaper();
-        }
-        self.clock(start.clock);
+        let (offset, tiles) = self.ui.shown_shortcuts(start, self.now);
+        self.list.save();
+        self.list.translate(0.0, offset);
+        // Digits have no room above them in `start.clock`, but the font does.
+        let top = start.clock.bottom() - CLOCK_TEXT.baseline();
+        let time = self.model.clock.as_str();
+        self.text(time, CLOCK_TEXT, theme::TEXT_CLOCK, start.clock.x, top);
 
         let search = start.search;
         let focused = self.ui.editing() == Some(Target::Search);
@@ -93,131 +107,70 @@ impl<R: Renderer> Painter<'_, R> {
         if focused {
             self.icon(
                 Icon::SearchSmall,
-                search.child(25.0, 19.0, 18.0, 18.0),
+                search.child(22.0, 16.0, 20.0, 20.0),
                 Some(theme::TEXT_SECONDARY),
             );
         } else {
             self.icon(
                 Icon::Search,
-                search.child(25.0, 19.0, 18.0, 18.0),
+                search.child(22.0, 16.0, 20.0, 20.0),
                 Some(theme::TEXT_SECONDARY),
             );
         }
         self.single_line_field(
             Target::Search,
             self.model.search_engine.search_placeholder(),
-            search.y + 16.0,
+            search.y + (search.h - SEARCH_TEXT.line_height().round()) / 2.0,
             SEARCH_TEXT.line_height(),
         );
 
-        let minimal = self.ui.state.minimal_shortcuts;
-        for (index, (rect, shortcut)) in start.shortcuts.iter().zip(SHORTCUTS).enumerate() {
-            let target = Target::Shortcut(index);
-            let tile = rect.child(9.0, 0.0, 60.0, 60.0);
-            let hovered = self.hovered(target);
-            let scale = self.press_scale(target);
-            self.scaled(tile.center(), scale, |p| {
-                if !minimal {
-                    let (fill, stroke) = if hovered {
-                        (theme::SURFACE_CONTROL, theme::STROKE_SEARCH)
-                    } else {
-                        (theme::SURFACE_SEARCH, theme::SURFACE_CONTROL)
-                    };
-                    p.shape(tile, theme::RADIUS_SHORTCUT, Corner::Round, fill);
-                    p.border(tile, theme::RADIUS_SHORTCUT, Corner::Round, stroke, 1.0);
-                }
-                p.icon(shortcut.icon, tile.child(16.0, 16.0, 28.0, 28.0), None);
-            });
-            let top = rect.y + if minimal { 55.0 } else { 71.0 };
-            let color = if minimal && hovered {
-                theme::TEXT_PRIMARY
-            } else {
-                theme::TEXT_SHORTCUT
-            };
-            self.text_centered(shortcut.label, LABEL, color, rect.center().0, top);
+        self.list.restore();
+        for shown in &tiles {
+            self.shortcut(shown);
         }
         self.wallpaper_controls(start.controls);
     }
 
-    /// Figma component: `Blitz / Clock digit` (rendered from the cached per-minute texture).
-    fn clock(&mut self, rect: Rect) {
-        if let Some(cached) = &self.art.clock {
-            let base_w = clock::width(&cached.time).max(1.0);
-            let scale = rect.w / base_w;
-            let w = (base_w + 4.0) * scale;
-            let h = clock::HEIGHT * scale;
-            let mut path = Path::new();
-            path.rect(rect.x, rect.y, w, h);
-            let paint =
-                Paint::image(cached.image, rect.x, rect.y, w, h, 0.0, 1.0).with_anti_alias(false);
-            self.canvas.fill_path(&path, &paint);
-            return;
-        }
-        let time = self.model.clock.as_str();
-        let scale = rect.w / clock::width(time).max(1.0);
-        let style = TextStyle {
-            size: clock::DIGIT_TEXT.size * scale,
-            ..clock::DIGIT_TEXT
-        };
-        // Rows sit closer together than the font's own line height, so centre each in its row.
-        let lift = (clock::ROW_HEIGHT * scale - style.line_height().round()) / 2.0;
-        let mut x = rect.x;
-        for digit in clock::digits(time) {
-            for (row, letters) in digit.rows.iter().enumerate() {
-                if !letters.is_empty() {
-                    let top = (digit.top + row as f32 * clock::ROW_HEIGHT) * scale + lift;
-                    let left = x + digit.left * scale;
-                    self.text(letters, style, theme::TEXT_CLOCK, left, rect.y + top);
-                }
+    fn shortcut(&mut self, shown: &ShownTile) {
+        let minimal = self.ui.state.minimal_shortcuts;
+        let ShortcutTile {
+            target, rect, icon, ..
+        } = shown.tile;
+        let label = shown.tile.label.as_str();
+        let tile = rect.child((rect.w - TILE) / 2.0, 0.0, TILE, TILE);
+        let hovered = self.hovered(target);
+        let appear = motion::ENTER_SCALE + (1.0 - motion::ENTER_SCALE) * shown.amount;
+        let scale = self.press_scale(target) * appear;
+        self.list.save();
+        self.list.set_alpha(shown.amount);
+        self.scaled(tile.center(), scale, |p| {
+            if !minimal {
+                let (fill, stroke) = if hovered {
+                    (theme::SURFACE_CONTROL, theme::STROKE_SEARCH)
+                } else {
+                    (theme::SURFACE_SEARCH, theme::SURFACE_CONTROL)
+                };
+                p.shape(tile, theme::RADIUS_SHORTCUT, Corner::Round, fill);
+                p.border(tile, theme::RADIUS_SHORTCUT, Corner::Round, stroke, 1.0);
             }
-            x += digit.width * scale;
-        }
-    }
-
-    fn wallpaper(&mut self) {
-        let page = self.scene.page;
-        let time = self.ui.wallpaper_time;
-        // Spread out on wide windows; on narrow ones keep the art centred and let it crop.
-        let spread = (page.w / 1440.0).max(1.0);
-        for (index, (art, image)) in BUTTERFLIES.iter().zip(&self.art.butterflies).enumerate() {
-            let phase = time * (1.1 + index as f32 * 0.07);
-            let fold = 1.0 - 0.16 * (1.0 - (phase * 2.0).cos());
-            let drift = (phase * 0.5).sin() * art.size * 0.45;
-            let width = BUTTERFLY_COLUMNS * CELL.0 * art.size;
-            let height = BUTTERFLY.len() as f32 * CELL.1 * art.size;
-            let cell = CELL.0 * art.size;
-            let body_half = (BODY_COLUMNS.1 - BODY_COLUMNS.0) / 2.0 * cell;
-            let wing = BODY_COLUMNS.0 * cell;
-            let cx = page.center().0 + (art.center.0 - 720.0) * spread;
-            let cy = page.y + art.center.1 * page.h / 758.0 + drift;
-
-            self.canvas.save();
-            self.canvas.translate(cx, cy);
-            self.canvas.rotate(art.degrees.to_radians());
-            let top = -height / 2.0;
-            // Each strip samples the same texture, stretched so its inner edge meets the body.
-            let mut strip = |x: f32, w: f32, image_x: f32, image_w: f32| {
-                let mut path = Path::new();
-                path.rect(x, top, w, height);
-                let paint = Paint::image(*image, image_x, top, image_w, height, 0.0, art.opacity)
-                    .with_anti_alias(false);
-                self.canvas.fill_path(&path, &paint);
-            };
-            strip(-body_half, body_half * 2.0, -width / 2.0, width);
-            strip(
-                -body_half - wing * fold,
-                wing * fold,
-                -body_half - wing * fold,
-                width * fold,
-            );
-            strip(
-                body_half,
-                wing * fold,
-                body_half - BODY_COLUMNS.1 * cell * fold,
-                width * fold,
-            );
-            self.canvas.restore();
-        }
+            if let Some(icon) = icon {
+                p.icon(icon, tile.child(13.0, 13.0, 22.0, 22.0), None);
+            } else {
+                let letter = label.chars().find(|c| c.is_alphanumeric()).unwrap_or('?');
+                let letter: String = letter.to_uppercase().collect();
+                let (cx, cy) = tile.center();
+                let top = cy + LETTER_HEIGHT / 2.0 - LETTER_TEXT.baseline();
+                p.text_centered(&letter, LETTER_TEXT, theme::TEXT_PRIMARY, cx, top);
+            }
+        });
+        let top = rect.y + if minimal { 43.0 } else { 56.0 };
+        let color = if minimal && hovered {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SHORTCUT
+        };
+        self.text_centered(label, BODY_TEXT, color, rect.center().0, top);
+        self.list.restore();
     }
 
     fn wallpaper_controls(&mut self, rect: Rect) {
@@ -231,15 +184,14 @@ impl<R: Renderer> Painter<'_, R> {
         let paused = self.ui.state.motion_paused || self.ui.state.reduced_motion;
         if paused {
             let mut path = Path::new();
-            path.move_to(rect.x + 19.0, rect.y + 16.5);
-            path.line_to(rect.x + 28.0, rect.y + 22.0);
-            path.line_to(rect.x + 19.0, rect.y + 27.5);
+            path.move_to(rect.x + 19.0, rect.y + 17.5);
+            path.line_to(rect.x + 28.0, rect.y + 23.0);
+            path.line_to(rect.x + 19.0, rect.y + 28.5);
             path.close();
-            self.canvas
-                .fill_path(&path, &Paint::color(theme::ICON_NEUTRAL));
+            self.list.path(path, Ink::Fill(theme::ICON_NEUTRAL));
         } else {
             for x in [18.0, 22.5] {
-                self.rect(rect.child(x, 15.5, 1.5, 11.0), theme::ICON_NEUTRAL);
+                self.rect(rect.child(x, 17.0, 1.5, 12.0), theme::ICON_NEUTRAL);
             }
         }
         let color_for = |hovered| {

@@ -7,7 +7,7 @@ use std::cell::OnceCell;
 
 use femtovg::{Canvas, Color, LineCap, LineJoin, Paint, Path, Renderer};
 
-use crate::geometry::Rect;
+use crate::geometry::{Rect, line_reach, path_bounds};
 
 macro_rules! icons {
     ($($name:ident => $file:literal),+ $(,)?) => {
@@ -81,11 +81,31 @@ struct Shape {
     round: bool,
 }
 
+impl Shape {
+    const fn join(&self) -> LineJoin {
+        if self.round {
+            LineJoin::Round
+        } else {
+            LineJoin::Miter
+        }
+    }
+
+    /// Everything the shape can cover.
+    fn ink(&self) -> Option<Rect> {
+        let reach = self
+            .stroke
+            .map_or(0.0, |(_, width)| line_reach(width, self.join()));
+        path_bounds(&self.path).map(|bounds| bounds.inset(-reach))
+    }
+}
+
 #[derive(Debug)]
 struct Drawing {
     width: f32,
     height: f32,
     shapes: Vec<Shape>,
+    /// Everything the shapes can cover.
+    ink: Rect,
 }
 
 /// Lazily parsed icon paths.
@@ -107,56 +127,57 @@ impl IconSet {
         self.drawings[icon as usize].get_or_init(|| parse(icon.source()))
     }
 
+    /// Everything `icon` can cover when it is stretched to `rect`.
+    pub(crate) fn ink(&self, icon: Icon, rect: Rect) -> Rect {
+        let drawing = self.drawing(icon);
+        let (sx, sy) = (rect.w / drawing.width, rect.h / drawing.height);
+        let ink = drawing.ink;
+        rect.child(ink.x * sx, ink.y * sy, ink.w * sx, ink.h * sy)
+    }
+
     /// Draw `icon` stretched to `rect`. `tint` replaces every colour in the icon.
-    pub fn draw<R: Renderer>(
+    pub(crate) fn draw<R: Renderer>(
         &self,
         canvas: &mut Canvas<R>,
         icon: Icon,
         rect: Rect,
         tint: Option<Color>,
     ) {
+        for shape in self.stretched(canvas, icon, rect) {
+            if let Some(color) = shape.fill {
+                canvas.fill_path(&shape.path, &Paint::color(tint.unwrap_or(color)));
+            }
+            if let Some((color, width)) = shape.stroke {
+                let mut paint = Paint::color(tint.unwrap_or(color))
+                    .with_line_width(width)
+                    .with_line_join(shape.join());
+                if shape.round {
+                    paint.set_line_cap(LineCap::Round);
+                }
+                canvas.stroke_path(&shape.path, &paint);
+            }
+        }
+    }
+
+    /// Fill the outline of `icon` with one colour.
+    pub(crate) fn draw_solid<R: Renderer>(
+        &self,
+        canvas: &mut Canvas<R>,
+        icon: Icon,
+        rect: Rect,
+        color: Color,
+    ) {
+        for shape in self.stretched(canvas, icon, rect) {
+            canvas.fill_path(&shape.path, &Paint::color(color));
+        }
+    }
+
+    /// The shapes of `icon`, after moving `canvas` so that they fill `rect`.
+    fn stretched<R: Renderer>(&self, canvas: &mut Canvas<R>, icon: Icon, rect: Rect) -> &[Shape] {
         let drawing = self.drawing(icon);
-        canvas.save();
         canvas.translate(rect.x, rect.y);
         canvas.scale(rect.w / drawing.width, rect.h / drawing.height);
-        draw_shapes(canvas, &drawing.shapes, tint);
-        canvas.restore();
-    }
-
-    /// Draw `icon` rotated around the centre of `rect`.
-    pub fn draw_rotated<R: Renderer>(
-        &self,
-        canvas: &mut Canvas<R>,
-        icon: Icon,
-        rect: Rect,
-        radians: f32,
-        tint: Option<Color>,
-    ) {
-        let drawing = self.drawing(icon);
-        let (cx, cy) = rect.center();
-        canvas.save();
-        canvas.translate(cx, cy);
-        canvas.rotate(radians);
-        canvas.translate(-rect.w / 2.0, -rect.h / 2.0);
-        canvas.scale(rect.w / drawing.width, rect.h / drawing.height);
-        draw_shapes(canvas, &drawing.shapes, tint);
-        canvas.restore();
-    }
-}
-
-fn draw_shapes<R: Renderer>(canvas: &mut Canvas<R>, shapes: &[Shape], tint: Option<Color>) {
-    for shape in shapes {
-        if let Some(color) = shape.fill {
-            canvas.fill_path(&shape.path, &Paint::color(tint.unwrap_or(color)));
-        }
-        if let Some((color, width)) = shape.stroke {
-            let mut paint = Paint::color(tint.unwrap_or(color)).with_line_width(width);
-            if shape.round {
-                paint.set_line_cap(LineCap::Round);
-                paint.set_line_join(LineJoin::Round);
-            }
-            canvas.stroke_path(&shape.path, &paint);
-        }
+        &drawing.shapes
     }
 }
 
@@ -232,6 +253,7 @@ fn parse(svg: &str) -> Drawing {
         width,
         height,
         shapes: Vec::new(),
+        ink: Rect::default(),
     };
 
     let mut rest = clean.as_str();
@@ -311,6 +333,8 @@ fn parse(svg: &str) -> Drawing {
             });
         }
     }
+    let ink = drawing.shapes.iter().filter_map(Shape::ink);
+    drawing.ink = ink.reduce(|all, ink| all.union(ink)).unwrap_or_default();
     drawing
 }
 

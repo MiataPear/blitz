@@ -2,12 +2,16 @@
 
 mod chat;
 mod context;
+mod shortcuts;
+mod tabs;
+pub use shortcuts::ShortcutForm;
+pub(crate) use shortcuts::ShownTile;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use blitz_runtime::BrowserCommand;
-use blitz_runtime::blitz_config::SearchEngine;
+use blitz_runtime::blitz_config::{SearchEngine, Shortcut};
 use blitz_runtime::blitz_core::TabId;
 
 use crate::agent::{AgentCommand, AgentEvent, StepState, Task, TaskStatus};
@@ -15,15 +19,19 @@ use crate::butterfly::{self, Mood};
 use crate::chat::{ChatCommand, ConnectForm, ConnectStatus};
 use crate::cursor::PageCursor;
 use crate::field::{Motion, TextField};
+use crate::flock::Flock;
 use crate::geometry::Rect;
-use crate::model::{BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, SHORTCUTS, UiModel, site_icon, tab_title};
+use crate::model::{BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, UiModel, site_icon, tab_title};
 use crate::motion::{self, Easing, RollingCounter, TabFlight, Transition};
 use crate::scene::{ContextMenu, PROMPT_TEXT, RowAction, Scene, Target, ai_chips, can_list_chats};
 use crate::text::TextEngine;
 use crate::voice::{Attachment, VoiceCommand, VoiceInput, VoicePhase};
 
-/// Wallpaper frame interval. The motion is slow, so 30 fps is smooth and halves the GPU work.
-const WALLPAPER_FRAME: Duration = Duration::from_millis(33);
+/// Wallpaper frame interval: 20 fps. The butterflies move in whole characters, and showing a frame
+/// costs far more than drawing them does.
+const WALLPAPER_FRAME: Duration = Duration::from_millis(50);
+/// Small spinners turn at 60 fps, however fast the screen is.
+const SPINNER_FRAME: Duration = Duration::from_micros(16_667);
 const CARET_BLINK: Duration = Duration::from_millis(530);
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
 
@@ -38,6 +46,8 @@ pub enum PopoverKind {
     Folder(usize),
     MoreBookmarks,
     EditStartPage,
+    /// The form for the shortcut at this place, or for a new one.
+    Shortcut(Option<usize>),
     TabPicker,
     /// The model menu on Bolt's name.
     Assistant,
@@ -66,6 +76,8 @@ pub enum UiCommand {
     },
     ShowBookmarksBar(bool),
     SetSearchEngine(SearchEngine),
+    /// Replace the shortcuts on the new tab page, and remember them.
+    SetShortcuts(Vec<Shortcut>),
     CancelDownload(u64),
     OpenDownload(u64),
     RetryDownload(u64),
@@ -185,6 +197,8 @@ pub enum AiNotice {
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // Independent switches, each visible in the interface.
 pub struct UiState {
+    /// Device pixels per logical pixel.
+    pub scale: f32,
     pub ai_open: bool,
     pub ai_status: AiStatus,
     pub blocking_paused: bool,
@@ -216,6 +230,7 @@ pub struct UiState {
     pub search: TextField,
     pub prompt: TextField,
     pub connect: ConnectForm,
+    pub shortcut: ShortcutForm,
     pub selected_suggestion: usize,
     pub suggestions_dismissed: bool,
     pub(crate) address_active: bool,
@@ -225,11 +240,16 @@ pub struct UiState {
     pub(crate) menu_anchor: Rect,
     /// The clipboard has text. The app checks when a text field's menu opens.
     pub can_paste: bool,
+    /// How far the tab strip has slid, so it only moves again when it has to.
+    pub(crate) tab_scroll: f32,
+    /// Set while the mouse is closing tabs, so the next close button comes to the pointer.
+    pub(crate) tab_hold: Option<tabs::TabHold>,
 }
 
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            scale: 1.0,
             ai_open: false,
             ai_status: AiStatus::Idle,
             blocking_paused: false,
@@ -254,6 +274,7 @@ impl Default for UiState {
             search: TextField::default(),
             prompt: TextField::default(),
             connect: ConnectForm::default(),
+            shortcut: ShortcutForm::default(),
             selected_suggestion: 0,
             suggestions_dismissed: false,
             address_active: false,
@@ -261,6 +282,8 @@ impl Default for UiState {
             popover: None,
             menu_anchor: Rect::default(),
             can_paste: true,
+            tab_scroll: 0.0,
+            tab_hold: None,
         }
     }
 }
@@ -273,6 +296,8 @@ impl UiState {
             Target::ConnectAddress => &self.connect.address,
             Target::ConnectKey => &self.connect.key,
             Target::ConnectModel => &self.connect.model,
+            Target::ShortcutName => &self.shortcut.name,
+            Target::ShortcutAddress => &self.shortcut.address,
             _ => &self.prompt,
         }
     }
@@ -399,6 +424,7 @@ impl UiState {
 
 /// The Blitz chrome: state, layout, and input. Painting lives in `paint/`.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // Independent facts about the focus, window and pointer.
 pub struct Ui {
     pub state: UiState,
     pub(crate) text: TextEngine,
@@ -417,6 +443,12 @@ pub struct Ui {
     pub(crate) ai_motion: Transition,
     pub(crate) switch_motion: Transition,
     pub(crate) reload_motion: Transition,
+    pub(crate) tab_slide: Option<tabs::TabSlide>,
+    pub(crate) shortcut_slide: Option<shortcuts::ShortcutSlide>,
+    pub(crate) tab_hover: Vec<tabs::HoverFade>,
+    /// The page the star belongs to, and whether it is bookmarked.
+    star: Option<(String, bool)>,
+    pub(crate) star_motion: Transition,
     pub(crate) ads_counter: RollingCounter,
     pub(crate) trackers_counter: RollingCounter,
     pub(crate) tab_flight: Option<TabFlight>,
@@ -425,7 +457,8 @@ pub struct Ui {
     tooltip_target: Option<Target>,
     tooltip_since: Option<Instant>,
     tooltip_warm_until: Option<Instant>,
-    pub(crate) wallpaper_time: f32,
+    /// The butterflies on the new tab page.
+    pub(crate) flock: Flock,
     wallpaper_tick: Option<Instant>,
     pub(crate) voice_motion: Transition,
     /// Agents' cursors, at most one each.
@@ -440,6 +473,8 @@ pub struct Ui {
     pub(crate) window_focused: bool,
     selecting: bool,
     pointer: (f32, f32),
+    /// The last press was on a control, so the next one there does not make a double click.
+    pressed_control: bool,
     last_shared_metadata: Vec<(TabId, String, String)>,
 }
 
@@ -468,6 +503,11 @@ impl Ui {
             ai_motion: Transition::at(0.0),
             switch_motion: Transition::at(1.0),
             reload_motion: Transition::at(0.0),
+            tab_slide: None,
+            shortcut_slide: None,
+            tab_hover: Vec::new(),
+            star: None,
+            star_motion: Transition::at(0.0),
             ads_counter: RollingCounter::default(),
             trackers_counter: RollingCounter::default(),
             tab_flight: None,
@@ -476,7 +516,7 @@ impl Ui {
             tooltip_target: None,
             tooltip_since: None,
             tooltip_warm_until: None,
-            wallpaper_time: 0.0,
+            flock: Flock::default(),
             wallpaper_tick: None,
             voice_motion: Transition::at(0.0),
             cursors: Vec::new(),
@@ -488,6 +528,7 @@ impl Ui {
             window_focused: true,
             selecting: false,
             pointer: (-1.0, -1.0),
+            pressed_control: false,
             last_shared_metadata: Vec::new(),
         }
     }
@@ -495,6 +536,11 @@ impl Ui {
     /// Reclaim cached UI text-shaping memory when the window is occluded or minimized.
     pub fn trim_memory(&mut self) {
         self.text.trim_memory();
+    }
+
+    /// Device pixels per logical pixel. The bars start and end between two of them.
+    pub const fn set_scale(&mut self, scale: f32) {
+        self.state.scale = scale;
     }
 
     /// Text context to create the canvas with.
@@ -570,7 +616,13 @@ impl Ui {
             now,
         );
 
-        self.scene = Scene::build(width, height, model, &self.state, &mut self.text);
+        let let_go = self.let_go_of_tabs((width, height), model);
+        let scene = Scene::build(width, height, model, &self.state, &mut self.text);
+        let before = std::mem::replace(&mut self.scene, scene);
+        self.state.tab_scroll = self.scene.tab_scroll;
+        self.slide_tabs(&before, let_go);
+        self.slide_shortcuts(&before, now);
+        self.fill_star(model, now);
         if let Some(ContextMenu::Field(field)) = self.context_menu()
             && self
                 .scene
@@ -583,7 +635,10 @@ impl Ui {
         self.focus_first_row();
         if let Some(ai) = &self.scene.ai {
             // Back at the end: follow new entries again.
-            if ai.chats.is_none() && self.state.ai_scroll.is_some() && ai.scroll >= ai.max_scroll {
+            if ai.chats.is_none()
+                && self.state.ai_scroll.is_some()
+                && ai.max_scroll - ai.scroll < 0.5
+            {
                 self.state.ai_scroll = None;
             }
             let last_row = ai.attachment_rows.saturating_sub(ATTACHMENT_ROWS);
@@ -597,7 +652,27 @@ impl Ui {
         }
         let (x, y) = self.pointer;
         self.hovered = self.hit(x, y);
+        self.fade_tab_hover(now);
         self.update_tooltip(model, now);
+    }
+
+    /// Fill the star when the page on screen is bookmarked, and empty it when that is undone.
+    /// Going to another page shows that page's star at once.
+    fn fill_star(&mut self, model: &UiModel, now: Instant) {
+        let saved = self.scene.region(Target::Star).and_then(|r| r.selected);
+        let star = saved.and_then(|saved| Some((model.active()?.url.clone(), saved)));
+        if star == self.star {
+            return;
+        }
+        let fill = if saved == Some(true) { 1.0 } else { 0.0 };
+        let same_page = matches!((&self.star, &star), (Some((a, _)), Some((b, _))) if a == b);
+        if same_page {
+            let duration = self.motion_duration(motion::MOVE);
+            self.star_motion.go(fill, duration, Easing::Out, now);
+        } else {
+            self.star_motion = Transition::at(fill);
+        }
+        self.star = star;
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Target> {
@@ -635,14 +710,16 @@ impl Ui {
 
     /// Advance the wallpaper clock. Time spent paused or hidden does not count.
     pub(crate) fn advance_wallpaper(&mut self, now: Instant) {
-        if self.wallpaper_playing() {
-            if let Some(last) = self.wallpaper_tick {
-                let step = now.saturating_duration_since(last).as_secs_f32();
-                self.wallpaper_time += step.min(0.1);
-            }
-            self.wallpaper_tick = Some(now);
-        } else {
+        if !self.wallpaper_playing() {
             self.wallpaper_tick = None;
+            return;
+        }
+        let last = *self.wallpaper_tick.get_or_insert(now);
+        let step = now.saturating_duration_since(last);
+        // It keeps its own pace while something else needs more frames.
+        if step >= WALLPAPER_FRAME {
+            self.flock.advance(step.as_secs_f32());
+            self.wallpaper_tick = Some(now);
         }
     }
 
@@ -666,8 +743,12 @@ impl Ui {
         }
         if self.butterfly_awake() {
             if let Some(last) = self.bolt_tick {
-                let step = now.saturating_duration_since(last).as_secs_f32();
-                self.bolt_time += step.min(0.2);
+                let step = now.saturating_duration_since(last);
+                // While listening it goes with the waveform. Nothing makes it faster than that.
+                if step < VOICE_FRAME {
+                    return;
+                }
+                self.bolt_time += step.as_secs_f32().min(0.2);
             }
             self.bolt_tick = Some(now);
         } else {
@@ -700,41 +781,32 @@ impl Ui {
         if self.tooltip_target != Some(target) || self.state.popover.is_some() {
             return false;
         }
-        let Some(since) = self.tooltip_since else {
-            return false;
-        };
-        if self.tooltip_warm_until.is_some_and(|until| now <= until) {
-            return true;
+        self.tooltip_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= motion::TOOLTIP_DELAY)
+    }
+
+    /// Follow the pointer to another control. While the last tooltip is fresh in mind, the next
+    /// one does not wait.
+    fn point_tooltip(&mut self, now: Instant) {
+        let pointed = self.hovered.filter(|target| has_tooltip(*target));
+        if pointed == self.tooltip_target {
+            return;
         }
-        now.saturating_duration_since(since) >= motion::TOOLTIP_DELAY
+        if let Some(prev) = self.tooltip_target
+            && self.is_tooltip_visible(prev, now)
+        {
+            self.tooltip_warm_until = Some(now + motion::TOOLTIP_GRACE);
+        }
+        let warm = self.tooltip_warm_until.is_some_and(|until| now <= until);
+        let waited = now.checked_sub(motion::TOOLTIP_DELAY).filter(|_| warm);
+        self.tooltip_target = pointed;
+        self.tooltip_since = pointed.map(|_| waited.unwrap_or(now));
     }
 
     fn update_tooltip(&mut self, model: &UiModel, now: Instant) {
-        let candidate = self.hovered.filter(|t| {
-            matches!(
-                t,
-                Target::Back
-                    | Target::Forward
-                    | Target::Reload
-                    | Target::Star
-                    | Target::Shield
-                    | Target::Ai
-                    | Target::Downloads
-                    | Target::Menu
-                    | Target::NewTab
-                    | Target::AiDockedTab(_)
-            )
-        });
-        if candidate != self.tooltip_target {
-            if let Some(prev) = self.tooltip_target
-                && self.is_tooltip_visible(prev, now)
-            {
-                self.tooltip_warm_until = Some(now + motion::TOOLTIP_GRACE);
-            }
-            self.tooltip_target = candidate;
-            self.tooltip_since = candidate.map(|_| now);
-        }
-        self.scene.tooltip = candidate
+        self.point_tooltip(now);
+        self.scene.tooltip = self
+            .tooltip_target
             .filter(|&t| self.is_tooltip_visible(t, now))
             .and_then(|t| {
                 self.scene
@@ -781,22 +853,23 @@ impl Ui {
             &self.ai_motion,
             &self.switch_motion,
             &self.reload_motion,
+            &self.star_motion,
             &self.voice_motion,
         ];
-        let spinner_active = !self.state.reduced_motion
-            && (self.scene.tabs.iter().any(|t| t.loading)
-                || self.scene.ai.is_some()
-                    && (self.state.ai_status == AiStatus::Reading
-                        || self.state.connect.is_checking()));
         if transitions.iter().any(|t| t.is_active(now))
             || self.closing.is_some()
             || self.ads_counter.is_active(now)
             || self.trackers_counter.is_active(now)
             || self.tab_flight.as_ref().is_some_and(|f| f.is_active(now))
+            || self.tab_slide.is_some()
+            || self
+                .shortcut_slide
+                .as_ref()
+                .is_some_and(|s| s.is_active(now))
+            || self.tab_hover.iter().any(|fade| fade.is_active(now))
             || self
                 .ai_suggestion_stagger
                 .is_some_and(|s| now.saturating_duration_since(s) < motion::STAGGER_MAX)
-            || spinner_active
             || self.cursors_move(now)
         {
             return Some(now);
@@ -807,11 +880,14 @@ impl Ui {
             next = Some(next.map_or(t, |cur| cur.min(t)));
         };
 
+        if self.has_spinner() {
+            consider(now + SPINNER_FRAME);
+        }
         if self.wallpaper_playing() {
-            consider(now + WALLPAPER_FRAME);
+            consider(self.wallpaper_tick.unwrap_or(now) + WALLPAPER_FRAME);
         }
         if self.butterfly_moving() {
-            consider(now + butterfly::FRAME);
+            consider(self.bolt_tick.unwrap_or(now) + butterfly::FRAME);
         }
         if let Some(voice) = &self.state.voice {
             // The timer keeps counting while another window has focus; the waveform rests.
@@ -841,6 +917,14 @@ impl Ui {
             consider(since + motion::TOOLTIP_DELAY);
         }
         next
+    }
+
+    /// Whether something on screen turns until it is done.
+    fn has_spinner(&self) -> bool {
+        let checking = self.state.connect.is_checking();
+        let reading = checking || self.state.ai_status == AiStatus::Reading;
+        let loading = self.scene.tabs.iter().any(|tab| tab.loading);
+        !self.state.reduced_motion && (loading || reading && self.scene.ai.is_some())
     }
 
     pub(crate) fn caret_visible(&self, now: Instant) -> bool {
@@ -875,34 +959,24 @@ impl Ui {
         let changed = hovered != self.hovered;
         self.hovered = hovered;
         if changed {
-            if let Some(prev) = self.tooltip_target
-                && self.is_tooltip_visible(prev, now)
-            {
-                self.tooltip_warm_until = Some(now + motion::TOOLTIP_GRACE);
-            }
-            self.tooltip_target = hovered.filter(|t| {
-                matches!(
-                    t,
-                    Target::Back
-                        | Target::Forward
-                        | Target::Reload
-                        | Target::Star
-                        | Target::Shield
-                        | Target::Ai
-                        | Target::Downloads
-                        | Target::Menu
-                        | Target::NewTab
-                        | Target::AiDockedTab(_)
-                )
-            });
-            self.tooltip_since = self.tooltip_target.map(|_| now);
+            self.fade_tab_hover(now);
+            self.point_tooltip(now);
         }
         changed
+    }
+
+    /// Whether the pointer has just let go of the tabs it was closing, so that they need a new
+    /// layout to get their usual size back.
+    #[must_use]
+    pub fn wants_layout(&self) -> bool {
+        let (x, y) = self.pointer;
+        self.state.tab_hold.is_some() && !self.scene.title_bar.contains(x, y)
     }
 
     pub fn pointer_left(&mut self) {
         self.pointer = (-1.0, -1.0);
         self.hovered = None;
+        self.fade_tab_hover(Instant::now());
         self.tooltip_target = None;
         self.tooltip_since = None;
         self.scene.tooltip = None;
@@ -925,6 +999,8 @@ impl Ui {
         let (x, y) = self.pointer;
         let region = self.scene.hit(x, y).cloned();
         let target = region.as_ref().filter(|r| r.enabled).and_then(|r| r.target);
+        let target = target.map(|target| self.meant(target, now));
+        let after_control = std::mem::replace(&mut self.pressed_control, region.is_some());
 
         // A press outside an open popover closes it. Its own button toggles it in `activate`.
         let inside = self
@@ -960,8 +1036,12 @@ impl Ui {
 
         if region.is_none() {
             self.blur();
+            if self.wallpaper_playing() && self.scene.visible_page().contains(x, y) {
+                let page = self.scene.page;
+                self.flock.startle(x - page.x, y - page.y);
+            }
             if self.scene.title_bar.contains(x, y) {
-                return vec![UiCommand::Window(if clicks == 2 {
+                return vec![UiCommand::Window(if clicks == 2 && !after_control {
                     WindowCommand::ToggleMaximize
                 } else {
                     WindowCommand::Drag
@@ -990,7 +1070,12 @@ impl Ui {
         self.release(now);
         match pressed {
             Some(Target::Tab(_)) | None => Vec::new(),
-            Some(target) if self.hit(x, y) == Some(target) => self.activate(target, model, now),
+            Some(target) if self.hit(x, y) == Some(target) => {
+                if let Target::CloseTab(id) = target {
+                    self.hold_tabs(id);
+                }
+                self.activate(target, model, now)
+            }
             Some(_) => Vec::new(),
         }
     }
@@ -1000,8 +1085,11 @@ impl Ui {
         let open = |url: &str| open_tab(url, None, false);
         self.close_context_menu(Instant::now());
         let command = match self.hovered {
-            Some(Target::Tab(id) | Target::CloseTab(id)) => Some(BrowserCommand::CloseTab(id)),
-            Some(Target::Shortcut(i)) => SHORTCUTS.get(i).map(|s| open(s.url)),
+            Some(Target::Tab(id) | Target::CloseTab(id)) => {
+                self.hold_tabs(id);
+                Some(BrowserCommand::CloseTab(id))
+            }
+            Some(Target::Shortcut(i)) => model.shortcuts.get(i).map(|s| open(&s.url)),
             Some(Target::Bookmark(i)) => model.bar_bookmarks().nth(i).map(|b| open(&b.url)),
             Some(Target::Row(i)) => match self.row_action(i) {
                 Some(RowAction::Open(url)) => Some(open(&url)),
@@ -1036,6 +1124,8 @@ impl Ui {
             Target::ConnectAddress => &mut self.state.connect.address,
             Target::ConnectKey => &mut self.state.connect.key,
             Target::ConnectModel => &mut self.state.connect.model,
+            Target::ShortcutName => &mut self.state.shortcut.name,
+            Target::ShortcutAddress => &mut self.state.shortcut.address,
             _ => &mut self.state.prompt,
         }
     }
@@ -1108,8 +1198,8 @@ impl Ui {
                 return 0;
             };
             let text = self.state.prompt.text().to_string();
-            let lines = self.text.wrap(&text, PROMPT_TEXT, area.w);
-            let caret_line = line_of(&lines, self.state.prompt.caret());
+            let lines = &self.text.wrap(&text, PROMPT_TEXT, area.w).ranges;
+            let caret_line = line_of(lines, self.state.prompt.caret());
             let first = first_visible_line(caret_line);
             let row = ((y - area.y) / PROMPT_LINE).max(0.0) as usize;
             let range = lines[(first + row).min(lines.len() - 1)].clone();
@@ -1148,6 +1238,9 @@ impl Ui {
         let field = self.field_mut(target);
         if field.text().len() + text.len() <= MAX_PROMPT_BYTES {
             field.insert(text);
+        }
+        if target == Target::ShortcutAddress {
+            self.state.shortcut.problem = None;
         }
         if matches!(target, Target::Address | Target::Search) {
             self.state.suggestions_dismissed = false;
@@ -1435,6 +1528,7 @@ impl Ui {
                 }
             }
             Key::Enter if target.is_connect_field() => commands = self.connect(model),
+            Key::Enter if target.is_shortcut_field() => commands = self.save_shortcut(model, now),
             Key::Enter if target == Target::Prompt => {
                 commands = self.send_prompt(model);
             }
@@ -1526,7 +1620,9 @@ impl Ui {
             | Target::Prompt
             | Target::ConnectAddress
             | Target::ConnectKey
-            | Target::ConnectModel => {
+            | Target::ConnectModel
+            | Target::ShortcutName
+            | Target::ShortcutAddress => {
                 self.focus_on(target, false, model, now);
                 Vec::new()
             }
@@ -1652,9 +1748,15 @@ impl Ui {
                 Some(bookmark) => self.navigate(bookmark.url.clone(), model),
                 None => Vec::new(),
             },
-            Target::Shortcut(index) => match SHORTCUTS.get(index) {
-                Some(shortcut) => self.navigate(shortcut.url.to_string(), model),
+            Target::Shortcut(index) => match model.shortcuts.get(index) {
+                Some(shortcut) => self.navigate(shortcut.url.clone(), model),
                 None => Vec::new(),
+            },
+            Target::AddShortcut => self.open_shortcut_form(None, model, now),
+            Target::SaveShortcut => self.save_shortcut(model, now),
+            Target::RemoveShortcut => match self.state.popover {
+                Some(PopoverKind::Shortcut(Some(index))) => self.remove_shortcut(index, model, now),
+                _ => Vec::new(),
             },
             Target::SuggestionRow(index) => {
                 let action = self
@@ -1867,6 +1969,8 @@ impl Ui {
             }
             RowAction::EditStartPage => return self.activate(Target::EditStartPage, model, now),
             RowAction::ToggleMotion => return self.activate(Target::ToggleMotion, model, now),
+            RowAction::EditShortcut(index) => return self.open_shortcut_form(index, model, now),
+            RowAction::RemoveShortcut(index) => return self.remove_shortcut(index, model, now),
         }
         Vec::new()
     }
@@ -2279,6 +2383,23 @@ pub(crate) fn line_of(lines: &[std::ops::Range<usize>], byte: usize) -> usize {
         .unwrap_or(lines.len().saturating_sub(1))
 }
 
+/// Whether a control says what it is when the pointer rests on it.
+const fn has_tooltip(target: Target) -> bool {
+    matches!(
+        target,
+        Target::Back
+            | Target::Forward
+            | Target::Reload
+            | Target::Star
+            | Target::Shield
+            | Target::Ai
+            | Target::Downloads
+            | Target::Menu
+            | Target::NewTab
+            | Target::AiDockedTab(_)
+    )
+}
+
 const fn opens_popover(target: Target) -> bool {
     matches!(
         target,
@@ -2288,6 +2409,7 @@ const fn opens_popover(target: Target) -> bool {
             | Target::Folder(_)
             | Target::MoreBookmarks
             | Target::EditStartPage
+            | Target::AddShortcut
             | Target::AddTab
             | Target::AiMenu
     )
@@ -2296,7 +2418,14 @@ const fn opens_popover(target: Target) -> bool {
 const fn in_popover(target: Target) -> bool {
     matches!(
         target,
-        Target::ClosePopover | Target::ToggleBlocking | Target::Row(_) | Target::DownloadAction(_)
+        Target::ClosePopover
+            | Target::ToggleBlocking
+            | Target::Row(_)
+            | Target::DownloadAction(_)
+            | Target::ShortcutName
+            | Target::ShortcutAddress
+            | Target::SaveShortcut
+            | Target::RemoveShortcut
     )
 }
 

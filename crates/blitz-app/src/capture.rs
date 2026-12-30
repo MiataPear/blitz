@@ -113,7 +113,7 @@ impl Capture {
                 activate: index == 0,
             });
         }
-        if self.scene == "narrow" {
+        if self.scene.starts_with("narrow") {
             for (title, url) in EXTRA_TABS {
                 backend.dispatch(BrowserCommand::OpenTab {
                     url: url.to_string(),
@@ -157,8 +157,8 @@ impl Capture {
             .unwrap_or_else(Instant::now);
         let tab = match self.scene.as_str() {
             "typing-address" | "address" => 2,
-            "page" | "right-page" | "page-error" | "ai-one-tab" | "ai-two-tabs" | "ai-reading"
-            | "ai-answer" | "ai-error" => 1,
+            "page" | "bookmarked" | "right-page" | "page-error" | "ai-one-tab" | "ai-two-tabs"
+            | "ai-typing" | "ai-reading" | "ai-answer" | "ai-error" => 1,
             _ if self.works_on_expenses() => backend.model.tabs.len() - 1,
             _ => 0,
         };
@@ -170,6 +170,14 @@ impl Capture {
             trackers_blocked: 12,
         });
         backend.dispatch(BrowserCommand::ActivateTab(id));
+        if self.scene == "bookmarked" {
+            let (title, url) = TABS[tab];
+            backend.dispatch(BrowserCommand::ToggleBookmark {
+                url: url.to_string(),
+                title: title.to_string(),
+                folder: "Reading".to_string(),
+            });
+        }
         let model = &mut backend.model;
         model.clock = "21:08".to_string();
         model.now_unix_secs = chrono::Local::now().timestamp();
@@ -201,6 +209,10 @@ impl Capture {
                 ui.state.minimal_shortcuts = true;
                 ui.open_popover(PopoverKind::EditStartPage, past);
             }
+            "shortcut-add" => {
+                ui.activate(Target::AddShortcut, model, past);
+            }
+            "shortcuts" | "shortcut-edit" => stage_shortcuts(ui, model, past, &self.scene),
             "shield" => ui.open_popover(PopoverKind::Shield, past),
             "shield-paused" => {
                 ui.activate(Target::ToggleBlocking, model, past);
@@ -213,7 +225,19 @@ impl Capture {
                 });
             }
             "search-engines" => ui.open_popover(PopoverKind::SearchEngines, past),
-            "expenses" => {}
+            "expenses" | "bookmarked" => {}
+            "tab-hover" | "narrow-hover" => {
+                let tab = ui.scene().region(Target::Tab(model.tabs[3].id));
+                let (x, y) = tab.map_or((0.0, 0.0), |tab| tab.rect.center());
+                ui.pointer_moved(x, y, past);
+            }
+            // The moon of a sleeping tab, turned into its close button.
+            "moon-hover" => {
+                let asleep = ui.scene().tabs.iter().find(|tab| tab.sleeping);
+                let close = asleep.map(|tab| tab.close);
+                let (x, y) = close.map_or((0.0, 0.0), |close| close.center());
+                ui.pointer_moved(x, y, past);
+            }
             scene if scene.starts_with("right-") => stage_right_click(ui, model, past, scene),
             scene if scene.starts_with("bolt-") => stage_bolt(ui, model, past, scene),
             scene if scene.starts_with("chat") => stage_chat(ui, model, past, scene),
@@ -223,9 +247,13 @@ impl Capture {
 
     /// Write the frame just rendered. Returns `None` when only `--demo` was asked for.
     #[cfg(not(feature = "servo-backend"))]
-    pub fn save(&self, canvas: &mut Canvas<OpenGl>) -> Option<Result<(), Box<dyn Error>>> {
+    pub fn save(
+        &self,
+        canvas: &mut Canvas<OpenGl>,
+        size: (u32, u32),
+    ) -> Option<Result<(), Box<dyn Error>>> {
         let file = self.file.as_ref()?;
-        Some(write_png(canvas, file))
+        Some(write_png(canvas, size, file))
     }
 
     /// Write raw composited RGB pixels from the window framebuffer.
@@ -238,6 +266,12 @@ impl Capture {
     ) -> Option<Result<(), Box<dyn Error>>> {
         let file = self.file.as_ref()?;
         Some(write_rgb_png(width, height, pixels, file))
+    }
+
+    /// Whether this ends with a picture, instead of being for people to try.
+    #[must_use]
+    pub const fn saves_a_picture(&self) -> bool {
+        self.file.is_some()
     }
 
     /// Returns `true` when running a static one-frame Figma `--capture` without a live `--url`.
@@ -263,6 +297,7 @@ fn stage_right_click(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, 
     };
     let (x, y) = match scene {
         "right-tab" => middle(ui, Target::Tab(model.tabs[1].id)),
+        "right-shortcut" => middle(ui, Target::Shortcut(1)),
         "right-bookmark" => middle(ui, Target::Bookmark(0)),
         "right-field" => {
             ui.focus_on(Target::Address, false, model, past);
@@ -275,6 +310,25 @@ fn stage_right_click(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, 
     };
     ui.pointer_moved(x, y, past);
     ui.right_click(model, past);
+}
+
+/// More shortcuts than fit in a row, and one being changed to something that is not an address.
+fn stage_shortcuts(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &str) {
+    for (name, url) in [
+        ("Servo", "https://servo.org"),
+        ("Rust", "https://www.rust-lang.org"),
+        ("A name that is too long", "https://long.example"),
+    ] {
+        let (name, url) = (name.to_string(), url.to_string());
+        model.shortcuts.push(blitz_ui::Shortcut { name, url });
+    }
+    ui.layout(ui.scene().size.0, ui.scene().size.1, model);
+    if scene == "shortcut-edit" {
+        ui.open_popover(PopoverKind::Shortcut(Some(5)), past);
+        ui.state.shortcut.name.set("Servo");
+        ui.state.shortcut.address.set("servo");
+        ui.activate(Target::SaveShortcut, model, past);
+    }
 }
 
 fn stage_history(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant) {
@@ -349,6 +403,12 @@ fn stage_ai(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &s
         "ai-two-tabs" => {
             ui.set_ai_open(true, past);
             ui.state.shared_tabs = vec![model.tabs[1].id, model.tabs[2].id];
+        }
+        "ai-typing" => {
+            ui.set_ai_open(true, past);
+            ui.state.shared_tabs = vec![model.tabs[1].id, model.tabs[2].id];
+            ui.focus_on(Target::Prompt, false, model, past);
+            ui.text_input("Compare these", model, past);
         }
         "ai-reading" => {
             ui.set_ai_open(true, past);
@@ -588,13 +648,16 @@ fn stage_bolt(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: 
 }
 
 #[cfg(not(feature = "servo-backend"))]
-fn write_png(canvas: &mut Canvas<OpenGl>, file: &PathBuf) -> Result<(), Box<dyn Error>> {
+fn write_png(
+    canvas: &mut Canvas<OpenGl>,
+    (width, height): (u32, u32),
+    file: &PathBuf,
+) -> Result<(), Box<dyn Error>> {
+    // The window is in the top left of the picture.
     let image = canvas.screenshot()?;
-    let (width, height) = (
-        u32::try_from(image.width())?,
-        u32::try_from(image.height())?,
-    );
-    let pixels: Vec<u8> = image.pixels().flat_map(|p| [p.r, p.g, p.b]).collect();
+    let rows = image.rows().take(height as usize);
+    let shown = rows.flat_map(|row| row.iter().take(width as usize));
+    let pixels: Vec<u8> = shown.flat_map(|p| [p.r, p.g, p.b]).collect();
     write_rgb_png(width, height, &pixels, file)
 }
 

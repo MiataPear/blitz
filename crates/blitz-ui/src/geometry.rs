@@ -2,7 +2,7 @@
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
 
-use femtovg::Path;
+use femtovg::{LineJoin, Path, Verb};
 
 /// Corner smoothing used for Blitz controls in the Figma foundations page.
 const CORNER_SMOOTHING: f32 = 0.85;
@@ -59,6 +59,15 @@ impl Rect {
         )
     }
 
+    /// The smallest rectangle around this one and `other`.
+    #[must_use]
+    pub fn union(&self, other: Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        let right = self.right().max(other.right());
+        let bottom = self.bottom().max(other.bottom());
+        Self::new(x, y, right - x, bottom - y)
+    }
+
     /// A child rectangle positioned relative to this one.
     #[must_use]
     pub const fn child(&self, x: f32, y: f32, w: f32, h: f32) -> Self {
@@ -73,6 +82,36 @@ pub enum Corner {
     Smooth,
     /// Circular corners, used by panels, cards, and popovers.
     Round,
+}
+
+/// The box around every point of `path`. Its curves stay inside this box too.
+#[must_use]
+pub fn path_bounds(path: &Path) -> Option<Rect> {
+    let mut bounds: Option<Rect> = None;
+    let mut include = |x, y| {
+        let point = Rect::new(x, y, 0.0, 0.0);
+        bounds = Some(bounds.map_or(point, |all| all.union(point)));
+    };
+    for verb in path.verbs() {
+        match verb {
+            Verb::MoveTo(x, y) | Verb::LineTo(x, y) => include(x, y),
+            Verb::BezierTo(ax, ay, bx, by, x, y) => {
+                include(ax, ay);
+                include(bx, by);
+                include(x, y);
+            }
+            Verb::Solid | Verb::Hole | Verb::Close => {}
+        }
+    }
+    bounds
+}
+
+/// How far a line along a path can reach from it. A sharp corner sticks out at a miter join.
+#[must_use]
+pub fn line_reach(width: f32, join: LineJoin) -> f32 {
+    // `FemtoVG` cuts a miter off at 10 times half the width.
+    let corner = if join == LineJoin::Miter { 10.0 } else { 1.0 };
+    width / 2.0 * corner
 }
 
 /// Build a rounded rectangle with the same radius on all four corners.
@@ -161,6 +200,35 @@ pub fn rounded_rect_corners(rect: Rect, radii: [f32; 4], corner: Corner) -> Path
 #[must_use]
 pub fn angled_tab_path(rect: Rect) -> Path {
     let mut path = angled_tab_top_stroke(rect);
+    path.close();
+    path
+}
+
+/// Closed path for a rounded box with an angled tab standing on it, so one line can go around both.
+///
+/// The tab has the shape of [`angled_tab_path`]. Its foot must stand clear of the box's corner.
+#[must_use]
+pub fn tabbed_box_path(rect: Rect, tab: Rect, radius: f32) -> Path {
+    let (x, y) = (rect.x, rect.y);
+    let (right, bottom) = (rect.right(), rect.bottom());
+    let (start, end, top) = (tab.x, tab.right(), tab.y);
+    let mut path = Path::new();
+    path.move_to(x, y + radius);
+    path.arc_to(x, y, x + radius, y, radius);
+    path.line_to(start - 10.0, y);
+    path.bezier_to(start - 5.0, y, start - 3.0, y - 2.0, start - 1.0, y - 8.0);
+    path.line_to(start + 7.0, top + 8.0);
+    path.bezier_to(start + 9.0, top + 2.0, start + 12.0, top, start + 19.0, top);
+    path.line_to(end - 19.0, top);
+    path.bezier_to(end - 12.0, top, end - 9.0, top + 2.0, end - 7.0, top + 8.0);
+    path.line_to(end + 1.0, y - 8.0);
+    path.bezier_to(end + 3.0, y - 2.0, end + 5.0, y, end + 10.0, y);
+    path.line_to(right - radius, y);
+    path.arc_to(right, y, right, y + radius, radius);
+    path.line_to(right, bottom - radius);
+    path.arc_to(right, bottom, right - radius, bottom, radius);
+    path.line_to(x + radius, bottom);
+    path.arc_to(x, bottom, x, bottom - radius, radius);
     path.close();
     path
 }
@@ -320,6 +388,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_box_with_a_tab_keeps_its_round_corner() {
+        let rect = Rect::new(20.0, 100.0, 340.0, 56.0);
+        let tab = Rect::new(48.0, 59.0, 196.0, 41.0);
+        let mut points = Vec::new();
+        for verb in tabbed_box_path(rect, tab, 18.0).verbs() {
+            match verb {
+                Verb::MoveTo(x, y) | Verb::LineTo(x, y) | Verb::BezierTo(.., x, y) => {
+                    points.push((x, y));
+                }
+                _ => {}
+            }
+        }
+        let has = |x: f32, y: f32| {
+            let near = |p: &(f32, f32)| (p.0 - x).abs() < 0.1 && (p.1 - y).abs() < 0.1;
+            points.iter().any(near)
+        };
+        // Both ends of the corner, which is where the tab's foot may start.
+        assert!(has(20.0, 118.0) && has(38.0, 100.0));
+        assert!(!has(20.0, 100.0));
     }
 
     #[test]

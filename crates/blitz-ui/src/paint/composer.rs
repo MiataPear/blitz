@@ -1,11 +1,12 @@
 //! The chat bar: attachments, message, and the mic that stretches into a voice pill.
 
-use femtovg::{Color, Renderer};
+use femtovg::Color;
 
 use crate::butterfly::wave_column;
-use crate::geometry::{Corner, Rect};
+use crate::geometry::{Corner, Rect, tabbed_box_path};
 use crate::icons::Icon;
 use crate::paint::Painter;
+use crate::paint::list::Ink;
 use crate::scene::{AiPanel, LABEL, PROMPT_TEXT, Target};
 use crate::state::{PROMPT_LINE, first_visible_line, line_of};
 use crate::text::{Face, TextStyle};
@@ -29,32 +30,36 @@ fn between(from: Rect, to: Rect, t: f32) -> Rect {
     )
 }
 
-impl<R: Renderer> Painter<'_, R> {
+impl Painter<'_> {
     pub(crate) fn ai_message_box(&mut self, panel: &AiPanel) {
         let rect = panel.composer;
         let focused = self.ui.editing() == Some(Target::Prompt);
-        let has_tabs = !self.ui.state.shared_tabs.is_empty();
-        let radius = theme::RADIUS_ADDRESS;
-        let radii = if has_tabs {
-            [4.0, radius, radius, radius]
+        let radius = theme::RADIUS_COMPOSER;
+        if let Some(tab) = panel.joined_tab() {
+            // Already filled, under the tab's icon and title.
+            if focused {
+                // Drawn inside the edge, like other borders.
+                let tab = Rect::new(tab.x + 1.0, tab.y + 1.0, tab.w - 2.0, tab.h);
+                let path = tabbed_box_path(rect.inset(1.0), tab, radius - 1.0);
+                self.list.path(path, Ink::line(theme::ACCENT_MAIN, 2.0));
+            }
         } else {
-            [radius; 4]
-        };
-        self.shape_corners(rect, radii, Corner::Round, theme::SURFACE_TOOLBAR);
-        if focused {
-            self.border_corners(rect, radii, Corner::Round, theme::ACCENT_MAIN, 2.0);
+            self.shape(rect, radius, Corner::Round, theme::SURFACE_TOOLBAR);
+            if focused {
+                self.border(rect, radius, Corner::Round, theme::ACCENT_MAIN, 2.0);
+            }
         }
         self.attachment_chips(panel);
 
         // Typed text and buttons fade out as the pill covers them.
         let stretched = self.ui.voice_motion.value(self.now);
         if stretched < 1.0 {
-            self.canvas.save();
-            self.canvas.set_global_alpha(1.0 - stretched);
+            self.list.save();
+            self.list.set_alpha(1.0 - stretched);
             self.ai_prompt(panel.prompt, focused, panel.placeholder);
             self.bar_button(Target::AiAttach, panel.attach, Icon::Attach);
             self.bar_button(Target::AiMic, panel.mic, Icon::Mic);
-            self.canvas.restore();
+            self.list.restore();
         }
         if stretched > 0.0 {
             self.voice_pill(panel, stretched);
@@ -166,10 +171,9 @@ impl<R: Renderer> Painter<'_, R> {
             return;
         };
 
-        self.canvas.save();
-        self.canvas
-            .intersect_scissor(pill.x, pill.y, pill.w, pill.h);
-        self.canvas.set_global_alpha(t);
+        self.list.save();
+        self.list.clip(pill);
+        self.list.set_alpha(t);
         let ink = theme::ICON_ON_ACCENT;
         let (cx, cy) = panel.voice_cancel.center();
         if self.hovered(Target::AiVoiceCancel) {
@@ -203,7 +207,7 @@ impl<R: Renderer> Painter<'_, R> {
                 self.waveform(wave, &voice);
             }
         }
-        self.canvas.restore();
+        self.list.restore();
     }
 
     /// Loudness over time in the butterfly's characters, newest on the right.
@@ -247,10 +251,10 @@ impl<R: Renderer> Painter<'_, R> {
         }
         let lines = self.ui.text.wrap(&shown, PROMPT_TEXT, area.w);
         let caret = field.caret() + field.preedit().len();
-        let caret_line = line_of(&lines, caret);
+        let caret_line = line_of(&lines.ranges, caret);
         let first = first_visible_line(caret_line);
         let selection = field.selection();
-        for (row, range) in lines.iter().skip(first).take(5).enumerate() {
+        for (row, range) in lines.ranges.iter().skip(first).take(5).enumerate() {
             let index = first + row;
             let top = area.y + row as f32 * PROMPT_LINE;
             let text = &shown[range.clone()];

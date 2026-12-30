@@ -1,6 +1,6 @@
 //! Read-only data the chrome draws, assembled by the app from the backend each time it changes.
 
-use blitz_runtime::blitz_config::SearchEngine;
+use blitz_runtime::blitz_config::{SearchEngine, Shortcut};
 use blitz_runtime::blitz_core::{TabId, TabState};
 use blitz_runtime::blitz_storage::{Bookmark, Chat, HistoryEntry};
 use blitz_runtime::{BrowserSnapshot, TabSnapshot};
@@ -73,6 +73,8 @@ pub struct UiModel {
     pub loading_tabs: Vec<TabId>,
     pub page_error: Option<PageError>,
     pub show_bookmarks_bar: bool,
+    /// The sites on the new tab page, at most [`MAX_SHORTCUTS`].
+    pub shortcuts: Vec<Shortcut>,
     pub search_engine: SearchEngine,
     pub protection: Protection,
     /// `false` until an AI model backend is connected.
@@ -241,42 +243,77 @@ pub fn site_icon(url: &str) -> Icon {
     }
 }
 
-/// A site tile on the new tab page.
-#[derive(Debug, Clone, Copy)]
-pub struct Shortcut {
-    pub label: &'static str,
-    pub url: &'static str,
-    pub icon: Icon,
+/// Most shortcuts the new tab page can hold.
+pub const MAX_SHORTCUTS: usize = 10;
+
+/// The shortcuts from the main Figma frame, until people change them.
+#[must_use]
+pub fn default_shortcuts() -> Vec<Shortcut> {
+    [
+        ("GitHub", "https://github.com"),
+        ("Figma", "https://www.figma.com"),
+        ("Canvas", "https://canvas.instructure.com"),
+        ("Mail", "https://mail.google.com"),
+        ("Notes", "https://keep.google.com"),
+    ]
+    .map(|(name, url)| Shortcut {
+        name: name.to_string(),
+        url: url.to_string(),
+    })
+    .to_vec()
 }
 
-/// Default shortcuts from the main Figma frame.
-pub const SHORTCUTS: [Shortcut; 5] = [
-    Shortcut {
-        label: "GitHub",
-        url: "https://github.com",
-        icon: Icon::GitHubLarge,
-    },
-    Shortcut {
-        label: "Figma",
-        url: "https://www.figma.com",
-        icon: Icon::FigmaLarge,
-    },
-    Shortcut {
-        label: "Canvas",
-        url: "https://canvas.instructure.com",
-        icon: Icon::CanvasLarge,
-    },
-    Shortcut {
-        label: "Mail",
-        url: "https://mail.google.com",
-        icon: Icon::MailLarge,
-    },
-    Shortcut {
-        label: "Notes",
-        url: "https://keep.google.com",
-        icon: Icon::NotesLarge,
-    },
-];
+/// Large icon for a site, if Blitz has one.
+#[must_use]
+pub fn shortcut_icon(url: &str) -> Option<Icon> {
+    match site_icon(url) {
+        Icon::GitHub => Some(Icon::GitHubLarge),
+        Icon::Figma => Some(Icon::FigmaLarge),
+        Icon::Canvas => Some(Icon::CanvasLarge),
+        Icon::Mail => Some(Icon::MailLarge),
+        Icon::Notes => Some(Icon::NotesLarge),
+        Icon::Web => None,
+        icon => Some(icon),
+    }
+}
+
+/// The full address of a site as people type it, or `None` if it can't be one.
+#[must_use]
+pub fn web_address(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (scheme, rest) = match input.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+        None => (None, input),
+    };
+    let site = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let name = match site.rsplit_once(':') {
+        Some((name, port)) => {
+            port.parse::<u16>().ok()?;
+            name
+        }
+        None => site,
+    };
+    let local = name.eq_ignore_ascii_case("localhost");
+    let label = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    let site = name.contains('.') && name.split('.').all(label);
+    if !(local || site) {
+        return None;
+    }
+    match scheme.as_deref() {
+        Some(scheme @ ("http" | "https")) => Some(format!("{scheme}://{rest}")),
+        Some(_) => None,
+        None if local => Some(format!("http://{rest}")),
+        None => Some(format!("https://{rest}")),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -288,6 +325,25 @@ mod tests {
         assert_eq!(display_url("https://servo.org/"), "servo.org");
         assert_eq!(display_url("http://servo.org"), "http://servo.org");
         assert_eq!(host("https://www.figma.com/design/x?y#z"), "figma.com");
+    }
+
+    #[test]
+    fn addresses_are_completed_and_anything_else_is_refused() {
+        let full = |input| web_address(input).unwrap_or_default();
+        assert_eq!(full(" servo.org "), "https://servo.org");
+        assert_eq!(full("HTTP://servo.org/a?b"), "http://servo.org/a?b");
+        assert_eq!(full("localhost:3000/x"), "http://localhost:3000/x");
+        for wrong in [
+            "",
+            "servo",
+            "two words.com",
+            "javascript:alert(1)",
+            "file:///c:/a.b",
+            "https://",
+            ".com",
+        ] {
+            assert_eq!(web_address(wrong), None, "{wrong}");
+        }
     }
 
     #[test]

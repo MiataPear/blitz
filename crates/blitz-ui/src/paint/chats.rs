@@ -1,18 +1,16 @@
 //! The saved chats in Bolt's panel.
 
-use femtovg::Renderer;
-
 use crate::geometry::{Corner, Rect};
 use crate::icons::Icon;
 use crate::paint::Painter;
 use crate::scene::{CAPTION_TEXT, ChatList, LABEL, READING_TEXT, SECTION_TEXT, Target};
 use crate::theme;
 
-impl<R: Renderer> Painter<'_, R> {
+impl Painter<'_> {
     pub(crate) fn chat_list(&mut self, list: &ChatList, area: Rect) {
-        self.canvas.save();
-        self.canvas
-            .intersect_scissor(area.x - 16.0, area.y, area.w + 32.0, area.h);
+        self.list.save();
+        self.list
+            .clip(area.child(-16.0, 0.0, area.w + 32.0, area.h));
         for (top, label) in &list.sections {
             let color = theme::TEXT_SECONDARY;
             self.text(label, SECTION_TEXT, color, area.x, top + 11.0);
@@ -60,6 +58,6 @@ impl<R: Renderer> Painter<'_, R> {
             let icon = Rect::centered(cx, cy, 14.0, 14.0);
             self.icon(Icon::Close, icon, Some(tint));
         }
-        self.canvas.restore();
+        self.list.restore();
     }
 }
