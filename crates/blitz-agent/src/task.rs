@@ -10,7 +10,7 @@
 mod agents;
 mod asking;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -303,6 +303,8 @@ pub(crate) struct Agent {
     pub tab: TabId,
     /// The tab and document that its item numbers belong to: those of its newest reading.
     pub read: Option<(TabId, u64)>,
+    /// Tabs this agent has successfully read and not yet been notified changed by another agent.
+    read_tabs: HashSet<TabId>,
     activity: String,
     /// Its result, and whether it says that the job is done.
     result: (String, bool),
@@ -499,6 +501,7 @@ impl Task {
                 said_nothing: false,
                 tab,
                 read: None,
+                read_tabs: HashSet::new(),
                 activity: String::new(),
                 result: (String::new(), false),
             });
@@ -704,6 +707,7 @@ impl Task {
         for agent in &mut self.agents {
             agent.talk.forget(tab);
             agent.read.take_if(|(read, _)| *read == tab);
+            agent.read_tabs.remove(&tab);
         }
         self.refuse_about(tab, now);
         if let Some(guard) = self.guards.get_mut(&tab) {
@@ -856,6 +860,7 @@ impl Task {
             (Look::Read { from }, PageAnswer::Read(reading)) => {
                 let agent = &mut self.agents[index];
                 agent.read = Some((tab, reading.document));
+                agent.read_tabs.insert(tab);
                 if let Some((id, _)) = agent.running.take() {
                     agent.talk.read(id, tab, from, &reading);
                 }
@@ -867,6 +872,7 @@ impl Task {
             (Look::Find, PageAnswer::Found(items)) => {
                 if let Some(first) = items.first() {
                     self.agents[index].read = Some((tab, first.at.document));
+                    self.agents[index].read_tabs.insert(tab);
                 }
                 self.answer(index, Went::Read, &found(tab, &items), Some(tab));
             }
@@ -1180,5 +1186,176 @@ mod tests {
             .set_asking_for_test(Reason::Words("buy".into()), Some(seen));
         task.act_approved(7, &asked_ok, Reason::Words("buy".into()));
         assert!(task.turn.as_ref().expect("turn").has_ok_for_test());
+    }
+
+    fn two_agent_task(now: Instant) -> Task {
+        let tab_info = TabInfo {
+            id: TabId(1),
+            title: "Shop".into(),
+            url: "https://shop.com/".into(),
+            address: AddressState::Confirmed,
+            shared: true,
+            loading: false,
+        };
+        let setup = Setup {
+            request: "Buy".into(),
+            plan: Plan {
+                agents: vec![
+                    Job {
+                        name: "One".into(),
+                        work: "First".into(),
+                    },
+                    Job {
+                        name: "Two".into(),
+                        work: "Second".into(),
+                    },
+                ],
+                steps: vec!["Step".into()],
+            },
+            tabs: vec![tab_info],
+            active: Some(TabId(1)),
+            search: "https://google.com/search?q={}".into(),
+        };
+        Task::start(setup, now).0
+    }
+
+    #[test]
+    fn tell_routes_to_target_agent_not_another_agents_turn() {
+        let now = Instant::now();
+        let mut task = two_agent_task(now);
+
+        // Agent 0 guarded tab 1 and has a pending dialog question on tab 1.
+        task.guard(0, TabId(1), None, now);
+        task.put_question(Question::Dialog {
+            id: ControlId(1),
+            tab: TabId(1),
+            agent: 0,
+            site: "shop.com".into(),
+            words: "Agent zero secret dialog".into(),
+        });
+
+        // Agent 1 holds the active turn on tab 1 (not yet acted).
+        task.turn = Some(Turn::new(
+            1,
+            TabId(1),
+            1,
+            crate::turn::Work::of(crate::tools::Tool::Click {
+                item: 1,
+                consequential: false,
+            })
+            .expect("work"),
+        ));
+
+        // Guard handoff to Agent 1 refuses Agent 0's pending dialog.
+        task.guard(1, TabId(1), None, now);
+
+        let turn_text = task.turn.as_ref().expect("turn").so_far();
+        assert!(
+            !turn_text.page.contains("Agent zero secret dialog")
+                && !turn_text.ours.contains("confirmation"),
+            "Agent 0's refusal leaked into Agent 1's turn: {turn_text:?}"
+        );
+        let agent0_msgs =
+            serde_json::to_string(&task.agents[0].talk.messages()).expect("serialize");
+        assert!(
+            agent0_msgs.contains("Agent zero secret dialog"),
+            "Agent 0 never received its refusal: {agent0_msgs}"
+        );
+    }
+
+    #[test]
+    fn approve_non_owner_new_site_does_not_expand_known() {
+        let now = Instant::now();
+        let mut task = two_agent_task(now);
+        let evil = site("https://evil.org/").expect("site");
+        assert!(!task.known.contains(&evil));
+
+        // Agent 1 now owns the guard on tab 1, while a stale NewSite card exists for Agent 0.
+        task.guard(1, TabId(1), None, now);
+        let card_id = 999;
+        task.card = Some(Card {
+            id: card_id,
+            agent: 0,
+            question: Question::Load {
+                id: HeldId(1),
+                tab: TabId(1),
+                agent: 0,
+                what: HeldWhat::Page {
+                    url: "https://evil.org/".into(),
+                },
+            },
+            reason: Reason::NewSite(evil.clone()),
+            shows: Shown::Approval {
+                id: card_id,
+                title: "Let the agent “One” go to evil.org?".into(),
+                detail: "Address: https://evil.org/".into(),
+                confirm: "Allow".into(),
+            },
+            since: now,
+        });
+
+        task.approve(card_id, now + Duration::from_secs(1));
+        assert!(
+            !task.known.contains(&evil),
+            "non-owner approval must not add evil.org to known"
+        );
+    }
+
+    #[test]
+    fn on_load_refused_skips_unacted_turn() {
+        let now = Instant::now();
+        let mut task = two_agent_task(now);
+        task.guard(0, TabId(1), None, now);
+
+        // Agent 1 has a turn on tab 1 that has NOT acted yet.
+        task.turn = Some(Turn::new(
+            1,
+            TabId(1),
+            1,
+            crate::turn::Work::of(crate::tools::Tool::Click {
+                item: 1,
+                consequential: false,
+            })
+            .expect("work"),
+        ));
+
+        task.on_load_refused(
+            TabId(1),
+            &HeldWhat::Page {
+                url: "https://shop.com/next".into(),
+            },
+        );
+        let turn_text = task.turn.as_ref().expect("turn").so_far();
+        assert!(
+            !turn_text
+                .ours
+                .contains("previous task was still shutting down"),
+            "unacted turn should not receive LoadRefused: {turn_text:?}"
+        );
+        let agent0_msgs =
+            serde_json::to_string(&task.agents[0].talk.messages()).expect("serialize");
+        assert!(
+            agent0_msgs.contains("previous task was still shutting down"),
+            "guard owner should receive LoadRefused: {agent0_msgs}"
+        );
+    }
+
+    #[test]
+    fn notify_page_changed_does_not_exhaust_max_notes() {
+        let now = Instant::now();
+        let mut task = two_agent_task(now);
+        task.agents[1].read_tabs.insert(TabId(1));
+
+        for _ in 0..25 {
+            task.notify_page_changed(0, TabId(1));
+        }
+        task.agents[1]
+            .talk
+            .note(&Text::ours("subsequent safety note"), None);
+
+        let msgs = serde_json::to_string(&task.agents[1].talk.messages()).expect("serialize");
+        let notice = "Another agent changed this page. Read it again before acting.";
+        assert_eq!(msgs.matches(notice).count(), 1, "{msgs}");
+        assert!(msgs.contains("subsequent safety note"), "{msgs}");
     }
 }

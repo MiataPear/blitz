@@ -18,7 +18,7 @@ use super::{
 };
 use crate::card::{self, Words};
 use crate::rules::{Reason, Verdict, on_address, shown};
-use crate::sites::{bare, site};
+use crate::sites::{Site, bare, site};
 use crate::talk::Text;
 use crate::turn::Turn;
 
@@ -117,7 +117,11 @@ impl Task {
             what,
             "a previous task was still shutting down on this tab; you can try again",
         );
-        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.tab == tab) {
+        if let Some(turn) = self
+            .turn
+            .as_mut()
+            .filter(|turn| turn.tab == tab && turn.has_acted())
+        {
             turn.note(&text);
         } else if let Some(agent) = self.guards.get(&tab).map(|guard| guard.agent) {
             self.tell(agent, tab, &text);
@@ -235,7 +239,11 @@ impl Task {
 
     /// Tell an agent what else its action led to: with its outcome, or before its next reply.
     pub(super) fn tell(&mut self, index: usize, tab: TabId, text: &Text) {
-        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.tab == tab) {
+        if let Some(turn) = self
+            .turn
+            .as_mut()
+            .filter(|turn| turn.agent == index && turn.tab == tab)
+        {
             turn.note(text);
         } else if let Some(agent) = self.agents.get_mut(index) {
             agent.talk.note(text, Some(tab));
@@ -420,14 +428,23 @@ impl Task {
             Reason::NewSite(site) => Some(site.clone()),
             _ => None,
         };
-        if let Some(site) = new_site
-            && !self.known.contains(&site)
-        {
-            self.known.push(site);
-        }
+        let add_site = |known: &mut Vec<Site>, site: Option<Site>| {
+            if let Some(site) = site
+                && !known.contains(&site)
+            {
+                known.push(site);
+            }
+        };
         match question {
             Question::Act(asked) if asked.agent == card_agent => {
-                self.act_approved(card_id, &asked, reason);
+                if self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| turn.agent == asked.agent && turn.tab == asked.tab)
+                {
+                    add_site(&mut self.known, new_site);
+                    self.act_approved(card_id, &asked, reason);
+                }
             }
             Question::Load {
                 id,
@@ -441,6 +458,7 @@ impl Task {
                         .get(&tab)
                         .is_some_and(|guard| !guard.is_ending && guard.agent == agent);
                 if is_owner {
+                    add_site(&mut self.known, new_site);
                     self.let_go(agent, tab, id, now);
                 } else {
                     self.answer_held(id, false);

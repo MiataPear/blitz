@@ -2337,10 +2337,13 @@ fn look_alike_quotes_can_not_close_a_quoted_name() {
     play.form = vec![
         ("a″b".into(), "cˮd".into()),
         ("eʺf".into(), "g״h".into()),
-        ("i〟j".into(), "k".into()),
+        ("i〟j".into(), "k‶l⹂m".into()),
     ];
     let out = play.run("click", &json!({"item": 2}));
-    assert_eq!(cards(&out)[0].1, "“a'b”: “c'd”\n“e'f”: “g'h”\n“i'j”: “k”");
+    assert_eq!(
+        cards(&out)[0].1,
+        "“a'b”: “c'd”\n“e'f”: “g'h”\n“i'j”: “k'l'm”"
+    );
 }
 
 #[test]
@@ -3665,6 +3668,149 @@ fn others_hear_that_the_page_changed() {
 }
 
 #[test]
+fn notify_page_changed_deduplicates_and_preserves_other_notes() {
+    let mut play = Play::starting(two_agents());
+    play.read_all(2);
+
+    // Agent 0 changes the page 25 times before Agent 1 gets its next reply.
+    for i in 0..25 {
+        play.page.text = format!("Version {i}");
+        play.call_as(0, "click", &json!({"item": 1}));
+        play.wait(ms(2_000));
+    }
+
+    play.call_as(1, "list_tabs", &json!({}));
+
+    let told = play.told_to(1);
+    let notice = "Another agent changed this page. Read it again before acting.";
+    let count = told.matches(notice).count();
+    assert_eq!(count, 1, "expected 1 notice, got {count}:\n{told}");
+
+    // Even if Agent 0 edits again without Agent 1 re-reading, Agent 1 is not re-notified.
+    play.page.text = "Version 26".into();
+    play.call_as(0, "click", &json!({"item": 1}));
+    play.wait(ms(2_000));
+    play.call_as(1, "list_tabs", &json!({}));
+    let told_again = play.told_to(1);
+    assert_eq!(
+        told_again.matches(notice).count(),
+        1,
+        "should not re-notify before re-reading:\n{told_again}"
+    );
+}
+
+#[test]
+fn failed_read_and_action_outcome_do_not_trigger_page_changed_notice() {
+    let mut play = Play::starting(two_agents());
+    play.call_as(0, "read_page", &json!({}));
+
+    // Agent 1's read_page fails (never succeeded in reading tab 1).
+    play.answers = false;
+    let out = play.call_as(1, "read_page", &json!({}));
+    let read_req = out
+        .iter()
+        .find_map(|one| match one {
+            Output::Page {
+                request,
+                what: PageRequest::Read { .. },
+                ..
+            } => Some(*request),
+            _ => None,
+        })
+        .expect("agent 1 read request");
+    play.news(read_req, PageAnswer::Failed(PageFailure::NotReady));
+
+    // Agent 0 changes tab 1.
+    play.answers = true;
+    play.page.text.push_str("\nChanged");
+    play.call_as(0, "click", &json!({"item": 1}));
+    play.wait(ms(2_000));
+
+    // Agent 1 asks for list_tabs to trigger its next Ask.
+    play.call_as(1, "list_tabs", &json!({}));
+    let notice = "Another agent changed this page. Read it again before acting.";
+    assert!(
+        !play.told_to(1).contains(notice),
+        "failed read must not trigger page-changed notice:\n{}",
+        play.told_to(1)
+    );
+}
+
+#[test]
+fn hidden_frames_change_triggers_page_changed_notice() {
+    let mut play = Play::starting(two_agents());
+    play.read_all(2);
+
+    play.page.hidden_frames.push("https://other.net/new".into());
+    play.call_as(0, "click", &json!({"item": 1}));
+    play.wait(ms(2_000));
+
+    play.call_as(1, "list_tabs", &json!({}));
+    let notice = "Another agent changed this page. Read it again before acting.";
+    assert!(
+        play.told_to(1).contains(notice),
+        "hidden_frames change should notify agent 1:\n{}",
+        play.told_to(1)
+    );
+}
+
+#[test]
+fn failed_reread_after_action_notifies_other_agents() {
+    let mut play = Play::starting(two_agents());
+    play.read_all(2);
+
+    play.answers = false;
+    let out = play.call_as(0, "click", &json!({"item": 1}));
+    let loc = out
+        .iter()
+        .find_map(|one| match one {
+            Output::Page {
+                request,
+                what: PageRequest::Locate(at),
+                ..
+            } => Some((*request, *at)),
+            _ => None,
+        })
+        .expect("locate");
+    play.news(loc.0, play.answer(&PageRequest::Locate(loc.1)));
+    let act = play
+        .wait(ms(700))
+        .into_iter()
+        .find_map(|one| match one {
+            Output::Page {
+                request,
+                what: PageRequest::Act { .. },
+                ..
+            } => Some(request),
+            _ => None,
+        })
+        .expect("act");
+    play.news(act, PageAnswer::Acted);
+    let reread = play
+        .wait(ms(500))
+        .into_iter()
+        .find_map(|one| match one {
+            Output::Page {
+                request,
+                what: PageRequest::Read { .. },
+                ..
+            } => Some(request),
+            _ => None,
+        })
+        .expect("reread");
+    play.news(reread, PageAnswer::Failed(PageFailure::NotReady));
+
+    play.answers = true;
+    play.call_as(1, "list_tabs", &json!({}));
+    let notice = "Another agent changed this page. Read it again before acting.";
+    assert!(
+        play.told_to(1).contains(notice),
+        "failed reread after action should notify agent 1:\n{}",
+        play.told_to(1)
+    );
+}
+
+#[test]
 fn one_failing_agent_does_not_stop_the_rest() {
     let mut play = Play::starting(three_agents());
 
@@ -3802,7 +3948,7 @@ fn any_order_of_replies_keeps_one_action_at_a_time() {
         );
 
         for _ in 0..80 {
-            match dice.roll(5) {
+            match dice.roll(8) {
                 // Random agent replies.
                 0 | 1 => {
                     let agent = dice.roll(3);
@@ -3853,7 +3999,7 @@ fn any_order_of_replies_keeps_one_action_at_a_time() {
                         );
                     }
                 }
-                // Random page answer.
+                // Random page answer (including failures).
                 2 => {
                     if !open_requests.is_empty() {
                         let idx = dice.roll(open_requests.len());
@@ -3861,39 +4007,47 @@ fn any_order_of_replies_keeps_one_action_at_a_time() {
                         if in_flight_act == Some(req) {
                             in_flight_act = None;
                         }
-                        let answer = match what {
-                            PageRequest::Read { .. } => {
-                                if dice.roll(4) == 0 {
-                                    page.text.push_str("\nx");
+                        let answer = if dice.roll(8) == 0 {
+                            PageAnswer::Failed(match dice.roll(3) {
+                                0 => PageFailure::NotReady,
+                                1 => PageFailure::Changed,
+                                _ => PageFailure::Gone,
+                            })
+                        } else {
+                            match what {
+                                PageRequest::Read { .. } => {
+                                    if dice.roll(4) == 0 {
+                                        page.text.push_str("\nx");
+                                    }
+                                    PageAnswer::Read(page.clone())
                                 }
-                                PageAnswer::Read(page.clone())
-                            }
-                            PageRequest::Find(text) => PageAnswer::Found(
-                                page.items
-                                    .iter()
-                                    .filter(|i| i.name.contains(&text))
-                                    .cloned()
-                                    .collect(),
-                            ),
-                            PageRequest::Locate(at) => {
-                                match page.items.iter().find(|i| i.at == at) {
-                                    Some(item) => PageAnswer::Located {
-                                        seen: Seen {
-                                            item: item.clone(),
-                                            form: Vec::new(),
+                                PageRequest::Find(text) => PageAnswer::Found(
+                                    page.items
+                                        .iter()
+                                        .filter(|i| i.name.contains(&text))
+                                        .cloned()
+                                        .collect(),
+                                ),
+                                PageRequest::Locate(at) => {
+                                    match page.items.iter().find(|i| i.at == at) {
+                                        Some(item) => PageAnswer::Located {
+                                            seen: Seen {
+                                                item: item.clone(),
+                                                form: Vec::new(),
+                                            },
+                                            rect: PageRect {
+                                                x: 1.0,
+                                                y: 2.0,
+                                                w: 3.0,
+                                                h: 4.0,
+                                            },
                                         },
-                                        rect: PageRect {
-                                            x: 1.0,
-                                            y: 2.0,
-                                            w: 3.0,
-                                            h: 4.0,
-                                        },
-                                    },
-                                    None => PageAnswer::Failed(PageFailure::Gone),
+                                        None => PageAnswer::Failed(PageFailure::Gone),
+                                    }
                                 }
-                            }
-                            PageRequest::Act { .. } | PageRequest::ScrollPage { .. } => {
-                                PageAnswer::Acted
+                                PageRequest::Act { .. } | PageRequest::ScrollPage { .. } => {
+                                    PageAnswer::Acted
+                                }
                             }
                         };
                         let out = task.handle(
@@ -3923,6 +4077,78 @@ fn any_order_of_replies_keeps_one_action_at_a_time() {
                         .unwrap_or(current + ms(200))
                         .min(current + ms(1_000));
                     let out = task.handle(Input::Tick, current);
+                    process(
+                        out,
+                        &mut in_flight_act,
+                        &mut open_requests,
+                        &mut asking,
+                        &mut ever_asked,
+                        &mut card,
+                        &mut total_acts,
+                        current,
+                    );
+                }
+                // Held loads & dialogs.
+                4 => {
+                    call_id += 1;
+                    let news = if dice.roll(2) == 0 {
+                        PageNews::Held {
+                            tab: TAB,
+                            id: HeldId(call_id),
+                            what: match dice.roll(2) {
+                                0 => HeldWhat::Page {
+                                    url: "https://evil.org/".into(),
+                                },
+                                _ => form("https://shop.com/send"),
+                            },
+                        }
+                    } else {
+                        PageNews::Dialog {
+                            tab: TAB,
+                            id: ControlId(call_id),
+                            site: "shop.com".into(),
+                            kind: DialogKind::Confirm,
+                            message: "Sure?".into(),
+                        }
+                    };
+                    let out = task.handle(Input::Page(news), current);
+                    process(
+                        out,
+                        &mut in_flight_act,
+                        &mut open_requests,
+                        &mut asking,
+                        &mut ever_asked,
+                        &mut card,
+                        &mut total_acts,
+                        current,
+                    );
+                }
+                // Pause, Decline, or ReplyFailed.
+                5 => {
+                    let input = match dice.roll(3) {
+                        0 => Input::Pause,
+                        1 => {
+                            if let Some((id, _)) = card.take() {
+                                Input::Decline(id)
+                            } else {
+                                Input::Pause
+                            }
+                        }
+                        _ => {
+                            let agent = dice.roll(3);
+                            if asking[agent] {
+                                asking[agent] = false;
+                                Input::ReplyFailed {
+                                    agent,
+                                    why: "Busy".into(),
+                                    again: true,
+                                }
+                            } else {
+                                Input::Tick
+                            }
+                        }
+                    };
+                    let out = task.handle(input, current);
                     process(
                         out,
                         &mut in_flight_act,

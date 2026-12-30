@@ -192,7 +192,11 @@ impl Task {
         };
         agent.result = (result, is_done);
         self.queue.retain(|turn| turn.agent != index);
-        if self.turn.as_ref().is_some_and(|turn| turn.agent == index) {
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.agent == index && !turn.has_acted())
+        {
             self.turn = None;
             self.forget_act();
         }
@@ -417,14 +421,15 @@ impl Task {
         }
     }
 
-    /// Tell every other active agent that read `tab` that another agent changed the page.
+    /// Tell every other active agent that read `tab` (and hasn't been notified since) that
+    /// another agent changed the page.
     pub(crate) fn notify_page_changed(&mut self, actor: usize, tab: TabId) {
         let notice = Text::ours("Another agent changed this page. Read it again before acting.");
         for (index, agent) in self.agents.iter_mut().enumerate() {
             if index == actor || matches!(agent.state, State::Ended) {
                 continue;
             }
-            if agent.read.is_some_and(|(at, _)| at == tab) || agent.talk.has_read(tab) {
+            if agent.read_tabs.remove(&tab) {
                 agent.talk.note(&notice, Some(tab));
             }
         }

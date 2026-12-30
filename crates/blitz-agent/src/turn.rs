@@ -823,7 +823,8 @@ impl Task {
                 || before.url != after.url
                 || before.title != after.title
                 || before.text != after.text
-                || before.items != after.items;
+                || before.items != after.items
+                || before.hidden_frames != after.hidden_frames;
             if page_changed {
                 self.notify_page_changed(turn.agent, turn.tab);
             }
@@ -835,6 +836,10 @@ impl Task {
             self.pages.insert(turn.tab, after);
         } else {
             text.add(&Text::ours("The page can't be read right now."));
+            self.notify_page_changed(turn.agent, turn.tab);
+            for agent in &mut self.agents {
+                agent.read.take_if(|(tab, _)| *tab == turn.tab);
+            }
         }
         let went = if turn.has_failed {
             Went::Failed
