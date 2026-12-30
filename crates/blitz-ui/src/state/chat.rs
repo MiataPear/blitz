@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use super::{AiNotice, AiStatus, Message, PopoverKind, Ui, UiCommand};
+use super::{AiNotice, AiStatus, Message, PopoverKind, STOPPED, Ui, UiCommand};
 use crate::chat::{ChatCommand, ChatEvent, ConnectRequest, ConnectStatus};
 use crate::field::Motion;
 use crate::model::UiModel;
@@ -87,8 +87,9 @@ impl Ui {
         Vec::new()
     }
 
-    /// Open the form with the current connection filled in. The key itself never comes back.
-    pub(super) fn edit_connection(&mut self, model: &UiModel, now: Instant) {
+    /// Open the form with the current connection filled in. The key itself never comes back. The
+    /// form hides what the agents do and ask, so they pause.
+    pub(super) fn edit_connection(&mut self, model: &UiModel, now: Instant) -> Vec<UiCommand> {
         self.close_popover(now);
         self.fill_form(model);
         self.state.connect.editing = true;
@@ -106,6 +107,7 @@ impl Ui {
             Target::ConnectModel
         };
         self.focus_on(first, false, model, now);
+        self.state.pause_task().into_iter().collect()
     }
 
     fn fill_form(&mut self, model: &UiModel) {
@@ -120,10 +122,12 @@ impl Ui {
 
     pub(super) fn disconnect(&mut self, model: &UiModel, now: Instant) -> Vec<UiCommand> {
         self.close_popover(now);
+        let mut commands = Vec::from_iter(self.state.stop_task(STOPPED));
         self.clear_chat();
         self.state.shared_tabs.clear();
         self.fill_form(model);
-        vec![UiCommand::Chat(ChatCommand::Disconnect)]
+        commands.push(UiCommand::Chat(ChatCommand::Disconnect));
+        commands
     }
 
     pub(super) fn clear_chat(&mut self) {
@@ -153,7 +157,10 @@ impl Ui {
         self.state.chats_open = false;
         match model.chats.get(index) {
             Some(chat) if model.chat != Some(chat.id) => {
-                vec![UiCommand::Chat(ChatCommand::Open(chat.id))]
+                // Nobody could see what the agents do from another chat.
+                let mut commands = Vec::from_iter(self.state.stop_task(STOPPED));
+                commands.push(UiCommand::Chat(ChatCommand::Open(chat.id)));
+                commands
             }
             // Already there, perhaps with an answer still being written.
             _ => Vec::new(),
@@ -171,11 +178,14 @@ impl Ui {
         let Some(chat) = model.chats.get(index) else {
             return Vec::new();
         };
+        let mut commands = Vec::new();
         if model.chat == Some(chat.id) {
+            commands.extend(self.state.stop_task(STOPPED));
             self.clear_chat();
         }
         self.state.chats_open = model.chats.len() > 1;
-        vec![UiCommand::Chat(ChatCommand::Delete(chat.id))]
+        commands.push(UiCommand::Chat(ChatCommand::Delete(chat.id)));
+        commands
     }
 
     /// Move between saved chats with the arrow keys. Returns `false` if none has focus.
@@ -215,7 +225,8 @@ impl Ui {
     /// Ask for another answer to the last message.
     pub(super) fn retry_chat(&mut self) -> Vec<UiCommand> {
         let last = self.state.conversation.iter().rposition(|m| m.from_user);
-        let Some(last) = last.filter(|_| !self.state.ai_status.is_answering()) else {
+        let busy = self.state.ai_status.is_answering() || self.state.active_task().is_some();
+        let Some(last) = last.filter(|_| !busy) else {
             return Vec::new();
         };
         self.state.conversation.truncate(last + 1);

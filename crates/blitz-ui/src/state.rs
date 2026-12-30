@@ -3,6 +3,7 @@
 mod chat;
 mod context;
 mod page_controls;
+mod task;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use blitz_runtime::blitz_config::SearchEngine;
 use blitz_runtime::blitz_core::TabId;
 use blitz_runtime::blitz_core::page::{ControlId, DialogAnswer};
 
-use crate::agent::{AgentCommand, AgentEvent, StepState, Task, TaskStatus};
+use crate::agent::{self, AgentCommand, AgentEvent, StepState, Task, TaskStatus};
 use crate::butterfly::{self, Mood};
 use crate::chat::{ChatCommand, ConnectForm, ConnectStatus};
 use crate::cursor::PageCursor;
@@ -241,6 +242,8 @@ pub struct UiState {
     pub(crate) address_active: bool,
     pub(crate) search_active: bool,
     pub(crate) popover: Option<PopoverKind>,
+    /// The agents' question, while it shows.
+    pub(crate) card: Option<task::Card>,
     pub(crate) dropdown: Option<page_controls::DropdownList>,
     pub(crate) dialog: Option<page_controls::DialogState>,
     /// The answer being typed in a pop-up.
@@ -283,6 +286,7 @@ impl Default for UiState {
             address_active: false,
             search_active: false,
             popover: None,
+            card: None,
             dropdown: None,
             dialog: None,
             dialog_answer: TextField::default(),
@@ -370,6 +374,13 @@ impl UiState {
         if !self.ai_open {
             return None;
         }
+        // Nothing else matters as much as a question that waits.
+        if let Some(approval) = self.tasks.last().and_then(Task::approval) {
+            return Some(format!(
+                "Bolt needs your OK. {} {}",
+                approval.title, approval.detail
+            ));
+        }
         if let Some(note) = &self.composer_note {
             return Some(note.clone());
         }
@@ -388,12 +399,6 @@ impl UiState {
         let Some(task) = self.tasks.last() else {
             return self.chat_announcement();
         };
-        if let Some(approval) = task.approval() {
-            return Some(format!(
-                "Bolt needs your OK. {} {}",
-                approval.title, approval.detail
-            ));
-        }
         if let Some(result) = &task.result {
             return Some(result.clone());
         }
@@ -548,6 +553,7 @@ impl Ui {
             self.close_context_menu(Instant::now());
         }
         self.sync_dialog(width, model);
+        self.sync_card(width);
         self.state.address_active = self.editing() == Some(Target::Address);
         self.state.search_active = self.editing() == Some(Target::Search);
 
@@ -1243,6 +1249,9 @@ impl Ui {
         {
             return commands;
         }
+        if self.card_key(key) {
+            return Vec::new();
+        }
         match key {
             Key::PageUp | Key::PageDown => {
                 if let Some(ai) = &self.scene.ai {
@@ -1646,25 +1655,27 @@ impl Ui {
             Target::ConnectCancel => self.cancel_connect(),
             Target::AiPause => self.toggle_pause(),
             Target::AiStop => {
-                let Some(task) = self.state.active_task_mut() else {
-                    return Vec::new();
+                // Real agents may have sent something already, with an OK.
+                let why = if model.agents_ready {
+                    "You stopped this task. Nothing was submitted."
+                } else {
+                    STOPPED
                 };
-                task.finish("You stopped this task. Nothing was submitted.".to_string());
-                vec![UiCommand::Agent(AgentCommand::Stop)]
+                self.state.stop_task(why).into_iter().collect()
             }
-            Target::AiApprove => {
-                let approved = self.state.active_task_mut().is_some_and(Task::approve);
-                approved
-                    .then_some(UiCommand::Agent(AgentCommand::Approve))
+            Target::AiApprove(id) => {
+                let task = self.state.active_task_mut();
+                task.is_some_and(|task| task.approve(id))
+                    .then_some(UiCommand::Agent(AgentCommand::Approve(id)))
                     .into_iter()
                     .collect()
             }
-            Target::AiDecline => {
-                let Some(task) = self.state.active_task_mut() else {
-                    return Vec::new();
-                };
-                task.set_paused(true);
-                vec![UiCommand::Agent(AgentCommand::Decline)]
+            Target::AiDecline(id) => {
+                let task = self.state.active_task_mut();
+                task.is_some_and(|task| task.decline(id))
+                    .then_some(UiCommand::Agent(AgentCommand::Decline(id)))
+                    .into_iter()
+                    .collect()
             }
             Target::AiTaskFile(task, file) => self
                 .state
@@ -1831,8 +1842,7 @@ impl Ui {
                     }
                     Some(AiNotice::Failed { needs_edit, .. }) => {
                         if needs_edit && action_idx == 0 {
-                            self.edit_connection(model, now);
-                            return Vec::new();
+                            return self.edit_connection(model, now);
                         }
                         self.retry_chat()
                     }
@@ -1936,7 +1946,7 @@ impl Ui {
                 self.close_popover(now);
                 return vec![UiCommand::Chat(ChatCommand::UseModel(name))];
             }
-            RowAction::EditConnection => self.edit_connection(model, now),
+            RowAction::EditConnection => return self.edit_connection(model, now),
             RowAction::Disconnect => return self.disconnect(model, now),
             RowAction::Run(commands) => return self.run_all(commands, now),
             RowAction::Copy(text) => return vec![UiCommand::Copy(text)],
@@ -2030,13 +2040,9 @@ impl Ui {
             }
             self.state.composer_note = None;
             commands.extend(self.close_chat());
-            match self.state.active_task_mut() {
-                Some(task) if task.status() != TaskStatus::Paused => {
-                    task.set_paused(true);
-                    commands.push(UiCommand::Agent(AgentCommand::Pause));
-                }
-                Some(_) => {}
-                None => self.state.shared_tabs.clear(),
+            commands.extend(self.state.pause_task());
+            if self.state.active_task().is_none() {
+                self.state.shared_tabs.clear();
             }
             self.state.ai_status = AiStatus::Idle;
             self.tab_flight = None;
@@ -2071,7 +2077,7 @@ impl Ui {
     pub fn agent_event(&mut self, event: AgentEvent, now: Instant) {
         if let AgentEvent::Said(text) = event {
             self.state.conversation.push(Message {
-                text,
+                text: agent::words(&text),
                 ..Message::default()
             });
         } else if let AgentEvent::Point {
@@ -2100,7 +2106,10 @@ impl Ui {
         let page = self.scene.page;
         let old = self.cursors.iter().position(|c| c.agent == agent);
         let old = old.map(|at| self.cursors.remove(at));
-        let from = if self.scene.page_element(tab, &element).is_none() {
+        // The place of an item on a real page may only be known from the next frame on.
+        let is_showing =
+            self.scene.web_tab == Some(tab) || self.scene.page_element(tab, &element).is_some();
+        let from = if !is_showing {
             None // Its page is not on screen, so there is nothing to see it cross.
         } else if let Some(old) = old.filter(|old| old.tab == tab) {
             self.scene.page_element(tab, &old.element).map(|rect| {
@@ -2258,6 +2267,12 @@ impl Ui {
         if self.state.popover.is_some() || !ai.rect.contains(x, y) {
             return false;
         }
+        if let Some(moved) = self.scroll_card_under_pointer(delta) {
+            return moved;
+        }
+        let Some(ai) = &self.scene.ai else {
+            return false;
+        };
         if ai.composer.contains(x, y) {
             let before = self.state.attachment_row;
             let last = ai.attachment_rows.saturating_sub(ATTACHMENT_ROWS);
@@ -2319,7 +2334,7 @@ impl Ui {
             attachments: attachments.iter().map(|a| a.name.clone()).collect(),
             ..Message::default()
         });
-        if !model.agents_ready {
+        if !model.agents_ready && !steering {
             self.state.had_task = true;
             self.start_waiting();
             let tabs = self.state.shared_tabs.clone();
@@ -2345,6 +2360,9 @@ impl Ui {
 /// Line height of the prompt field.
 pub(crate) const PROMPT_LINE: f32 = 21.0;
 const PROMPT_VISIBLE_LINES: usize = 5;
+
+/// Said in place of a result once the person has stopped a real task.
+const STOPPED: &str = "You stopped this task.";
 
 /// Rows of attachments shown at once.
 const ATTACHMENT_ROWS: usize = 2;

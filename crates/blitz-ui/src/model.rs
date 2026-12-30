@@ -74,6 +74,16 @@ pub struct PageDialog {
     pub message: String,
 }
 
+/// An item of a web page that an agent points at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageItem {
+    pub tab: TabId,
+    /// The name that [`crate::AgentEvent::Point`] uses for it.
+    pub element: String,
+    /// Relative to the page. The page decides it, so it can be anything.
+    pub rect: Rect,
+}
+
 /// Platform layout for custom borderless window buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WindowControlsStyle {
@@ -108,7 +118,13 @@ pub struct UiModel {
     /// The saved chat being shown, if it is one.
     pub chat: Option<i64>,
     /// `true` when something can run tasks, so messages start or steer one. Otherwise they chat.
+    /// The demo's switch: every message is a task of its own.
     pub agents_ready: bool,
+    /// `true` when the connected model can read and use shared pages. Messages go to the chat, which
+    /// may turn one into a task. See [`crate::Ui::start_task`].
+    pub pages_ready: bool,
+    /// Where the items of web pages are that the agents' cursors point at.
+    pub page_items: Vec<PageItem>,
     /// `true` when this build can record speech and turn it into text.
     pub voice_ready: bool,
     /// Local time as `HH:MM`.

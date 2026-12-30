@@ -12,8 +12,8 @@ use blitz_ui::{
     Agent, AgentCommand, AgentEvent, AiNotice, AiQuote, AiStatus, Approval, Artwork, ChatCommand,
     ChatEvent, ConnectRequest, ConnectStatus, ContextMenu, CursorStyle, EXPENSES_URL, ExpensesPage,
     Key, MIN_WINDOW, Message, ModelInfo, Modifiers, NEW_TAB_URL, PageCommand, PageDialog,
-    PageDropdown, PopoverKind, StepState, Target, TaskFile, TaskStatus, Ui, UiCommand, UiModel,
-    VoiceCommand, WindowCommand, access_tree, target_for_node,
+    PageDropdown, PageItem, PopoverKind, StepState, Target, TaskFile, TaskStatus, Ui, UiCommand,
+    UiModel, VoiceCommand, WindowCommand, access_tree, target_for_node,
 };
 use femtovg::Canvas;
 use femtovg::renderer::Void;
@@ -656,8 +656,10 @@ fn agent(name: &str, cursor: CursorStyle) -> Agent {
 
 fn approval() -> AgentEvent {
     AgentEvent::ApprovalNeeded(Approval {
+        id: 1,
         title: "Submit 12 expenses?".to_string(),
         detail: "$842.50 on Brex. One is over your $400 limit.".to_string(),
+        confirm: "Submit".to_string(),
     })
 }
 
@@ -735,11 +737,11 @@ fn task_waits_for_a_click_before_submitting() {
     );
 
     assert_eq!(
-        app.click(Target::AiApprove),
-        vec![agents(AgentCommand::Approve)]
+        app.click(Target::AiApprove(1)),
+        vec![agents(AgentCommand::Approve(1))]
     );
     assert!(
-        app.ui.scene().region(Target::AiApprove).is_none(),
+        app.ui.scene().region(Target::AiApprove(1)).is_none(),
         "answered once"
     );
     app.event(AgentEvent::Finished {
@@ -761,16 +763,16 @@ fn pausing_during_approval_brings_the_question_back() {
     );
     assert_eq!(app.status(), TaskStatus::Paused);
     assert_eq!(app.header(), ["Stop", "Resume"]);
-    assert!(app.ui.scene().region(Target::AiApprove).is_none());
+    assert!(app.ui.scene().region(Target::AiApprove(1)).is_none());
     assert_eq!(
         app.click(Target::AiPause),
         vec![agents(AgentCommand::Resume)]
     );
-    assert!(app.ui.scene().region(Target::AiApprove).is_some());
+    assert!(app.ui.scene().region(Target::AiApprove(1)).is_some());
 
     assert_eq!(
-        app.click(Target::AiDecline),
-        vec![agents(AgentCommand::Decline)]
+        app.click(Target::AiDecline(1)),
+        vec![agents(AgentCommand::Decline(1))]
     );
     assert_eq!(app.status(), TaskStatus::Paused, "Not yet pauses");
     assert_eq!(app.click(Target::AiStop), vec![agents(AgentCommand::Stop)]);
@@ -873,7 +875,7 @@ fn butterfly_moves_only_when_it_should() {
     app.click(Target::AiPause);
     assert_eq!(settle(app), None, "paused holds still");
     app.click(Target::AiPause);
-    app.click(Target::AiApprove);
+    app.click(Target::AiApprove(1));
     app.ui.state.reduced_motion = true;
     assert_eq!(settle(app), None, "reduced motion");
 }
@@ -2726,4 +2728,648 @@ fn a_long_or_hostile_message_stays_in_its_place() {
     app.layout();
     let end = app.ui.scene().dialog.as_ref().expect("it").max_scroll;
     assert_eq!(scrolled(&app), Some(end));
+}
+
+// --- Bolt: real tasks ---------------------------------------------------------------------------
+
+/// A panel with a connected model that can use pages, and nothing shared yet.
+fn with_pages() -> Harness {
+    let mut app = chatting();
+    app.model.pages_ready = true;
+    app.layout();
+    app
+}
+
+fn card(id: u64, title: &str, detail: &str) -> AgentEvent {
+    AgentEvent::ApprovalNeeded(Approval {
+        id,
+        title: title.to_string(),
+        detail: detail.to_string(),
+        confirm: "Allow".to_string(),
+    })
+}
+
+/// A chat that became a task with one agent on tab 1.
+fn real_task() -> Harness {
+    let mut app = with_pages();
+    app.click(Target::AiTabCheck(TabId(1)));
+    app.send("Buy the green tea");
+    app.ui.start_task(app.now);
+    app.event(AgentEvent::Planned {
+        agents: vec![agent("Buyer", CursorStyle::Solid)],
+        steps: vec!["Find the tea".to_string(), "Buy it".to_string()],
+    });
+    app
+}
+
+impl Harness {
+    fn question(&self) -> blitz_ui::scene::ApprovalView {
+        let ai = self.ui.scene().ai.as_ref().expect("ai panel");
+        ai.approval.clone().expect("a card")
+    }
+
+    fn asks(&self) -> bool {
+        let ai = self.ui.scene().ai.as_ref();
+        ai.is_some_and(|ai| ai.approval.is_some())
+    }
+
+    fn item(&mut self, tab: u64, element: &str, rect: Rect) {
+        self.model.page_items = vec![PageItem {
+            tab: TabId(tab),
+            element: element.to_string(),
+            rect,
+        }];
+        self.layout();
+    }
+}
+
+#[test]
+fn with_pages_ready_a_message_still_goes_to_the_chat() {
+    let mut app = with_pages();
+    app.typing("");
+    app.ui.state.prompt.set("What is tea?");
+    app.layout();
+    let send = app.ui.scene().region(Target::Send).expect("send");
+    assert!(send.enabled, "no tab has to be shared");
+    app.ui.state.prompt.clear();
+    let ask = ChatCommand::Ask {
+        text: "What is tea?".to_string(),
+        tabs: Vec::new(),
+    };
+    assert_eq!(app.send("What is tea?"), [chat(ask)]);
+    assert!(app.ui.state.tasks.is_empty());
+}
+
+#[test]
+fn a_message_steers_once_the_chat_became_a_task() {
+    let mut app = with_pages();
+    app.send("Buy the green tea");
+    app.says("I will look for it.");
+    app.ui.start_task(app.now);
+    app.layout();
+    assert_eq!(app.status(), TaskStatus::Working);
+    assert_eq!(app.ui.state.ai_status, AiStatus::Idle);
+    let asked = |app: &Harness| {
+        let messages = app.ui.state.conversation.iter();
+        messages.filter(|m| m.from_user).count()
+    };
+    assert_eq!(asked(&app), 1, "the request is not shown again");
+    assert_eq!(app.ui.state.tasks[0].after, 2, "below what was said");
+    let ai = app.ui.scene().ai.as_ref().expect("ai panel");
+    assert_eq!(ai.placeholder, "Steer Bolt");
+    assert_eq!(app.header(), ["Pause"]);
+
+    app.ui.start_task(app.now);
+    assert_eq!(app.ui.state.tasks.len(), 1, "one task at a time");
+    let commands = app.send("The small box");
+    assert!(matches!(
+        commands.as_slice(),
+        [UiCommand::Agent(AgentCommand::Steer { text, .. })] if text == "The small box"
+    ));
+    assert_eq!(asked(&app), 2);
+    assert_eq!(app.click_retry(), Vec::new(), "no other answer meanwhile");
+
+    app.event(AgentEvent::Finished {
+        result: "Bought it.".to_string(),
+    });
+    let commands = app.send("Thanks");
+    assert!(matches!(
+        commands.as_slice(),
+        [UiCommand::Chat(ChatCommand::Ask { text, .. })] if text == "Thanks"
+    ));
+}
+
+impl Harness {
+    fn click_retry(&mut self) -> Vec<UiCommand> {
+        let commands = self.ui.activate(Target::AiRetry(0), &self.model, self.now);
+        self.layout();
+        commands
+    }
+}
+
+#[test]
+fn the_approval_button_says_what_it_does() {
+    let mut demo = bolt();
+    demo.start_task(1);
+    demo.event(approval());
+    let mut real = real_task();
+    real.event(card(
+        7,
+        "Let the agent “Buyer” go to news.org?",
+        "Address: x",
+    ));
+    for (app, id, confirm) in [(&demo, 1, "Submit"), (&real, 7, "Allow")] {
+        assert_eq!(app.question().confirm, confirm);
+        let region = app.ui.scene().region(Target::AiApprove(id));
+        let label = &region.expect("the button").label;
+        assert!(label.starts_with(&format!("{confirm}. ")), "{label}");
+    }
+    let nodes = format!("{:?}", access_tree(&real.ui, &real.model, 1.0));
+    assert!(nodes.contains("Allow. Let the agent “Buyer” go to news.org? Address: x"));
+    let decline = real.ui.scene().region(Target::AiDecline(7)).expect("no");
+    assert!(!decline.label.contains("submits"), "{}", decline.label);
+}
+
+#[test]
+fn a_cursor_follows_its_item_on_a_real_page() {
+    let mut app = real_task();
+    app.item(1, "9:4", Rect::new(100.0, 50.0, 80.0, 30.0));
+    app.event(point(0, 1, "9:4"));
+    let page = app.ui.scene().page;
+    let place = |app: &Harness| app.ui.scene().page_element(TabId(1), "9:4");
+    let first = Rect::new(page.x + 100.0, page.y + 50.0, 80.0, 30.0);
+    assert_eq!(place(&app), Some(first));
+    assert!(paint_at(&mut app, 10).is_some(), "travelling");
+    let start = app.ui.cursors()[0].position((0.0, 0.0), false, app.now);
+    assert!(start.0 > 500.0, "from Bolt’s side: {start:?}");
+
+    app.item(1, "9:4", Rect::new(100.0, 250.0, 80.0, 30.0));
+    assert_eq!(place(&app).map(|rect| rect.y), Some(page.y + 250.0));
+
+    app.model.page_items.clear();
+    app.layout();
+    assert_eq!(place(&app), None);
+    assert!(!app.ui.cursors().is_empty(), "it is only hidden");
+    paint_at(&mut app, 10);
+}
+
+#[test]
+fn a_cursor_sets_off_although_its_item_is_not_laid_out_yet() {
+    let mut app = real_task();
+    app.model.page_items = vec![PageItem {
+        tab: TabId(1),
+        element: "9:4".to_string(),
+        rect: Rect::new(100.0, 50.0, 80.0, 30.0),
+    }];
+    app.event(point(0, 1, "9:4"));
+    assert!(!app.ui.cursors()[0].arrived(app.now));
+    let at = app.ui.cursors()[0].position((0.0, 0.0), false, app.now);
+    assert!(at.0 > 500.0, "{at:?}");
+}
+
+#[test]
+fn a_cursor_shows_only_while_its_tab_does() {
+    let mut app = real_task();
+    app.item(1, "9:4", Rect::new(100.0, 50.0, 80.0, 30.0));
+    app.event(point(0, 1, "9:4"));
+    let shows = |app: &Harness| app.ui.scene().page_element(TabId(1), "9:4").is_some();
+    assert!(shows(&app));
+    app.model.active_tab = Some(TabId(2));
+    app.layout();
+    assert!(!shows(&app));
+    assert_eq!(app.ui.scene().page_element(TabId(2), "9:4"), None);
+
+    // Nor over something that Blitz draws itself.
+    app.model.active_tab = Some(TabId(1));
+    app.model.tabs[0].url = NEW_TAB_URL.to_string();
+    app.layout();
+    assert!(!shows(&app));
+}
+
+#[test]
+fn odd_places_of_items_stay_on_the_page() {
+    let mut app = real_task();
+    app.event(point(0, 1, "9:4"));
+    let (nan, inf, huge) = (f32::NAN, f32::INFINITY, f32::MAX);
+    for hidden in [
+        Rect::new(nan, 0.0, 10.0, 10.0),
+        Rect::new(0.0, inf, 10.0, 10.0),
+        Rect::new(0.0, 0.0, inf, 10.0),
+        Rect::new(0.0, 0.0, 10.0, nan),
+        Rect::new(50.0, 50.0, -20.0, 10.0),
+        Rect::new(50.0, 50.0, 0.0, 10.0),
+        Rect::new(-500.0, 10.0, 100.0, 10.0),
+        Rect::new(10.0, huge, 100.0, huge),
+        Rect::new(-huge, -huge, 10.0, 10.0),
+    ] {
+        app.item(1, "9:4", hidden);
+        let place = app.ui.scene().page_element(TabId(1), "9:4");
+        assert_eq!(place, None, "{hidden:?}");
+        paint_at(&mut app, 100);
+    }
+    for (w, h) in [SIZE, MIN_WINDOW] {
+        for partly in [
+            Rect::new(-huge, -huge, huge, huge),
+            Rect::new(-1000.0, -1000.0, 1e9, 1e9),
+            Rect::new(-30.0, 20.0, 50.0, 20.0),
+            Rect::new(400.0, 300.0, 9000.0, 9000.0),
+        ] {
+            app.item(1, "9:4", partly);
+            app.ui.layout(w, h, &app.model);
+            let page = app.ui.scene().visible_page();
+            let Some(place) = app.ui.scene().page_element(TabId(1), "9:4") else {
+                assert!(partly.x < -huge / 2.0, "{partly:?}");
+                continue;
+            };
+            assert!(place.x >= page.x && place.right() <= page.right() + 0.1);
+            assert!(place.y >= page.y && place.bottom() <= page.bottom() + 0.1);
+            assert!(place.w > 0.0 && place.h > 0.0);
+            paint_at(&mut app, 100);
+        }
+    }
+}
+
+#[test]
+fn sharing_says_what_bolt_will_see() {
+    let words = |app: &Harness| {
+        let ai = app.ui.scene().ai.as_ref().expect("ai panel");
+        let hint = ai.hint.as_ref().expect("a hint");
+        assert!(hint.top >= ai.hint_rect.expect("its place").y);
+        let below = hint.top + hint.lines.len() as f32 * 18.0;
+        assert!(below <= ai.docked_strip.y, "clear of the shared tabs");
+        let intro = ai.intro.as_ref().expect("an introduction");
+        (intro.lines.join(" "), hint.lines.join(" "))
+    };
+    let mut app = chatting();
+    let without = (
+        "Ask it anything. This model can’t use web pages, so paste in any text it should see."
+            .to_string(),
+        "It gets only their titles and addresses.".to_string(),
+    );
+    assert_eq!(words(&app), without);
+    app.model.pages_ready = true;
+    app.layout();
+    let with = (
+        "Ask it anything, or hand it something to do on a page you share. Watch it on sites that \
+         matter, and stop it at any time."
+            .to_string(),
+        "Bolt can read and use these pages. What it reads goes to your model’s endpoint."
+            .to_string(),
+    );
+    assert_eq!(words(&app), with);
+    app.click(Target::AiTabCheck(TabId(1)));
+    assert_eq!(words(&app), with, "also once a tab is shared");
+}
+
+#[test]
+fn an_answer_is_only_for_the_card_that_was_pressed() {
+    let mut app = real_task();
+    app.event(card(4, "Let it click “A”?", ""));
+    let old = access_tree(&app.ui, &app.model, 1.0);
+    let old = old.nodes.iter().find(|(_, node)| {
+        node.label()
+            .is_some_and(|label| label.starts_with("Allow. "))
+    });
+    let old = old.expect("the button").0;
+    // Handled before the next frame, so the old card is still the one on screen.
+    let event = card(5, "Let it click “B”?", "");
+    app.ui.agent_event(event, app.now);
+    for stale in [Target::AiApprove(4), Target::AiDecline(4)] {
+        assert_eq!(app.ui.activate(stale, &app.model, app.now), Vec::new());
+        assert_eq!(app.status(), TaskStatus::NeedsApproval, "{stale:?}");
+    }
+    app.layout();
+    assert_eq!(app.question().id, 5, "the newer card still asks");
+    assert_eq!(target_for_node(&app.ui, old), None);
+    assert_eq!(
+        app.click(Target::AiApprove(5)),
+        [agents(AgentCommand::Approve(5))]
+    );
+    assert!(!app.asks());
+
+    app.event(card(6, "Let it click “C”?", ""));
+    assert_eq!(
+        app.click(Target::AiDecline(6)),
+        [agents(AgentCommand::Decline(6))]
+    );
+    assert_eq!(app.status(), TaskStatus::Paused);
+}
+
+#[test]
+fn a_press_that_spans_two_cards_counts_for_neither() {
+    for frame_between in [false, true] {
+        for which in [Target::AiApprove, Target::AiDecline] {
+            let mut app = real_task();
+            app.event(card(4, "Let it click “A”?", ""));
+            let place = app.ui.scene().region(which(4)).expect("a button").rect;
+            let (x, y) = place.center();
+            app.ui.pointer_moved(x, y, app.now);
+            app.ui.pointer_down(1, false, &app.model, app.now);
+            app.ui
+                .agent_event(card(5, "Let it click “B”?", ""), app.now);
+            if frame_between {
+                app.layout();
+                let now = app.ui.scene().region(which(5)).expect("a button").rect;
+                assert_eq!(now, place, "in the same place");
+            }
+            assert_eq!(app.ui.pointer_up(&app.model, app.now), Vec::new());
+            app.layout();
+            assert_eq!(app.status(), TaskStatus::NeedsApproval);
+            assert_eq!(app.question().id, 5);
+        }
+    }
+}
+
+#[test]
+fn a_card_that_comes_again_stays_as_it_is() {
+    let mut app = real_task();
+    let detail = "A line of details.\n".repeat(40);
+    let same = || card(4, "Let it click “A”?", &detail);
+    app.event(same());
+    let allow = Target::AiApprove(4);
+    app.ui.focus_on(allow, true, &app.model, app.now);
+    app.key(Key::PageDown, PLAIN);
+    let before = app.question();
+    assert!(before.scroll > 0.0);
+    app.event(same());
+    let after = app.question();
+    assert_eq!((after.rect, after.scroll), (before.rect, before.scroll));
+    assert_eq!(app.ui.focused(), Some(allow));
+
+    // It comes again after an answer that was too early, too.
+    let commands = app.ui.key(Key::Enter, PLAIN, &app.model, app.now);
+    assert_eq!(commands, [agents(AgentCommand::Approve(4))]);
+    app.event(same());
+    assert_eq!(app.ui.focused(), Some(allow));
+    assert_eq!(app.question().rect, before.rect);
+
+    // A press that began before counts, as the question is the same.
+    let (x, y) = before.submit.center();
+    app.ui.pointer_moved(x, y, app.now);
+    app.ui.pointer_down(1, false, &app.model, app.now);
+    app.event(same());
+    let commands = app.ui.pointer_up(&app.model, app.now);
+    assert_eq!(commands, [agents(AgentCommand::Approve(4))]);
+}
+
+#[test]
+fn a_new_card_never_takes_the_keyboard() {
+    // While a message is being written.
+    let mut app = real_task();
+    app.ui.focus_on(Target::Prompt, false, &app.model, app.now);
+    app.typing("Take the");
+    app.event(card(4, "Let it click “A”?", ""));
+    assert_eq!(app.ui.focused(), Some(Target::Prompt));
+    assert_eq!(app.key(Key::Space, PLAIN), Vec::new());
+    app.typing(" small one");
+    assert!(matches!(
+        app.key(Key::Enter, PLAIN).as_slice(),
+        [UiCommand::Agent(AgentCommand::Steer { text, .. })] if text == "Take the small one"
+    ));
+    assert_eq!(app.status(), TaskStatus::NeedsApproval);
+
+    // While the page has the keyboard.
+    app.ui.clear_approval();
+    app.key(Key::Escape, PLAIN);
+    app.event(card(5, "Let it click “B”?", ""));
+    assert_eq!(app.ui.focused(), None);
+    for key in [Key::Enter, Key::Space] {
+        assert_eq!(app.key(key, PLAIN), Vec::new());
+        assert_eq!(
+            app.ui.browser_shortcut(key, PLAIN, &app.model, app.now),
+            None
+        );
+    }
+
+    // While the card before has it.
+    app.ui
+        .focus_on(Target::AiApprove(5), true, &app.model, app.now);
+    app.ui
+        .agent_event(card(6, "Let it click “C”?", ""), app.now);
+    let commands = app.ui.key(Key::Enter, PLAIN, &app.model, app.now);
+    assert_eq!(commands, Vec::new(), "before the next frame");
+    app.layout();
+    assert_eq!(app.key(Key::Enter, PLAIN), Vec::new(), "and after it");
+    assert_eq!(app.question().id, 6);
+    assert_eq!(app.status(), TaskStatus::NeedsApproval);
+}
+
+#[test]
+fn a_card_goes_when_the_agents_pause_or_no_longer_ask() {
+    let mut app = real_task();
+    app.event(card(4, "Let it click “A”?", ""));
+    app.event(AgentEvent::Paused);
+    assert_eq!(app.status(), TaskStatus::Paused);
+    assert_eq!(app.header(), ["Stop", "Resume"]);
+    assert_eq!(app.click(Target::AiPause), [agents(AgentCommand::Resume)]);
+    assert!(!app.asks(), "it does not come back by itself");
+    assert_eq!(app.status(), TaskStatus::Working);
+
+    app.ui.clear_approval();
+    assert_eq!(app.status(), TaskStatus::Working, "nothing to clear");
+    app.event(card(5, "Let it click “B”?", ""));
+    app.ui.clear_approval();
+    app.layout();
+    assert!(!app.asks());
+    assert_eq!(app.status(), TaskStatus::Working);
+}
+
+/// Lines a card shows, or would show after scrolling, without the spaces between them.
+fn letters(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+#[test]
+fn a_long_card_keeps_its_buttons_and_loses_nothing() {
+    let name = "Ein-unglaublich-langes-Wort-".repeat(7);
+    let long_title = format!("Let the agent “Buyer” choose “{name}” in “{name}” on shop.com?");
+    let mut detail = String::from("This sends a form.\r\nThis can’t be undone.\u{2028}After it.");
+    for n in 0..30 {
+        let value = "Straße 東京都 שלום สวัสดี ".repeat(4);
+        detail.extend(["\n“Field ", &n.to_string(), "”: “", &value, "”"]);
+    }
+    let titles = [
+        "Let the agent “Buyer” click “Buy now” on shop.com?",
+        &long_title,
+    ];
+    for (width, height) in [SIZE, (1000.0, 700.0), MIN_WINDOW] {
+        for title in titles {
+            for crowded in [false, true] {
+                let mut app = real_task();
+                if crowded {
+                    app.ui.state.prompt.set("a long message ".repeat(60));
+                    app.ui.show_note("Something to say. ".repeat(12));
+                    app.ui
+                        .attach((0..9).map(|n| format!("C:/docs/{n}.csv").into()).collect());
+                }
+                app.event(card(4, title, &detail));
+                app.ui.layout(width, height, &app.model);
+                let ai = app.ui.scene().ai.clone().expect("ai panel");
+                let view = app.question();
+                let at = format!("{width}x{height}, crowded: {crowded}, {title}");
+
+                assert!(view.rect.y >= ai.header.bottom(), "{at}");
+                assert!(view.rect.bottom() <= ai.composer.y, "{at}");
+                for button in [view.submit, view.decline] {
+                    assert!(button.bottom() <= view.rect.bottom(), "{at}");
+                    assert!(button.right() <= view.rect.right(), "{at}");
+                    assert!(button.y >= view.text.bottom(), "{at}");
+                }
+                assert!(view.text.h >= 40.0, "{} px: {at}", view.text.h);
+                assert!(view.max_scroll > 0.0, "{at}");
+                if !view.title_scrolls {
+                    let below = view.title.top + view.title.lines.len() as f32 * 21.0;
+                    assert!(below <= view.text.y + 0.5, "{at}");
+                }
+                // Only the longest title in the smallest window has to scroll too.
+                if !crowded && (title.len() < 100 || height > 600.0) {
+                    assert!(!view.title_scrolls, "{at}");
+                }
+                assert_eq!(letters(&view.title.lines.concat()), letters(title));
+                assert_eq!(letters(&view.detail.lines.concat()), letters(&detail));
+                let end = view.detail.top + view.detail.lines.len() as f32 * 21.0;
+                assert!(
+                    (end - view.max_scroll - view.text.bottom()).abs() < 1.0,
+                    "{at}"
+                );
+
+                // The wheel reaches the end, and only moves the card.
+                let (x, y) = view.text.center();
+                app.ui.pointer_moved(x, y, app.now);
+                assert!(app.ui.scroll(1e6));
+                app.ui.layout(width, height, &app.model);
+                let after = app.question();
+                assert!((after.scroll - after.max_scroll).abs() < 0.5, "{at}");
+                let below = app.ui.scene().ai.as_ref().expect("ai panel").scroll;
+                assert!((below - ai.scroll).abs() < 0.5);
+                assert!(!app.ui.scroll(50.0), "already at the end");
+                paint_at(&mut app, 10);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_card_scrolls_with_the_keys() {
+    let mut app = real_task();
+    app.event(card(4, "Let it click “A”?", &"More to read.\n".repeat(60)));
+    for target in [Target::AiApprove(4), Target::AiDecline(4)] {
+        app.ui.focus_on(target, true, &app.model, app.now);
+        app.key(Key::Down, PLAIN);
+        let line = app.question().scroll;
+        assert!(line > 0.0);
+        app.key(Key::PageDown, PLAIN);
+        assert!(app.question().scroll > line);
+        app.key(Key::Up, PLAIN);
+        app.key(Key::PageUp, PLAIN);
+        assert!(app.question().scroll < 0.5);
+        assert_eq!(app.ui.focused(), Some(target));
+    }
+    // The next question starts at its beginning.
+    app.key(Key::PageDown, PLAIN);
+    app.event(card(5, "Let it click “B”?", &"More to read.\n".repeat(60)));
+    assert!(app.question().scroll < 0.5);
+}
+
+#[test]
+fn a_question_is_said_before_anything_else() {
+    let mut app = real_task();
+    app.ui.show_note("No microphone found.");
+    app.event(card(4, "Let it click “A”?", "Its name is odd."));
+    let said = app.ui.state.announcement().expect("something");
+    assert_eq!(
+        said,
+        "Bolt needs your OK. Let it click “A”? Its name is odd."
+    );
+}
+
+#[test]
+fn words_of_agents_stay_short_and_on_one_line() {
+    let mut app = with_pages();
+    app.send("Buy the green tea");
+    app.ui.start_task(app.now);
+    let long = "very\nlong \u{202e}name\t".repeat(400);
+    app.event(AgentEvent::Planned {
+        agents: vec![Agent {
+            name: long.clone(),
+            activity: long.clone(),
+            cursor: CursorStyle::Solid,
+        }],
+        steps: vec![long.clone()],
+    });
+    app.event(AgentEvent::Activity {
+        agent: 0,
+        text: format!("Reading\r\n{long}"),
+    });
+    app.event(AgentEvent::FileReady(TaskFile {
+        name: long.clone(),
+        detail: long.clone(),
+    }));
+    app.item(1, "9:4", Rect::new(100.0, 50.0, 80.0, 30.0));
+    app.ui.state.shared_tabs = vec![TabId(1)];
+    app.event(point(0, 1, "9:4"));
+    paint_at(&mut app, 1000);
+    let task = &app.ui.state.tasks[0];
+    let (agent, file) = (&task.agents[0], &task.files[0]);
+    for words in [
+        &agent.name,
+        &agent.activity,
+        &task.steps[0].label,
+        &file.name,
+        &file.detail,
+    ] {
+        assert!(!words.contains(['\n', '\r', '\t', '\u{202e}']), "{words:?}");
+        assert!(words.chars().count() <= 201 && words.ends_with('…'));
+    }
+    assert!(agent.activity.starts_with("Reading very long name"));
+
+    app.event(AgentEvent::Said("word ".repeat(20_000)));
+    app.event(AgentEvent::Finished {
+        result: format!("One\nTwo\u{202e} {long}{long}"),
+    });
+    let said = &app.ui.state.conversation.last().expect("a message").text;
+    let result = app.ui.state.tasks[0].result.as_ref().expect("a result");
+    assert!(result.starts_with("One\nTwo very"), "its lines stay");
+    for words in [said, result] {
+        assert!(words.chars().count() <= 8_001 && words.ends_with('…'));
+    }
+}
+
+#[test]
+fn agents_never_work_on_after_their_chat_is_left() {
+    let working = || {
+        let mut app = real_task();
+        app.model.chats = with_chats(2).model.chats;
+        app.model.chat = Some(100);
+        app.layout();
+        app
+    };
+    let stop = || agents(AgentCommand::Stop);
+
+    let mut app = working();
+    app.click(Target::AiChats);
+    let commands = app.click(Target::AiChat(1));
+    assert_eq!(commands, [stop(), chat(ChatCommand::Open(101))]);
+    assert_eq!(app.status(), TaskStatus::Finished);
+
+    let mut app = working();
+    app.click(Target::AiChats);
+    app.click(Target::AiDeleteChat(0));
+    let commands = app.click(Target::AiConfirmDelete(0));
+    assert_eq!(commands, [stop(), chat(ChatCommand::Delete(100))]);
+
+    // Another chat can go without ending the task.
+    let mut app = working();
+    app.click(Target::AiChats);
+    app.click(Target::AiDeleteChat(1));
+    let commands = app.click(Target::AiConfirmDelete(1));
+    assert_eq!(commands, [chat(ChatCommand::Delete(101))]);
+    assert_eq!(app.status(), TaskStatus::Working);
+
+    let row = |app: &Harness, label: &str| {
+        let rows = &app.ui.scene().popover.as_ref().expect("a menu").rows;
+        let at = rows.iter().position(|row| row.label == label);
+        Target::Row(at.expect("the row"))
+    };
+    let mut app = working();
+    app.click(Target::AiMenu);
+    let disconnect = row(&app, "Disconnect");
+    let commands = app.click(disconnect);
+    assert_eq!(commands, [stop(), chat(ChatCommand::Disconnect)]);
+
+    // The form takes the place of the task and of its questions.
+    let mut app = working();
+    app.click(Target::AiMenu);
+    let edit = row(&app, "Edit connection");
+    assert_eq!(app.click(edit), [agents(AgentCommand::Pause)]);
+    assert_eq!(app.status(), TaskStatus::Paused);
+}
+
+#[test]
+fn stopping_a_real_task_claims_nothing_about_what_was_sent() {
+    let mut app = real_task();
+    app.click(Target::AiPause);
+    assert_eq!(app.click(Target::AiStop), [agents(AgentCommand::Stop)]);
+    let result = app.ui.state.tasks[0].result.as_deref();
+    assert_eq!(result, Some("You stopped this task."));
 }

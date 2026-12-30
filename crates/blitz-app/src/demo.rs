@@ -90,8 +90,8 @@ fn point(tab: TabId, agent: usize, element: &str, click: bool) -> AgentEvent {
 }
 
 /// Everything up to the question. A cursor needs [`blitz_ui::TRAVEL`] to reach its element, so
-/// whatever a click causes comes later than that.
-pub fn work(tab: TabId) -> Vec<Timed> {
+/// whatever a click causes comes later than that. `card` is the number of the question.
+pub fn work(tab: TabId, card: u64) -> Vec<Timed> {
     use StepState::{Done, Flagged, Running};
     let agent = |name: &str, activity: &str, cursor| Agent {
         name: name.to_string(),
@@ -160,8 +160,10 @@ pub fn work(tab: TabId) -> Vec<Timed> {
         cue(
             100,
             AgentEvent::ApprovalNeeded(Approval {
+                id: card,
                 title: "Submit 12 expenses?".to_string(),
                 detail: "$842.50 on Brex. One is over your $400 limit.".to_string(),
+                confirm: "Submit".to_string(),
             }),
         ),
     ]
@@ -195,6 +197,8 @@ pub struct Demo {
     due: Option<Instant>,
     /// Time that was left until then, while paused.
     left: Option<Duration>,
+    /// The number of the latest question. Each task has its own.
+    card: u64,
 }
 
 impl Demo {
@@ -202,6 +206,14 @@ impl Demo {
         self.queue = cues.into();
         self.left = None;
         self.due = self.queue.front().map(|(delay, _)| now + *delay);
+    }
+
+    /// End the script. Its question keeps its number, so no later one gets the same.
+    pub fn stop(&mut self) {
+        *self = Self {
+            card: self.card,
+            ..Self::default()
+        };
     }
 
     /// Follow a command. `tab` is the sample page's, if it is shared. Returns what Bolt says
@@ -214,15 +226,18 @@ impl Demo {
     ) -> Option<AgentEvent> {
         let mut reply = None;
         match command {
+            // An answer to a question that no longer waits.
+            AgentCommand::Approve(id) | AgentCommand::Decline(id) if *id != self.card => {}
             AgentCommand::Start { text, .. } => {
-                *self = Self::default();
+                self.stop();
                 let Some(tab) = tab else {
                     return Some(AgentEvent::Finished {
                         result: NOT_SHARED.to_string(),
                     });
                 };
                 self.tab = Some(tab);
-                self.play(work(tab), now);
+                self.card += 1;
+                self.play(work(tab, self.card), now);
                 if text != SAMPLE_TASK {
                     reply = Some("This demo always runs the same sample expenses task.");
                 }
@@ -233,7 +248,7 @@ impl Demo {
                      their script.",
                 );
             }
-            AgentCommand::Pause | AgentCommand::Decline => {
+            AgentCommand::Pause | AgentCommand::Decline(_) => {
                 if let Some(due) = self.due.take() {
                     self.left = Some(due.saturating_duration_since(now));
                 }
@@ -243,12 +258,12 @@ impl Demo {
                     self.due = Some(now + left);
                 }
             }
-            AgentCommand::Approve => {
+            AgentCommand::Approve(_) => {
                 if let Some(tab) = self.tab {
                     self.play(submit(tab), now);
                 }
             }
-            AgentCommand::Stop => *self = Self::default(),
+            AgentCommand::Stop => self.stop(),
             AgentCommand::OpenFile(_) => {}
         }
         reply.map(|text| AgentEvent::Said(text.to_string()))
@@ -316,7 +331,13 @@ mod tests {
         assert!(page.exported && !page.submitted, "waits for the answer");
         assert_eq!(demo.next(), None, "waits for as long as it takes");
 
-        demo.command(&AgentCommand::Approve, TAB, later);
+        let id = task.approval().expect("a question").id;
+        assert_eq!(
+            demo.command(&AgentCommand::Approve(id + 1), TAB, later),
+            None
+        );
+        assert_eq!(demo.next(), None, "an answer to another question");
+        demo.command(&AgentCommand::Approve(id), TAB, later);
         feed(
             &mut demo,
             &mut task,
@@ -348,6 +369,23 @@ mod tests {
     }
 
     #[test]
+    fn every_task_asks_with_a_new_number() {
+        let now = Instant::now();
+        let mut demo = Demo::default();
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            demo.command(&start(SAMPLE_TASK), TAB, now);
+            for cue in demo.poll(now + Duration::from_secs(600)) {
+                if let Cue::Agent(AgentEvent::ApprovalNeeded(approval)) = cue {
+                    asked.push(approval.id);
+                }
+            }
+            demo.command(&AgentCommand::Stop, TAB, now);
+        }
+        assert_eq!(asked, [1, 2]);
+    }
+
+    #[test]
     fn nothing_starts_unless_the_page_is_shared() {
         let mut demo = Demo::default();
         let said = demo.command(&start(SAMPLE_TASK), None, Instant::now());
@@ -357,7 +395,7 @@ mod tests {
 
     #[test]
     fn cursors_arrive_before_they_move_on_or_the_page_reacts() {
-        for script in [work(TabId(1)), submit(TabId(1))] {
+        for script in [work(TabId(1), 1), submit(TabId(1))] {
             let mut at = Duration::ZERO;
             let mut left: [Option<Duration>; 2] = [None; 2];
             let mut clicked: Option<Duration> = None;

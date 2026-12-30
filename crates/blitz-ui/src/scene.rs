@@ -22,13 +22,14 @@ use crate::expenses::EXPENSES_URL;
 use crate::geometry::Rect;
 use crate::icons::Icon;
 use crate::model::{
-    DownloadState, NEW_TAB_URL, PageError, SHORTCUTS, UiModel, WindowControlsStyle, display_url,
-    host, is_doubtful, shown_address, site_icon, tab_title,
+    DownloadState, NEW_TAB_URL, PageError, PageItem, SHORTCUTS, UiModel, WindowControlsStyle,
+    display_url, host, is_doubtful, shown_address, site_icon, tab_title,
 };
 use crate::state::{PopoverKind, UiState};
 use crate::text::{Face, TextEngine, TextStyle};
 use crate::theme;
 
+pub(crate) use ai::approval_text_width;
 pub use ai::{
     AiMessageLayout, AiNoticeView, AiPanel, ApprovalView, AttachmentChip, ButterflyView,
     HeaderButton, TaskView, TextBlock,
@@ -127,8 +128,10 @@ pub enum Target {
     /// Pause the running task, or resume it.
     AiPause,
     AiStop,
-    AiApprove,
-    AiDecline,
+    /// The answers to the question with this number, so that a press or a key meant for one never
+    /// counts for the next.
+    AiApprove(u64),
+    AiDecline(u64),
     /// A file made by a task: task index, then file index.
     AiTaskFile(usize, usize),
     AiAttach,
@@ -411,6 +414,10 @@ pub struct Scene {
     pub overflow_bookmarks: Vec<(String, String, String)>,
     pub start: Option<StartPage>,
     pub expenses: Option<ExpensesView>,
+    /// The active tab, while its page is a web page that shows.
+    pub web_tab: Option<TabId>,
+    /// The items of [`UiModel::page_items`] that show, in window coordinates.
+    pub page_items: Vec<PageItem>,
     pub dialog: Option<DialogView>,
     pub suggestions: Option<SuggestionsView>,
     pub ai: Option<AiPanel>,
@@ -477,6 +484,24 @@ impl Scene {
             let visible = scene.visible_page();
             scene.expenses = Some(ExpensesView::build(tab.id, visible, page, text));
         }
+        if scene.shows_web_page() {
+            scene.web_tab = model.active_tab;
+            let page = scene.visible_page();
+            let shown = |item: &&PageItem| Some(item.tab) == model.active_tab;
+            let placed = |item: &PageItem| {
+                let rect = on_page(item.rect, page)?;
+                Some(PageItem {
+                    rect,
+                    ..item.clone()
+                })
+            };
+            scene.page_items = model
+                .page_items
+                .iter()
+                .filter(shown)
+                .filter_map(placed)
+                .collect();
+        }
         // Above the page, and below all that is Blitz's own.
         scene.place_dialog(state);
         if state.ai_open {
@@ -510,11 +535,15 @@ impl Scene {
 
     /// Where an element of a tab's page is, if that page is showing.
     ///
-    /// Only the sample page answers today. The engine will answer for real pages.
+    /// The sample page knows its own. For web pages, [`UiModel::page_items`] says it.
     #[must_use]
     pub fn page_element(&self, tab: TabId, name: &str) -> Option<Rect> {
-        let page = self.expenses.as_ref().filter(|page| page.tab == tab)?;
-        page.element(name)
+        let sample = self.expenses.as_ref().filter(|page| page.tab == tab);
+        sample.and_then(|page| page.element(name)).or_else(|| {
+            let mut items = self.page_items.iter();
+            let item = items.find(|item| item.tab == tab && item.element == name)?;
+            Some(item.rect)
+        })
     }
 
     /// Topmost interactive region under a point.
@@ -1879,6 +1908,20 @@ const FORWARD_KEYS: &str = if cfg!(target_os = "macos") {
 } else {
     "Alt+Right"
 };
+
+/// The part of `rect` that shows in `page`, in window coordinates. A page says where its items are,
+/// so `rect` can be anything.
+fn on_page(rect: Rect, page: Rect) -> Option<Rect> {
+    let is_sound = [rect.x, rect.y, rect.w, rect.h]
+        .into_iter()
+        .all(f32::is_finite);
+    if !is_sound {
+        return None;
+    }
+    let (left, top) = (rect.x.max(0.0), rect.y.max(0.0));
+    let (right, bottom) = (rect.right().min(page.w), rect.bottom().min(page.h));
+    (right > left && bottom > top).then(|| page.child(left, top, right - left, bottom - top))
+}
 
 /// Solve the window's bands and the toolbar's flexible address field with Taffy.
 fn place_bands(width: f32, height: f32, bookmarks: bool, ai: bool) -> Scene {

@@ -13,6 +13,7 @@ use crate::geometry::Rect;
 use crate::model::{NEW_TAB_URL, UiModel, host, site_icon, tab_title};
 use crate::state::{AiNotice, AiStatus, UiState};
 use crate::text::{TextEngine, TextStyle};
+use crate::theme;
 use crate::voice::VoicePhase;
 
 const HEADER_HEIGHT: f32 = 60.0;
@@ -38,6 +39,24 @@ const PERCHED_BUTTERFLY: f32 = 4.0;
 /// Size of the small butterfly.
 const PERCHED_WIDTH: f32 = 31.0 * 0.6 * PERCHED_BUTTERFLY;
 const PERCHED_HEIGHT: f32 = 12.0 * 1.04 * PERCHED_BUTTERFLY;
+
+/// Space around the text of the approval card: above it, and below it with the buttons.
+const CARD_TOP: f32 = 14.0;
+const CARD_BOTTOM: f32 = 6.0 + 44.0 + 8.0;
+const CARD_PADDING: f32 = 16.0;
+/// Space between the title of the card and its details.
+const TITLE_GAP: f32 = 3.0;
+/// Longer details scroll. The half line hints at the rest.
+const MAX_DETAIL: f32 = 11.5 * READING_LINE;
+/// The least of the details that shows below the title before that starts to scroll too.
+const MIN_DETAIL: f32 = 2.0 * READING_LINE;
+/// The widest that the card's first button gets.
+const CONFIRM_WIDTH: f32 = 160.0;
+
+/// Width of the text on the approval card.
+pub(crate) fn approval_text_width(window: f32) -> f32 {
+    theme::AI_PANEL_WIDTH.min(window) - 2.0 * PADDING - 2.0 * CARD_PADDING
+}
 
 /// Wrapped text at a fixed position.
 #[derive(Debug, Clone, Default)]
@@ -96,9 +115,17 @@ pub struct TaskView {
 /// The question that waits for a click, pinned above the chat bar.
 #[derive(Debug, Clone)]
 pub struct ApprovalView {
+    pub id: u64,
     pub rect: Rect,
-    pub title: String,
+    pub title: TextBlock,
     pub detail: TextBlock,
+    /// The part of the text that scrolls. The buttons are always below it.
+    pub text: Rect,
+    /// The title scrolls along with the details, as there is no room to keep it in place.
+    pub title_scrolls: bool,
+    pub scroll: f32,
+    pub max_scroll: f32,
+    pub confirm: String,
     pub submit: Rect,
     pub decline: Rect,
 }
@@ -136,7 +163,8 @@ pub struct AiPanel {
     pub question_top: Option<f32>,
     pub check_rows: Vec<AiCheckRow>,
     pub hint_rect: Option<Rect>,
-    pub hint_text: &'static str,
+    /// What sharing a tab means, under the list.
+    pub hint: Option<TextBlock>,
     pub chips: Vec<AiChip>,
     pub conversation: Rect,
     /// How far the conversation is scrolled from its top, and how far it can be.
@@ -187,10 +215,10 @@ pub(super) fn block(
 
 /// What the chat bar is for right now.
 fn placeholder(state: &UiState, model: &UiModel) -> &'static str {
-    if !model.agents_ready {
-        "Ask Bolt"
-    } else if state.active_task().is_some() {
+    if state.active_task().is_some() {
         "Steer Bolt"
+    } else if !model.agents_ready {
+        "Ask Bolt"
     } else {
         "Give Bolt a task"
     }
@@ -478,18 +506,24 @@ impl AiPanel {
         let hint_h = 56.0;
         let hint_y = self.conversation.bottom() + 8.0 - hint_h;
         self.hint_rect = Some(Rect::new(rect.x, hint_y, rect.w, hint_h));
-        // Suggestions are about what a page says, which only agents can read.
+        // With a connected model, this place says what sharing means.
         let chips: &[&str] = if model.agents_ready {
             ai_chips(state.shared_tabs.len())
         } else {
             &[]
         };
         if chips.is_empty() {
-            self.hint_text = if model.agents_ready {
+            let hint = if model.agents_ready {
                 "It sees nothing until you pick a tab."
+            } else if model.pages_ready {
+                "Bolt can read and use these pages. What it reads goes to your model’s endpoint."
             } else {
                 "It gets only their titles and addresses."
             };
+            let at = (rect.x + PADDING, 0.0, rect.w - 2.0 * PADDING);
+            let mut hint = block(text, hint, CAPTION_TEXT, at);
+            hint.top = hint_y + 29.0 - hint.lines.len() as f32 * 9.0;
+            self.hint = Some(hint);
         } else {
             let mut cx = rect.x + PADDING;
             for label in chips {
@@ -543,10 +577,13 @@ impl AiPanel {
         } else if !model.agents_ready {
             (
                 "Meet Bolt, your browsing companion",
-                Some(
-                    "Ask it anything. It can’t read or use web pages yet, so paste in \
-                     any text it should see.",
-                ),
+                Some(if model.pages_ready {
+                    "Ask it anything, or hand it something to do on a page you share. Watch it \
+                     on sites that matter, and stop it at any time."
+                } else {
+                    "Ask it anything. This model can’t use web pages, so paste in any text it \
+                     should see."
+                }),
             )
         } else {
             (
@@ -740,30 +777,77 @@ impl AiPanel {
     }
 
     /// Pin the approval card with its bottom edge at `bottom`, returning its top.
-    fn place_approval(&mut self, state: &UiState, text: &mut TextEngine, bottom: f32) -> f32 {
-        let Some(approval) = state.active_task().and_then(Task::approval) else {
+    ///
+    /// Its buttons always show. Text that doesn't fit scrolls: the details, or the whole of it where
+    /// the title leaves no room for them. In a crowded panel the shared tabs, the butterfly and the
+    /// note make way.
+    fn place_approval(&mut self, state: &UiState, text: &mut TextEngine, mut bottom: f32) -> f32 {
+        let Some(card) = &state.card else {
             return bottom;
         };
-        let (x, w) = (self.composer.x, self.composer.w);
-        let mut detail = block(
-            text,
-            &approval.detail,
-            READING_TEXT,
-            (x + 16.0, 0.0, w - 32.0),
+        let title_h = card.title.len() as f32 * READING_LINE + TITLE_GAP;
+        let detail_h = card.detail.len() as f32 * READING_LINE;
+        let least = title_h + detail_h.min(MIN_DETAIL);
+        let limit = self.header.bottom() + 8.0 + CARD_TOP + CARD_BOTTOM;
+        if bottom - limit < least {
+            self.docked_tabs.clear();
+            self.add_tab = None;
+            self.butterfly = None;
+            self.note = None;
+            bottom = self.composer.y - 8.0;
+        }
+        let room = bottom - limit;
+        let title_scrolls = room < least;
+        let (fixed, content, shown) = if title_scrolls {
+            let all = title_h + detail_h;
+            (0.0, all, all.min(room).max(READING_LINE))
+        } else {
+            let most = MAX_DETAIL.min(room - title_h);
+            (title_h, detail_h, detail_h.min(most))
+        };
+
+        let h = CARD_TOP + fixed + shown + CARD_BOTTOM;
+        let rect = Rect::new(self.composer.x, bottom - h, self.composer.w, h);
+        let area = rect.child(
+            CARD_PADDING,
+            CARD_TOP + fixed,
+            rect.w - 2.0 * CARD_PADDING,
+            shown,
         );
-        let h = 14.0 + 24.0 + detail.lines.len() as f32 * READING_LINE + 6.0 + 44.0 + 8.0;
-        let rect = Rect::new(x, bottom - h, w, h);
-        detail.top = rect.y + 38.0;
-        let buttons_y = rect.bottom() - 8.0 - 44.0;
-        let submit_w = (text.width("Submit", BODY_TEXT) + 36.0).ceil();
+        let max_scroll = (content - shown).max(0.0);
+        let scroll = card.scroll.clamp(0.0, max_scroll);
+        let title_top = if title_scrolls {
+            area.y - scroll
+        } else {
+            rect.y + CARD_TOP
+        };
+        let detail_top = if title_scrolls {
+            title_top + title_h
+        } else {
+            area.y - scroll
+        };
+        let lines = |top: f32, lines: &[String]| TextBlock {
+            x: area.x,
+            top,
+            lines: lines.to_vec(),
+        };
+
+        let confirm = text.fit(&card.approval.confirm, BODY_TEXT, CONFIRM_WIDTH - 36.0);
+        let submit_w = (text.width(&confirm, BODY_TEXT) + 36.0).ceil();
         let decline_w = (text.width("Not yet", BODY_TEXT) + 32.0).ceil();
-        let submit = Rect::new(rect.x + 16.0, buttons_y, submit_w, 44.0);
+        let submit = Rect::new(area.x, rect.bottom() - 8.0 - 44.0, submit_w, 44.0);
         self.approval = Some(ApprovalView {
+            id: card.approval.id,
             rect,
-            title: approval.title.clone(),
-            detail,
+            title: lines(title_top, &card.title),
+            detail: lines(detail_top, &card.detail),
+            text: area,
+            title_scrolls,
+            scroll,
+            max_scroll,
+            confirm,
             submit,
-            decline: Rect::new(submit.right() + 8.0, buttons_y, decline_w, 44.0),
+            decline: Rect::new(submit.right() + 8.0, submit.y, decline_w, 44.0),
         });
         rect.y - 8.0
     }
@@ -964,11 +1048,11 @@ impl Scene {
         if let Some(add) = panel.add_tab {
             self.add(Target::AddTab, add, Role::Button, "Add tab");
         }
-        self.add_task_regions(panel, state);
+        self.add_task_regions(panel, model, state);
         self.add_composer_regions(panel, model, state);
     }
 
-    fn add_task_regions(&mut self, panel: &AiPanel, state: &UiState) {
+    fn add_task_regions(&mut self, panel: &AiPanel, model: &UiModel, state: &UiState) {
         for (task_index, (view, task)) in panel.tasks.iter().zip(&state.tasks).enumerate() {
             for (file_index, (rect, file)) in view.files.iter().zip(&task.files).enumerate() {
                 if let Some(rect) = visible_part(*rect, panel.conversation) {
@@ -981,20 +1065,26 @@ impl Scene {
                 }
             }
         }
-        if let Some(approval) = &panel.approval {
+        if let (Some(view), Some(card)) = (&panel.approval, &state.card) {
             // The question is part of the label, because the card itself cannot take focus.
-            let question = format!("{} {}", approval.title, approval.detail.lines.join(" "));
+            let approval = &card.approval;
+            let question = format!("{} {}", approval.title, approval.detail).replace('\n', " ");
             self.add(
-                Target::AiApprove,
-                approval.submit,
+                Target::AiApprove(view.id),
+                view.submit,
                 Role::Button,
-                format!("Submit. {question}"),
+                format!("{}. {question}", view.confirm),
             );
+            let decline = if model.agents_ready {
+                "Not yet. Pauses the task and submits nothing"
+            } else {
+                "Not yet. Pauses the task without allowing this"
+            };
             self.add(
-                Target::AiDecline,
-                approval.decline,
+                Target::AiDecline(view.id),
+                view.decline,
                 Role::Button,
-                "Not yet. Pauses the task and submits nothing",
+                decline,
             );
         }
     }

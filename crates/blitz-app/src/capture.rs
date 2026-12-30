@@ -17,9 +17,9 @@ use blitz_runtime::blitz_engine::EngineEvent;
 use blitz_runtime::blitz_storage::Chat;
 use blitz_ui::geometry::Rect;
 use blitz_ui::{
-    AgentEvent, AiNotice, AiQuote, AiStatus, ConnectStatus, DownloadItem, DownloadState,
-    EXPENSES_URL, ExpensesPage, Message, ModelInfo, NEW_TAB_URL, PageDialog, PageDropdown,
-    PageError, PopoverKind, Protection, Target, Ui,
+    Agent, AgentEvent, AiNotice, AiQuote, AiStatus, Approval, ConnectStatus, CursorStyle,
+    DownloadItem, DownloadState, EXPENSES_URL, ExpensesPage, Message, ModelInfo, NEW_TAB_URL,
+    PageDialog, PageDropdown, PageError, PageItem, PopoverKind, Protection, StepState, Target, Ui,
 };
 #[cfg(not(feature = "servo-backend"))]
 use femtovg::Canvas;
@@ -163,7 +163,8 @@ impl Capture {
             "typing-address" | "address" => 2,
             "page" | "right-page" | "address-in-doubt" | "page-error" | "ai-one-tab"
             | "ai-two-tabs" | "ai-reading" | "ai-answer" | "ai-error" | "page-dropdown"
-            | "page-dialog" => 1,
+            | "page-dialog" | "task-start" | "task-cursor" | "task-approval"
+            | "task-approval-long" => 1,
             _ if self.works_on_expenses() => backend.model.tabs.len() - 1,
             _ => 0,
         };
@@ -244,6 +245,7 @@ impl Capture {
             }
             scene if scene.starts_with("right-") => stage_right_click(ui, model, past, scene),
             scene if scene.starts_with("bolt-") => stage_bolt(ui, model, past, scene),
+            scene if scene.starts_with("task-") => stage_task(ui, model, past, scene),
             scene if scene.starts_with("chat") => stage_chat(ui, model, past, scene),
             scene => stage_ai(ui, model, past, scene),
         }
@@ -545,6 +547,89 @@ fn stage_chat(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: 
     }
 }
 
+/// Bolt with a connected model that can use pages, and a task it was handed in the chat.
+fn stage_task(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &str) {
+    stage_chat(ui, model, past, scene);
+    model.pages_ready = true;
+    let size = ui.scene().size;
+    settle(ui, model, size);
+    if scene == "task-start" {
+        return;
+    }
+    let tab = model.tabs[1].id;
+    ui.state.conversation = vec![
+        Message {
+            from_user: true,
+            text: "Order the printed edition of this essay, one copy.".to_string(),
+            ..Message::default()
+        },
+        Message {
+            text: "I’ll look for the printed edition on the page you shared.".to_string(),
+            ..Message::default()
+        },
+    ];
+    ui.start_task(past);
+    let step = |index, label: &str, state| AgentEvent::Step {
+        index,
+        label: label.to_string(),
+        state,
+    };
+    let steps = ["Find the printed edition", "Fill in the order", "Order it"];
+    model.page_items = vec![PageItem {
+        tab,
+        element: "1:12".to_string(),
+        rect: Rect::new(90.0, 150.0, 150.0, 36.0),
+    }];
+    let mut events = vec![
+        AgentEvent::Planned {
+            agents: vec![Agent {
+                name: "Buyer".to_string(),
+                activity: String::new(),
+                cursor: CursorStyle::Solid,
+            }],
+            steps: steps.map(str::to_string).to_vec(),
+        },
+        step(0, steps[0], StepState::Done),
+        step(1, steps[1], StepState::Running),
+        AgentEvent::Activity {
+            agent: 0,
+            text: "Filling in the order".to_string(),
+        },
+        AgentEvent::Point {
+            agent: 0,
+            tab,
+            element: "1:12".to_string(),
+            click: false,
+        },
+    ];
+    let title = "Let the agent “Buyer” click “Order now” on typejournal.design?";
+    let mut detail = "This sends a form.".to_string();
+    match scene {
+        "task-approval" => detail += "\n“Edition”: “Printed”\n“Copies”: “1”",
+        "task-approval-long" => {
+            detail += "\nIts name doesn’t say what it does.\n“Name”: “Nguyễn Thị Minh Khai”\n\
+                       “Address”: “227 Đường Nguyễn Văn Cừ, Phường 4, Quận 5, Thành phố Hồ Chí Minh”\n\
+                       “Gift note”: “誕生日おめでとう！ I hope that you like it as much as I did.”\n\
+                       “Donaudampfschifffahrtsgesellschaftskapitänsmützenabzeichennummer”: “7”\n\
+                       “Edition”: “Printed”\n“Copies”: “1”\n“Wrapping”: “Brown paper”\n\
+                       “Delivery”: “Weekdays after 17:00”\nAnd 3 more.\n\
+                       Address: https://typejournal.design/shape/order?edition=printed&copies=1";
+        }
+        _ => detail.clear(),
+    }
+    if !detail.is_empty() {
+        events.push(AgentEvent::ApprovalNeeded(Approval {
+            id: 1,
+            title: title.to_string(),
+            detail,
+            confirm: "Allow".to_string(),
+        }));
+    }
+    for event in events {
+        ui.agent_event(event, past);
+    }
+}
+
 fn settle(ui: &mut Ui, model: &blitz_ui::UiModel, size: (f32, f32)) {
     ui.layout(size.0, size.1, model);
 }
@@ -601,7 +686,7 @@ fn stage_bolt(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: 
         }
         settle(ui, model, size);
     };
-    let mut cues = demo::work(tab);
+    let mut cues = demo::work(tab, 1);
     match scene {
         // Exporter has just set off for its last category, and Verifier has found the flight.
         "bolt-working" => {
@@ -625,10 +710,10 @@ fn stage_bolt(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: 
     }
     match scene {
         "bolt-paused" => {
-            ui.activate(Target::AiDecline, model, past);
+            ui.activate(Target::AiDecline(1), model, past);
         }
         "bolt-finished" => {
-            ui.activate(Target::AiApprove, model, past);
+            ui.activate(Target::AiApprove(1), model, past);
             play(ui, model, demo::submit(tab), past);
         }
         _ => {}

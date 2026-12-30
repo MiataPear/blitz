@@ -117,7 +117,7 @@ impl<R: Renderer> Painter<'_, R> {
     fn ai_start(&mut self, panel: &AiPanel) {
         if let Some(q_top) = panel.question_top {
             self.text(
-                if self.model.agents_ready {
+                if self.model.agents_ready || self.model.pages_ready {
                     "Which tabs can Bolt use?"
                 } else {
                     "Which tabs should Bolt know about?"
@@ -166,15 +166,9 @@ impl<R: Renderer> Painter<'_, R> {
             );
         }
 
-        if let Some(hint) = panel.hint_rect {
-            if panel.chips.is_empty() {
-                self.text(
-                    panel.hint_text,
-                    CAPTION_TEXT,
-                    theme::TEXT_SECONDARY,
-                    panel.rect.x + 20.0,
-                    hint.y + 20.0,
-                );
+        if panel.hint_rect.is_some() {
+            if let Some(hint) = &panel.hint {
+                self.text_block(hint, CAPTION_TEXT, theme::TEXT_SECONDARY, 18.0);
             } else {
                 for (index, chip) in panel.chips.iter().enumerate() {
                     let target = Target::AiSuggestion(index);

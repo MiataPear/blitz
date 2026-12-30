@@ -1,6 +1,6 @@
 //! Bolt's butterfly and the tasks its agents work on.
 
-use femtovg::{Color, LineJoin, Paint, Renderer};
+use femtovg::{Color, LineJoin, Paint, Path, Renderer};
 
 use crate::agent::{Agent, CursorStyle, Step, StepState, Task, TaskStatus};
 use crate::butterfly::Mood;
@@ -10,10 +10,13 @@ use crate::paint::expenses::cursor_path;
 use crate::paint::{BODY_COLUMNS, BUTTERFLY, BUTTERFLY_COLUMNS, CELL, Painter};
 use crate::scene::{
     AiPanel, BODY_TEXT, CAPTION_TEXT, LABEL, MESSAGE_TEXT, READING_LINE, READING_TEXT, Target,
-    TaskView,
+    TaskView, TextBlock,
 };
 use crate::text::{Face, TextStyle};
-use crate::theme::{self, mix};
+use crate::theme::{self, mix, with_alpha};
+
+/// Height over which text on the approval card fades out where it goes on.
+const FADE: f32 = 18.0;
 
 impl<R: Renderer> Painter<'_, R> {
     /// Draw the butterfly one character at a time, so characters can ripple as the wings fold.
@@ -106,8 +109,12 @@ impl<R: Renderer> Painter<'_, R> {
             let name = self.ui.text.fit(&file.name, LABEL, rect.w - 88.0 - open_w);
             let x = rect.x + 44.0;
             self.text(&name, LABEL, theme::TEXT_PRIMARY, x, rect.y + 11.0);
+            let detail = self
+                .ui
+                .text
+                .fit(&file.detail, CAPTION_TEXT, rect.w - 88.0 - open_w);
             self.text(
-                &file.detail,
+                &detail,
                 CAPTION_TEXT,
                 theme::TEXT_SECONDARY,
                 x,
@@ -130,7 +137,8 @@ impl<R: Renderer> Painter<'_, R> {
         self.agent_cursor(rect.x + 2.0, rect.y + 6.0, agent.cursor);
         let top = rect.y + 6.0;
         let x = rect.x + 24.0;
-        let name_w = self.text(&agent.name, LABEL, theme::TEXT_PRIMARY, x, top);
+        let name = self.ui.text.fit(&agent.name, LABEL, rect.w * 0.5);
+        let name_w = self.text(&name, LABEL, theme::TEXT_PRIMARY, x, top);
         let left = x + name_w.max(64.0) + 12.0;
         let activity = if paused { "Paused" } else { &agent.activity };
         let activity = self.ui.text.fit(activity, LABEL, rect.right() - left);
@@ -204,22 +212,41 @@ impl<R: Renderer> Painter<'_, R> {
             theme::ACCENT_MAIN,
             1.5,
         );
-        self.text(
-            &view.title,
-            BODY_TEXT,
-            theme::TEXT_PRIMARY,
-            view.rect.x + 16.0,
-            view.rect.y + 14.0,
-        );
-        self.text_block(
-            &view.detail,
-            READING_TEXT,
-            theme::TEXT_SECONDARY,
-            READING_LINE,
-        );
+        let area = view.text;
+        if !view.title_scrolls {
+            self.text_block(&view.title, BODY_TEXT, theme::TEXT_PRIMARY, READING_LINE);
+        }
+        self.canvas.save();
+        self.canvas
+            .intersect_scissor(area.x, area.y, area.w, area.h);
+        if view.title_scrolls {
+            self.lines_in(&view.title, BODY_TEXT, theme::TEXT_PRIMARY, area);
+        }
+        self.lines_in(&view.detail, READING_TEXT, theme::TEXT_SECONDARY, area);
+        // Text fades out towards where there is more of it.
+        if view.scroll > 0.5 {
+            self.fade(area.child(0.0, 0.0, area.w, FADE), true);
+        }
+        if view.scroll < view.max_scroll - 0.5 {
+            self.fade(area.child(0.0, area.h - FADE, area.w, FADE), false);
+        }
+        self.canvas.restore();
+        if view.max_scroll > 0.0 {
+            let track = Rect::new(area.right() + 6.0, area.y, 4.0, area.h);
+            self.shape(track, 2.0, Corner::Round, theme::SURFACE_CONTROL);
+            let length = (area.h * area.h / (area.h + view.max_scroll)).max(24.0);
+            let along = view.scroll / view.max_scroll * (area.h - length);
+            let thumb = Rect::new(track.x, area.y + along, track.w, length);
+            self.shape(thumb, 2.0, Corner::Round, theme::TEXT_SECONDARY);
+        }
         for (target, rect, label, primary) in [
-            (Target::AiApprove, view.submit, "Submit", true),
-            (Target::AiDecline, view.decline, "Not yet", false),
+            (
+                Target::AiApprove(view.id),
+                view.submit,
+                view.confirm.as_str(),
+                true,
+            ),
+            (Target::AiDecline(view.id), view.decline, "Not yet", false),
         ] {
             let (cx, cy) = rect.center();
             let visual = Rect::centered(cx, cy, rect.w, 36.0);
@@ -239,5 +266,29 @@ impl<R: Renderer> Painter<'_, R> {
                 p.text_centered(label, BODY_TEXT, color, cx, visual.y + 9.0);
             });
         }
+    }
+
+    /// Draw only the lines of a block that show in `area`, as a page may have written the rest.
+    fn lines_in(&mut self, block: &TextBlock, style: TextStyle, color: Color, area: Rect) {
+        for (row, line) in block.lines.iter().enumerate() {
+            let top = block.top + row as f32 * READING_LINE;
+            if top + READING_LINE > area.y && top < area.bottom() {
+                self.text(line, style, color, block.x, top);
+            }
+        }
+    }
+
+    /// Cover text with the card's own colour, more and more towards the top or the bottom.
+    fn fade(&mut self, rect: Rect, to_top: bool) {
+        let clear = with_alpha(theme::SURFACE_PANEL, 0.0);
+        let (top, bottom) = if to_top {
+            (theme::SURFACE_PANEL, clear)
+        } else {
+            (clear, theme::SURFACE_PANEL)
+        };
+        let paint = Paint::linear_gradient(rect.x, rect.y, rect.x, rect.bottom(), top, bottom);
+        let mut path = Path::new();
+        path.rect(rect.x, rect.y, rect.w, rect.h);
+        self.canvas.fill_path(&path, &paint);
     }
 }

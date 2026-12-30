@@ -476,7 +476,7 @@ impl App {
         let working = self.ui.state.active_task().is_some();
         if working && self.demo.tab().is_some() && self.demo.tab() != self.demo_tab() {
             // Closed, taken to another address, or no longer shared.
-            self.demo = crate::demo::Demo::default();
+            self.demo.stop();
             let result = TAB_GONE.to_string();
             self.ui.agent_event(AgentEvent::Finished { result }, now);
             self.refresh();

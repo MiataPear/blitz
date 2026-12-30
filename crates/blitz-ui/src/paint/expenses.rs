@@ -1,4 +1,4 @@
-//! The sample expenses page and the agents' cursors on it.
+//! The sample expenses page, and the agents' cursors on any page.
 
 use femtovg::{Color, LineJoin, Paint, Path, Renderer};
 
@@ -18,6 +18,9 @@ const QUIET: Color = grey(0.38);
 const RULE: Color = grey(0.85);
 const TINT: Color = grey(0.96);
 const MARKED: Color = grey(0.91);
+
+/// Widest name beside a cursor. A model chooses it.
+const MAX_NAME: f32 = 180.0;
 
 const fn grey(v: f32) -> Color {
     Color {
@@ -193,12 +196,18 @@ impl<R: Renderer> Painter<'_, R> {
                         CursorStyle::Outlined => 1.0,
                     };
                     // Follow the element's own shape: buttons here are round, the rest is not.
-                    let round = matches!(cursor.element.as_str(), "submit" | "export");
+                    let sample = self.scene.expenses.is_some();
+                    let round = sample && matches!(cursor.element.as_str(), "submit" | "export");
                     let (gap, radius) = if round {
                         (3.0, element.h / 2.0 + 3.0)
                     } else {
                         (1.0, 6.0)
                     };
+                    if !sample {
+                        // A light edge keeps the outline visible on dark pages.
+                        let halo = element.inset(-gap - 1.0);
+                        self.outline(halo, radius + 1.0, PAPER, width + 2.0);
+                    }
                     self.outline(element.inset(-gap), radius, INK, width);
                 }
                 let tip = (page.x + x, page.y + y);
@@ -240,16 +249,15 @@ impl<R: Renderer> Painter<'_, R> {
         self.canvas.stroke_path(&path, &stroke(rim, 3.0));
         self.canvas.fill_path(&path, &Paint::color(fill));
 
-        let label = if cursor.is_held() {
-            format!("{name}, paused")
-        } else {
-            name.to_string()
-        };
+        let mut label = self.ui.text.fit(name, LABEL, MAX_NAME);
+        if cursor.is_held() {
+            label.push_str(", paused");
+        }
         let w = self.ui.text.width(&label, LABEL).ceil() + 20.0;
         let view = self.scene.visible_page();
         // Below and to the right, or on the other side near an edge.
         let left = if x + 12.0 + w > view.right() - 4.0 {
-            x - w - 4.0
+            (x - w - 4.0).max(view.x + 4.0)
         } else {
             x + 12.0
         };

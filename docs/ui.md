@@ -16,11 +16,12 @@ monochrome dark palette and driven by `blitz-runtime`.
 - `geometry.rs` — `Rect`, rounded-corner helpers, angled tab paths, and dashed docked tab outlines.
 - `icons.rs` — embedded SVG icons (43 assets under `assets/icons/`) with `<defs>` stripping, `<path>`/`<rect rx>`/`<circle>` parsing, and rotation support.
 - `motion.rs` — timing curves, `RollingCounter`, `TabFlight` arc, tooltip delay/grace, stagger timings, and reduced-motion fade support.
-- `model.rs` — `UiModel`, `DownloadItem`, `DownloadState`, `PageError`, `Protection`, and helpers.
+- `model.rs` — `UiModel`, `PageItem`, `DownloadItem`, `DownloadState`, `PageError`, `Protection`, and helpers.
 - `scene.rs` — Taffy window band layout, tab collapse (narrow windows), suggestions dropdown, headerless menus vs headered panels, history day grouping, downloads panel, AI panel checklist/conversation/docked tabs, tooltips, and interactive `Region`s.
 - `state.rs` — `Ui`, `UiState`, `UiCommand`, keyboard navigation (`Up`/`Down`, `Esc` layering, `Ctrl+J`), AI state/notices, tooltip/copy timers.
 - `scene/ai.rs` — Bolt's panel: start view, conversation, tasks, approval card, docked tabs, attachments, and the chat bar.
-- `agent.rs` — what Bolt's agents report (`AgentEvent`), what people ask of them (`AgentCommand`), and the `Task` shown from both.
+- `agent.rs` — what Bolt's agents report (`AgentEvent`), what people ask of them (`AgentCommand`), and the `Task` shown from both. Names, labels, and results come from a model, so they are cleaned and cut to a length here, with a “…”.
+- `state/task.rs` — how a task starts from the chat (`Ui::start_task`), and the card with the agents' question: its wrapped text, its scrolling, and `Ui::clear_approval`.
 - `scene/chats.rs`, `paint/chats.rs` — the saved chats, shown in place of the conversation.
 - `chat.rs`, `state/chat.rs` — the connect form, what the panel asks of the model (`ChatCommand`), and what comes back (`ChatEvent`).
 - `scene/context.rs`, `state/context.rs` — right-click menus: what each one offers, where it opens, and focus while it is open. Shift+F10 and the Menu key open them too.
@@ -28,7 +29,7 @@ monochrome dark palette and driven by `blitz-runtime`.
 - `scene/connect.rs` — layout of the connect form.
 - `voice.rs` — voice input state, its commands, and attachments.
 - `butterfly.rs` — how the ASCII butterfly and the voice waveform move in each state.
-- `cursor.rs` — the agents' cursors: travel, click, pause, and fade. Agents name a page element; `Scene::page_element` says where it is.
+- `cursor.rs` — the agents' cursors: travel, click, pause, and fade. Agents name a page element; `Scene::page_element` says where it is: on the sample page by itself, on web pages from `UiModel::page_items`. Items of other tabs, and places outside the page or that make no sense, show nothing.
 - `expenses.rs`, `scene/expenses.rs` — the sample expenses page the demo works on.
 - `access.rs` — AccessKit tree built from `Scene::regions`.
 - `paint/` — modular FemtoVG painters:
@@ -39,7 +40,7 @@ monochrome dark palette and driven by `blitz-runtime`.
   - `ai.rs` — Bolt side panel, disconnected state, inline tab checklist, staggered contextual chips, conversation (bubbles, quote cards, actions, notices), docked angled tabs, and tab flight arc.
   - `bolt.rs` — animated butterfly, agents with their cursors, steps, files, and the approval card.
   - `connect.rs` — the form that connects a model.
-  - `expenses.rs` — the sample expenses page and the agents' cursors on it.
+  - `expenses.rs` — the sample expenses page, and the agents' cursors on any page.
   - `page_controls.rs` — pop-ups of web pages, over the page only.
   - `composer.rs` — 1–5 line chat bar, attachments, and the mic that stretches into a voice pill.
 
@@ -88,6 +89,9 @@ Chat scenes: `chat-connect`, `chat-connect-checking`, `chat-connect-failed`, `ch
 `chat-waiting`, `chat-writing`, `chat-failed`, `chat-menu`,
 `chat-named`, `chats`, `chats-delete`.
 
+Scenes of a real task, with a model that can use pages: `task-start`, `task-cursor`,
+`task-approval`, `task-approval-long`.
+
 ## Chatting with a model
 
 Open Bolt and enter the address of any OpenAI-compatible endpoint, its key if it needs one, and the
@@ -108,6 +112,25 @@ or `#`.
   connected.
 - After its first complete answer, a new chat is named by the model. That is one extra small request
   with the start of the first two messages. Until it works, the chat goes by its first message.
+
+## Tasks on web pages
+
+The panel can show real tasks, but the app doesn't run any yet (see "Not connected yet").
+
+- `UiModel::pages_ready` says that the connected model can use pages. Messages still go to the chat,
+  with or without a shared tab. When one becomes a task, the app calls `Ui::start_task`. Until the
+  task ends, messages come back as `AgentCommand::Steer`.
+- `UiModel::agents_ready` is the demo's switch, where every message is a task.
+- Every question has a number, `Approval::id`. The buttons carry the number of the card that was on
+  screen, and so do `AgentCommand::Approve` and `Decline`. An old number does nothing, and a press
+  or key meant for one card never counts for the next. The same card sent again with its number
+  keeps its place and the focus.
+- A card never takes the focus. Its title shows in full, and longer details scroll above the
+  buttons: with the wheel, or with the arrow and Page keys while a button has the focus. If the
+  title leaves no room for the details, both scroll.
+- `AgentEvent::Paused` takes the card away and pauses. `Ui::clear_approval` only takes it away.
+- Opening another chat, deleting this one, or disconnecting stops the task first. Editing the
+  connection pauses it.
 
 ## How a frame works
 
@@ -144,7 +167,7 @@ or `#`.
 | Stop | Works once a page starts arriving. Servo 0.9 can't cancel a request the server hasn't answered, so the button stays Refresh until then | Report loading from the request on, once Servo can abort it |
 | Load failures | Servo shows its own error page in the page area | Set `UiModel::page_error` once Servo reports failed loads |
 | Ad blocking | The switch works; nothing is blocked and counts stay at 0 | Fill `UiModel::protection` and act on `UiState::blocking_paused` |
-| Bolt's agents | With a model connected, Bolt only chats. `--demo` plays a scripted task through the same events real agents will use | Set `UiModel::agents_ready`, act on `UiCommand::Agent`, and report through `Ui::agent_event`, as `blitz-app/src/demo.rs` does. For cursors on real pages, answer `Scene::page_element` from the engine |
+| Bolt's agents | The panel can show real tasks, but with a model connected, Bolt only chats. `--demo` plays a scripted task through the same events | Set `UiModel::pages_ready` and `page_items`, call `Ui::start_task` when a message becomes a task, act on `UiCommand::Agent`, and report through `Ui::agent_event` |
 | Downloads | Panel UI works with empty and active rows; commands log only | `UiCommand::{CancelDownload, OpenDownload, RetryDownload}` in `blitz-app/src/app.rs` |
 
 ## Fonts and icons
