@@ -127,15 +127,23 @@ as `Input`. `Bolt` there borrows all it needs from the app, so tests can run it 
   after an agent goes somewhere, and before they hear of a window that a page opened. They hear that
   the person acts on a page before the page gets the click, key or address.
 - One message starts at most one task. "Try again" only asks for other closing words: the model gets
-  the result of the task again, and a new task needs a new message. The same goes for the last
-  message of a chat that was opened again.
+  the result of the task again, and a new task needs a new message.
+- In a chat that was opened again, a reply that says what a task did has no "Try again": nothing else
+  still knows of it. A new message goes to the model together with that reply. `chat_messages` in
+  `blitz.db` marks such replies in `has_record`.
 - A stopped task goes on unseen for up to 16 seconds, to refuse what may still follow from its last
   click. A new one can start meanwhile.
 - Disconnecting, changing the model, sending something new, opening another chat, and quitting stop
   the task first. What it did stays in the chat.
 - After three calls in a row that can't start a task, Bolt gives up and says so.
 - While a cursor shows, its item's place is looked up after new frames, at most every 100 ms and
-  never before the last answer. Without a task, nothing is asked of pages and nothing wakes.
+  never before the last answer. Without a task, nothing is asked of pages.
+- Pages do wake Blitz twice after each navigation, with or without a task, because Servo doesn't
+  say when a page won't come. After 2 seconds: Servo ignores Blitz while the old page is loading
+  another, so if it hasn't asked for the page by then, Blitz opens it anew. After 15 seconds: Blitz
+  gives up on a page that never came, and the tab gets back the address of the page still there.
+- `app/pass.rs` is what the event loop does each time before it sleeps, the demo included. Tests go
+  through the same code.
 
 How the panel shows it:
 

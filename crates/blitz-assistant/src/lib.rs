@@ -175,15 +175,20 @@ pub struct Turn {
     pub tabs: String,
     /// A question that was stopped before any answer came. The model doesn't get it.
     pub stopped: bool,
+    /// A reply that also says what was done for it. There may be no other word of that, so
+    /// [`Assistant::retry`] never drops it.
+    pub has_record: bool,
 }
 
 impl Turn {
-    const fn reply(text: String) -> Self {
+    /// A reply: what was done, and the words after it. Either may be empty.
+    fn reply(record: &str, said: &str) -> Self {
         Self {
             from_user: false,
-            text,
+            text: paragraphs(record, said),
             tabs: String::new(),
             stopped: false,
+            has_record: !record.is_empty(),
         }
     }
 
@@ -552,14 +557,21 @@ impl Assistant {
             text: text.to_string(),
             tabs: tabs_note(tabs),
             stopped: false,
+            has_record: false,
         });
         self.request_reply();
     }
 
     /// Ask for another reply to the last message. If tools were used for it, the model gets their
     /// results again, so that they needn't be used once more.
+    ///
+    /// Does nothing if the last reply says what was done and the results are gone, as in a chat that
+    /// was opened again.
     pub fn retry(&mut self) {
         self.stop();
+        if self.exchange.is_none() && self.turns.last().is_some_and(|turn| turn.has_record) {
+            return;
+        }
         if self.turns.last().is_some_and(|turn| !turn.from_user) {
             self.turns.pop();
         }
@@ -581,16 +593,16 @@ impl Assistant {
             Some((_, said)) => said,
             None => std::mem::take(&mut self.reply),
         };
-        let reply = paragraphs(&exchange.record, &said);
+        let reply = Turn::reply(&exchange.record, &said);
         // As in `finish_reply`.
         self.exchange = Some(exchange).filter(|exchange| !exchange.record.is_empty());
-        if reply.is_empty() {
+        if reply.text.is_empty() {
             // Unanswered, so the next message should not be answered together with it.
             if let Some(question) = self.turns.last_mut() {
                 question.stopped = true;
             }
         } else {
-            self.turns.push(Turn::reply(reply));
+            self.turns.push(reply);
         }
     }
 
@@ -722,7 +734,7 @@ impl Assistant {
                 if let Some(exchange) = &self.exchange
                     && !exchange.record.is_empty()
                 {
-                    self.turns.push(Turn::reply(exchange.record.clone()));
+                    self.turns.push(Turn::reply(&exchange.record, ""));
                 }
                 Some(Event::Failed(problem))
             }
@@ -751,8 +763,7 @@ impl Assistant {
             // What was done stays known, so asking for another reply won't do it again.
             self.exchange.take_if(|exchange| exchange.record.is_empty());
             let record = self.exchange.as_ref().map_or("", |one| &one.record);
-            let reply = paragraphs(record, &said);
-            self.turns.push(Turn::reply(reply));
+            self.turns.push(Turn::reply(record, &said));
             return Event::Finished;
         }
         // One call at a time: a task if it asks for one, or else its first.

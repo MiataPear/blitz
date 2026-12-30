@@ -407,6 +407,12 @@ impl<E: WebEngine> BrowserController<E> {
         Ok(sync)
     }
 
+    /// The tab that is showing.
+    #[must_use]
+    pub const fn active_tab(&self) -> Option<TabId> {
+        self.tabs.active_tab_id()
+    }
+
     /// Build a UI-ready immutable snapshot of current backend state.
     #[must_use]
     pub fn snapshot(&self) -> BrowserSnapshot {

@@ -48,6 +48,8 @@ pub(super) struct Bolt<'a> {
     pub runner: &'a mut Runner,
     /// Pop-ups of web pages that wait to be shown, in the order they came up.
     pub dialogs: &'a mut Vec<PageDialog>,
+    #[cfg(feature = "capture")]
+    pub demo: &'a mut crate::demo::Demo,
     /// Something changed that is not on screen yet.
     pub stale: &'a mut bool,
     pub now: Instant,
@@ -171,6 +173,10 @@ impl Bolt<'_> {
     pub(super) fn run(&mut self, command: UiCommand) -> Option<UiCommand> {
         match command {
             UiCommand::Browser(command) => self.browser_command(command),
+            #[cfg(feature = "capture")]
+            UiCommand::Agent(command) if self.backend.model.agents_ready => {
+                self.demo_command(&command);
+            }
             UiCommand::Agent(command) => self.agent_command(command),
             UiCommand::Chat(command) => self.chat_command(command),
             UiCommand::Page(command) => self.page_command(command),
@@ -278,8 +284,9 @@ impl Bolt<'_> {
                 }
             }
         }
-        let is_asking = |id| self.runner.task(id).is_some_and(Task::is_asking);
-        if !self.runner.current.is_some_and(is_asking) {
+        // Without a task of the runner's, a card is the demo's.
+        let current = self.runner.current.and_then(|id| self.runner.task(id));
+        if current.is_some_and(|task| !task.is_asking()) {
             self.ui.clear_approval();
         }
     }
@@ -530,7 +537,7 @@ impl Bolt<'_> {
         if let Some(agent) = self.runner.lines.remove(&line) {
             let why = super::chat::in_full(problem);
             self.reply_failed(agent, why, can_pass(problem));
-            self.tabs_changed();
+            self.settle();
         }
     }
 
@@ -542,10 +549,12 @@ impl Bolt<'_> {
             self.assistant.hang_up(line);
             self.reply_failed(agent, NO_TOOLS.to_string(), false);
         }
-        self.tabs_changed();
+        self.settle();
     }
 
+    /// Queue this, after the tabs if they have changed.
     fn reply_failed(&mut self, agent: usize, why: String, again: bool) {
+        self.tell_tabs(false);
         if let Some(id) = self.runner.current {
             let input = Input::ReplyFailed { agent, why, again };
             self.runner.inputs.push_back((Some(id), input));
@@ -556,7 +565,7 @@ impl Bolt<'_> {
 
     /// Take in what the engine reported.
     pub(super) fn take_in(&mut self, sync: &mut EngineSync) {
-        let before = self.runner.told.as_ref().and_then(|(_, active)| *active);
+        let before = self.backend.front();
         self.tabs_changed();
         for news in std::mem::take(&mut sync.page) {
             self.page_news(news, before);
@@ -566,7 +575,7 @@ impl Bolt<'_> {
         }
     }
 
-    /// `before` is the tab that showed before a page could open another.
+    /// `before` is the tab that showed last before a page opened another.
     fn page_news(&mut self, news: PageNews, before: Option<TabId>) {
         let to = match &news {
             PageNews::Answer {

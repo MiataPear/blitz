@@ -229,6 +229,10 @@ impl Ui {
         let Some(last) = last.filter(|_| !busy) else {
             return Vec::new();
         };
+        let answers = &self.state.conversation[last + 1..];
+        if answers.iter().any(|answer| answer.is_final) {
+            return Vec::new();
+        }
         self.state.conversation.truncate(last + 1);
         self.start_waiting();
         vec![UiCommand::Chat(ChatCommand::Retry)]

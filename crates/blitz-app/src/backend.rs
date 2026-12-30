@@ -54,6 +54,8 @@ pub struct Backend {
     may_have_answered: bool,
     /// When to pump the engine at the latest, and for the answer to which request.
     deadlines: Vec<(Instant, Option<RequestId>)>,
+    /// See [`Self::front`].
+    front: Option<TabId>,
     pub model: UiModel,
 }
 
@@ -109,6 +111,7 @@ impl Backend {
             unread: Vec::new(),
             may_have_answered: false,
             deadlines: Vec::new(),
+            front: None,
         };
         backend.refresh();
         backend.list_chats();
@@ -247,6 +250,7 @@ impl Backend {
     pub fn spin_and_sync(&mut self) -> EngineSync {
         let now = unix_now();
         self.may_have_answered = false;
+        self.note_front();
         let started = Instant::now();
         self.deadlines.retain(|(at, _)| *at > started);
         let result = match self.controller.as_mut() {
@@ -274,6 +278,27 @@ impl Backend {
                 eprintln!("blitz: engine sync error: {error}");
                 EngineSync::default()
             }
+        }
+    }
+
+    /// The tab that showed last without a page having opened it just now. Such a window shows at
+    /// once, also in the middle of a command, and only its news say whose it is.
+    pub const fn front(&self) -> Option<TabId> {
+        self.front
+    }
+
+    /// Call this before the engine can open another window.
+    fn note_front(&mut self) {
+        let active = match self.controller.as_ref() {
+            Some(EngineController::Mock(ctrl)) => ctrl.active_tab(),
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.active_tab(),
+            None => return,
+        };
+        let is_active =
+            |news: &PageNews| matches!(news, PageNews::Opened { tab, .. } if Some(*tab) == active);
+        if !self.unread.iter().any(is_active) {
+            self.front = active;
         }
     }
 
@@ -526,6 +551,7 @@ impl Backend {
                 text: turn.text.clone(),
                 tabs: turn.tabs.clone(),
                 stopped: turn.stopped,
+                has_record: turn.has_record,
             })
             .collect();
         let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
@@ -556,6 +582,7 @@ impl Backend {
             text: message.text,
             tabs: message.tabs,
             stopped: message.stopped,
+            has_record: message.has_record,
         });
         Some(turns.collect())
     }
@@ -749,6 +776,7 @@ mod tests {
             text: text.to_string(),
             tabs: String::new(),
             stopped: false,
+            has_record: !from_user,
         };
         let turns = [turn(true, " Why is\nthe sky blue?"), turn(false, "Air.")];
         assert!(backend.save_chat(&turns[..1], true));

@@ -180,6 +180,8 @@ pub struct Message {
     pub quote: Option<AiQuote>,
     pub follow_up: Option<String>,
     pub show_actions: bool,
+    /// Another answer can't take its place, because this one says what a task did.
+    pub is_final: bool,
 }
 
 /// Recoverable notice card shown inside the Bolt panel.

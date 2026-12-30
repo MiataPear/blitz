@@ -6,6 +6,7 @@ mod chat;
 #[cfg(all(test, feature = "servo-backend"))]
 mod end_to_end;
 mod pages;
+mod pass;
 #[cfg(test)]
 mod tests;
 
@@ -16,10 +17,8 @@ use std::time::{Duration, Instant};
 
 use accesskit::{Action, ActionRequest};
 use accesskit_winit::Adapter;
-use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_engine::ViewportRect;
-#[cfg(feature = "capture")]
-use blitz_ui::{AgentCommand, AgentEvent};
+use blitz_runtime::{BrowserCommand, EngineSync};
 use blitz_ui::{
     Artwork, ContextMenu, Key as UiKey, MIN_WINDOW, Modifiers, PageDialog, Target, Ui, UiCommand,
     VoiceCommand, WindowCommand, access_tree, target_for_node,
@@ -35,6 +34,7 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 use self::agents::{Bolt, Runner};
+use self::pass::Host;
 use crate::backend::Backend;
 use crate::gl::Gpu;
 #[cfg(feature = "servo-backend")]
@@ -195,18 +195,6 @@ impl App {
         app
     }
 
-    fn bolt(&mut self) -> Bolt<'_> {
-        Bolt {
-            backend: &mut self.backend,
-            ui: &mut self.ui,
-            assistant: &mut self.assistant,
-            runner: &mut self.runner,
-            dialogs: &mut self.dialogs,
-            stale: &mut self.stale,
-            now: Instant::now(),
-        }
-    }
-
     /// Report a failure that ended the event loop.
     pub fn finish(self) -> Result<(), Box<dyn Error>> {
         self.error.map_or(Ok(()), Err)
@@ -247,47 +235,6 @@ impl App {
         self.backend.dispatch(BrowserCommand::TickHibernation);
     }
 
-    /// Pump Servo and refresh chrome / request redraw when page state or frames update.
-    fn sync_engine(&mut self) {
-        let mut sync = self.backend.spin_and_sync();
-        if sync.ui_changed {
-            // First, so that what the page asks for is placed on what is on screen now.
-            self.refresh();
-        }
-        let has_news = !sync.page.is_empty();
-        self.bolt().take_in(&mut sync);
-        if has_news {
-            self.refresh();
-        } else if !sync.ui_changed {
-            if sync.cursor.is_some() {
-                self.update_cursor();
-            }
-            if sync.frame_ready
-                && let Some(shell) = &self.shell
-            {
-                shell.window.request_redraw();
-            }
-        }
-    }
-
-    /// Let pages and tasks answer each other until there is nothing new. What the engine has to say
-    /// comes first, so that nobody is taken to be late who isn't.
-    fn catch_up(&mut self) {
-        // The page may have more to say each time, and the window has to go on too.
-        for _ in 0..8 {
-            if self.backend.needs_sync() {
-                self.sync_engine();
-            }
-            self.bolt().catch_up();
-            if !self.backend.needs_sync() {
-                break;
-            }
-        }
-        if self.stale {
-            self.refresh();
-        }
-    }
-
     fn update_cursor(&self) {
         let Some(shell) = &self.shell else {
             return;
@@ -308,58 +255,6 @@ impl App {
             None => CursorIcon::Default,
         };
         shell.window.set_cursor(cursor);
-    }
-
-    /// Lay out again, tell the engine and screen readers what moved, and schedule a repaint.
-    fn refresh(&mut self) {
-        self.stale = false;
-        let scale = self.scale();
-        let Some(shell) = self.shell.as_mut() else {
-            return;
-        };
-        let size = shell.window.inner_size();
-        if size.width == 0 || size.height == 0 {
-            return;
-        }
-        self.bolt().choose_dialog();
-        let model = &self.backend.model;
-        let (width, height) = (size.width as f32 / scale, size.height as f32 / scale);
-        let had_dialog = self.ui.scene().dialog.is_some();
-        self.ui.layout(width, height, model);
-        let dialog_changed = self.ui.scene().dialog.is_some() != had_dialog;
-        if self.bolt().settle_dropdown() || dialog_changed {
-            self.backend.set_page_focused(self.page_owns_keyboard());
-        }
-        let Some(shell) = self.shell.as_mut() else {
-            return;
-        };
-        let model = &self.backend.model;
-
-        let ui = &self.ui;
-        shell
-            .access
-            .update_if_active(|| access_tree(ui, model, f64::from(scale)));
-        let ime_allowed = self.ui.focused() != Some(Target::ConnectKey);
-        if self.ime_allowed != ime_allowed {
-            self.ime_allowed = ime_allowed;
-            shell.window.set_ime_allowed(ime_allowed);
-        }
-        shell.window.request_redraw();
-
-        let page = self.ui.scene().page;
-        let physical = |value: f32| (value * scale).round() as u32;
-        let viewport = ViewportRect {
-            x: physical(page.x),
-            y: physical(page.y),
-            width: physical(page.w),
-            height: physical(page.h),
-        };
-        if self.viewport != Some(viewport) {
-            self.viewport = Some(viewport);
-            self.backend
-                .dispatch(BrowserCommand::ResizeViewport(viewport));
-        }
-        self.update_cursor();
     }
 
     fn paint(&mut self, event_loop: &ActiveEventLoop) {
@@ -441,13 +336,6 @@ impl App {
 
     fn run(&mut self, commands: Vec<UiCommand>, event_loop: &ActiveEventLoop) {
         for command in commands {
-            #[cfg(feature = "capture")]
-            if self.backend.model.agents_ready
-                && let UiCommand::Agent(command) = &command
-            {
-                self.demo_command(command);
-                continue;
-            }
             let Some(command) = self.bolt().run(command) else {
                 if self.backend.model.tabs.is_empty() {
                     // Closing the last tab closes the browser.
@@ -497,61 +385,6 @@ impl App {
         // Sharing a tab gives no command.
         self.bolt().tabs_changed();
         self.refresh();
-    }
-
-    #[cfg(feature = "capture")]
-    fn demo_command(&mut self, command: &AgentCommand) {
-        if let AgentCommand::OpenFile(name) = command {
-            self.ui.show_note(format!(
-                "{name} is a sample from the demo, so there’s no file to open."
-            ));
-        }
-        let now = Instant::now();
-        let tab = self.demo_tab();
-        if let Some(reply) = self.demo.command(command, tab, now) {
-            self.ui.agent_event(reply, now);
-        }
-    }
-
-    /// The sample page's tab, if Bolt may use it.
-    #[cfg(feature = "capture")]
-    fn demo_tab(&self) -> Option<blitz_runtime::blitz_core::TabId> {
-        let shared = &self.ui.state.shared_tabs;
-        let tabs = &self.backend.model.tabs;
-        let tab = tabs
-            .iter()
-            .find(|tab| tab.url == blitz_ui::EXPENSES_URL && shared.contains(&tab.id));
-        tab.map(|tab| tab.id)
-    }
-
-    /// Show whatever the demo script has reached.
-    #[cfg(feature = "capture")]
-    fn play_demo(&mut self) {
-        use crate::demo::{Cue, TAB_GONE};
-        let now = Instant::now();
-        let working = self.ui.state.active_task().is_some();
-        if working && self.demo.tab().is_some() && self.demo.tab() != self.demo_tab() {
-            // Closed, taken to another address, or no longer shared.
-            self.demo.stop();
-            let result = TAB_GONE.to_string();
-            self.ui.agent_event(AgentEvent::Finished { result }, now);
-            self.refresh();
-            return;
-        }
-        let cues = self.demo.poll(now);
-        if !cues.is_empty() {
-            for cue in cues {
-                match cue {
-                    Cue::Agent(event) => self.ui.agent_event(event, now),
-                    Cue::Page(change) => {
-                        if let Some(page) = &mut self.backend.model.expenses {
-                            change.apply(page);
-                        }
-                    }
-                }
-            }
-            self.refresh();
-        }
     }
 
     #[cfg(not(feature = "capture"))]
@@ -732,12 +565,17 @@ impl App {
         self.page_is_live() && self.ui.leaves_keyboard_to_page()
     }
 
-    /// Pass on what the person does to the page. Bolt's agents let go of it first.
-    #[cfg(feature = "servo-backend")]
-    fn act_on_page(&mut self, event: blitz_runtime::blitz_engine::servo::InputEvent) {
+    /// The person is about to do something to the page. Bolt's agents let go of it first.
+    fn take_over_page(&mut self) {
         if let Some(tab) = self.backend.model.active_tab {
             self.bolt().person_acts(tab);
         }
+    }
+
+    /// Pass on what the person does to the page.
+    #[cfg(feature = "servo-backend")]
+    fn act_on_page(&mut self, event: blitz_runtime::blitz_engine::servo::InputEvent) {
+        self.take_over_page();
         self.backend.send_page_input(event);
     }
 
@@ -792,11 +630,13 @@ impl App {
                 self.ui
                     .pointer_down(1, self.modifiers.shift_key(), &self.backend.model, now);
             self.page_drag = button == MouseButton::Left;
+            // Getting the focus can already set something off in the page.
+            self.take_over_page();
             self.backend.set_page_focused(true);
             #[cfg(feature = "servo-backend")]
             {
                 let ev = input::mouse_button(button, ElementState::Pressed, px, py);
-                self.act_on_page(ev);
+                self.backend.send_page_input(ev);
                 self.sync_engine();
             }
             #[cfg(not(feature = "servo-backend"))]
@@ -1091,6 +931,85 @@ const fn physical_letter(key: PhysicalKey) -> Option<char> {
     })
 }
 
+impl Host for App {
+    fn bolt(&mut self) -> Bolt<'_> {
+        Bolt {
+            backend: &mut self.backend,
+            ui: &mut self.ui,
+            assistant: &mut self.assistant,
+            runner: &mut self.runner,
+            dialogs: &mut self.dialogs,
+            #[cfg(feature = "capture")]
+            demo: &mut self.demo,
+            stale: &mut self.stale,
+            now: Instant::now(),
+        }
+    }
+
+    fn show_page(&mut self, sync: &EngineSync) {
+        if sync.cursor.is_some() {
+            self.update_cursor();
+        }
+        if sync.frame_ready
+            && let Some(shell) = &self.shell
+        {
+            shell.window.request_redraw();
+        }
+    }
+
+    /// Lay out again, tell the engine and screen readers what moved, and schedule a repaint.
+    fn refresh(&mut self) {
+        self.stale = false;
+        let scale = self.scale();
+        let Some(shell) = self.shell.as_mut() else {
+            return;
+        };
+        let size = shell.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        self.bolt().choose_dialog();
+        let model = &self.backend.model;
+        let (width, height) = (size.width as f32 / scale, size.height as f32 / scale);
+        let had_dialog = self.ui.scene().dialog.is_some();
+        self.ui.layout(width, height, model);
+        let dialog_changed = self.ui.scene().dialog.is_some() != had_dialog;
+        if self.bolt().settle_dropdown() || dialog_changed {
+            self.backend.set_page_focused(self.page_owns_keyboard());
+        }
+        let Some(shell) = self.shell.as_mut() else {
+            return;
+        };
+        let model = &self.backend.model;
+
+        let ui = &self.ui;
+        shell
+            .access
+            .update_if_active(|| access_tree(ui, model, f64::from(scale)));
+        let ime_allowed = self.ui.focused() != Some(Target::ConnectKey);
+        if self.ime_allowed != ime_allowed {
+            self.ime_allowed = ime_allowed;
+            shell.window.set_ime_allowed(ime_allowed);
+        }
+        shell.window.request_redraw();
+
+        let page = self.ui.scene().page;
+        let physical = |value: f32| (value * scale).round() as u32;
+        let viewport = ViewportRect {
+            x: physical(page.x),
+            y: physical(page.y),
+            width: physical(page.w),
+            height: physical(page.h),
+        };
+        if self.viewport != Some(viewport) {
+            self.viewport = Some(viewport);
+            self.backend
+                .dispatch(BrowserCommand::ResizeViewport(viewport));
+        }
+        self.update_cursor();
+    }
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
@@ -1353,20 +1272,10 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        #[cfg(feature = "capture")]
-        self.play_demo();
-        self.catch_up();
+        self.pass();
         let mut wake = self.next_minute;
-        let bolt = self.runner.next_wake();
-        for at in [self.backend.wakes_at(), bolt].into_iter().flatten() {
+        if let Some(at) = self.bolt().wakes_at() {
             wake = wake.min(at);
-        }
-        if self.backend.needs_sync() {
-            wake = Instant::now();
-        }
-        #[cfg(feature = "capture")]
-        if let Some(cue) = self.demo.next() {
-            wake = wake.min(cue);
         }
         if self.visible
             && let Some(frame) = self.ui.next_frame(self.last_frame)

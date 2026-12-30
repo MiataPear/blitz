@@ -1489,6 +1489,35 @@ fn saved(text: &str) -> Vec<Message> {
 }
 
 #[test]
+fn an_answer_that_says_what_a_task_did_cant_be_replaced() {
+    let mut app = with_chats(1);
+    let message = |from_user, is_final| Message {
+        from_user,
+        text: "Buy a lamp".to_string(),
+        show_actions: !from_user,
+        is_final,
+        ..Message::default()
+    };
+    for is_final in [false, true] {
+        let messages = vec![message(true, false), message(false, is_final)];
+        app.ui.open_chat(messages.clone());
+        app.layout();
+        assert!(app.ui.scene().region(Target::AiCopy(1)).is_some());
+        let offered = app.ui.scene().region(Target::AiRetry(1)).is_some();
+        assert_eq!(offered, !is_final);
+        let nodes = format!("{:?}", access_tree(&app.ui, &app.model, 1.0));
+        assert_eq!(nodes.contains("Try again"), !is_final);
+        if is_final {
+            // Not by a press that comes late either.
+            let commands = app.ui.activate(Target::AiRetry(1), &app.model, app.now);
+            assert_eq!(commands, Vec::new());
+            assert_eq!(app.ui.state.conversation, messages);
+            assert_eq!(app.ui.state.ai_status, AiStatus::Idle);
+        }
+    }
+}
+
+#[test]
 fn saved_chats_open_from_the_header() {
     let app = with_chats(0);
     assert!(app.ui.scene().region(Target::AiChats).is_none());

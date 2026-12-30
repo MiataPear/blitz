@@ -13,6 +13,8 @@ const KEY_NOT_DELETED: &str = "Your old key couldn’t be deleted from this PC. 
 const CHAT_NOT_SAVED: &str = "This chat couldn’t be saved. It is gone once you leave it.";
 const CHAT_NOT_OPENED: &str = "That chat couldn’t be opened.";
 const MODEL_CHANGED: &str = "This task stopped, because the model was changed.";
+/// True whether or not it then connects.
+const CONNECTING: &str = "This task stopped, because you pressed Connect.";
 const CHAT_NOT_DELETED: &str = "That chat couldn’t be deleted. Try again.";
 
 impl Bolt<'_> {
@@ -36,7 +38,8 @@ impl Bolt<'_> {
     pub(super) fn chat_command(&mut self, command: ChatCommand) {
         // A task belongs to its message and its model, so it ends before either changes.
         match &command {
-            ChatCommand::Connect(_) | ChatCommand::UseModel(_) => self.stop_task(MODEL_CHANGED),
+            ChatCommand::Connect(_) => self.stop_task(CONNECTING),
+            ChatCommand::UseModel(_) => self.stop_task(MODEL_CHANGED),
             ChatCommand::Ask { .. } | ChatCommand::Retry | ChatCommand::Stop => self.stop_task(""),
             ChatCommand::Delete(id) if self.backend.model.chat == Some(*id) => self.stop_task(""),
             // Putting the chat away does it, and the others change nothing about it.
@@ -75,8 +78,8 @@ impl Bolt<'_> {
             }
             ChatCommand::Retry => {
                 self.runner.answer_wanted_again();
+                // Not saved before there is another answer: what a task did would be missing.
                 bolt.retry();
-                self.save_chat(true);
             }
             ChatCommand::Stop => {
                 bolt.stop();
@@ -124,6 +127,7 @@ impl Bolt<'_> {
             from_user: turn.from_user,
             text: turn.text.trim_end().to_string(),
             show_actions: !turn.from_user,
+            is_final: turn.has_record,
             ..Message::default()
         });
         self.ui.open_chat(messages.collect());

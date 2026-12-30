@@ -990,6 +990,34 @@ fn closing_words_that_fail_keep_the_record_and_are_asked_for_again() {
 }
 
 #[test]
+fn a_reopened_chat_never_drops_what_was_done() {
+    let server = Server::start();
+    let mut bolt = called(&server);
+    bolt.assistant.answer_call("2 kg", "✓ Weighed it");
+    server.next().reply("It weighs 2 kg.");
+    assert_eq!(bolt.event(), text("It weighs 2 kg."));
+    assert_eq!(bolt.event(), Event::Finished);
+    let saved = bolt.assistant.turns().to_vec();
+    assert_eq!([saved[0].has_record, saved[1].has_record], [false, true]);
+
+    bolt.assistant.open(saved.clone());
+    bolt.assistant.retry();
+    assert!(server.quiet());
+    assert_eq!(bolt.assistant.turns(), saved);
+
+    // The model gets it with a new message, whose answer can be replaced.
+    bolt.assistant.ask("Was that all?", &[]);
+    let mut request = server.next();
+    assert!(request.messages()[2].1.contains("✓ Weighed it"));
+    request.reply("Yes.");
+    assert_eq!(bolt.event(), text("Yes."));
+    assert_eq!(bolt.event(), Event::Finished);
+    bolt.assistant.retry();
+    assert_eq!(server.next().messages().len(), 4);
+    assert_eq!(bolt.assistant.turns().len(), 3);
+}
+
+#[test]
 fn asking_for_other_closing_words_never_forgets_what_was_done() {
     let server = Server::start();
     let sent = after_call("On it.", "s", r#"{"job":1}"#, "2 kg");

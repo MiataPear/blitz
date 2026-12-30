@@ -68,6 +68,8 @@ pub struct ChatMessage {
     pub tabs: String,
     /// A question that was stopped before any answer came.
     pub stopped: bool,
+    /// A reply that also says what a task did.
+    pub has_record: bool,
 }
 
 /// Persistent storage handle backed by SQLite via `rusqlite`.
@@ -159,6 +161,7 @@ impl Storage {
                 text      TEXT NOT NULL,
                 tabs      TEXT NOT NULL DEFAULT '',
                 stopped   INTEGER NOT NULL DEFAULT 0,
+                has_record INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (chat_id, position)
             ) WITHOUT ROWID;
             ",
@@ -173,6 +176,7 @@ impl Storage {
             "history_index",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        self.ensure_column("chat_messages", "has_record", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(())
     }
 
@@ -417,15 +421,17 @@ impl Storage {
         tx.execute("DELETE FROM chat_messages WHERE chat_id = ?1", params![id])?;
         for (message, position) in messages.iter().zip(0_i64..) {
             tx.execute(
-                "INSERT INTO chat_messages (chat_id, position, from_user, text, tabs, stopped)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO chat_messages (chat_id, position, from_user, text, tabs, stopped,
+                                            has_record)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     id,
                     position,
                     message.from_user,
                     message.text,
                     message.tabs,
-                    message.stopped
+                    message.stopped,
+                    message.has_record
                 ],
             )?;
         }
@@ -468,7 +474,8 @@ impl Storage {
     /// A chat's messages, oldest first.
     pub fn load_chat(&self, id: i64) -> Result<Vec<ChatMessage>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT from_user, text, tabs, stopped FROM chat_messages WHERE chat_id = ?1 ORDER BY position",
+            "SELECT from_user, text, tabs, stopped, has_record
+             FROM chat_messages WHERE chat_id = ?1 ORDER BY position",
         )?;
         let rows = stmt.query_map(params![id], |row| {
             Ok(ChatMessage {
@@ -476,6 +483,7 @@ impl Storage {
                 text: row.get(1)?,
                 tabs: row.get(2)?,
                 stopped: row.get(3)?,
+                has_record: row.get(4)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -561,6 +569,7 @@ mod tests {
             text: text.to_string(),
             tabs: String::new(),
             stopped: false,
+            has_record: !from_user,
         };
         let first = storage.create_chat("Why is the", 10).expect("create");
         let second = storage.create_chat("Hello", 20).expect("create");
@@ -583,6 +592,45 @@ mod tests {
         storage.delete_chat(first).expect("delete");
         assert_eq!(storage.list_chats().expect("list").len(), 1);
         assert!(storage.load_chat(first).expect("load").is_empty());
+    }
+
+    #[test]
+    fn a_chat_saved_before_there_were_records_still_opens() {
+        let conn = Connection::open_in_memory().expect("open raw db");
+        conn.execute_batch(
+            "
+            CREATE TABLE chats (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                title      TEXT NOT NULL,
+                named      INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE chat_messages (
+                chat_id   INTEGER NOT NULL REFERENCES chats (id) ON DELETE CASCADE,
+                position  INTEGER NOT NULL,
+                from_user INTEGER NOT NULL,
+                text      TEXT NOT NULL,
+                tabs      TEXT NOT NULL DEFAULT '',
+                stopped   INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, position)
+            ) WITHOUT ROWID;
+            INSERT INTO chats (title, updated_at) VALUES ('Sky', 1);
+            INSERT INTO chat_messages (chat_id, position, from_user, text)
+            VALUES (1, 0, 1, 'Why?'), (1, 1, 0, 'Because.');
+            ",
+        )
+        .expect("seed older schema");
+
+        let mut storage = Storage::initialize(conn).expect("migrate older db");
+        let mut messages = storage.load_chat(1).expect("load");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            (messages[1].text.as_str(), messages[1].has_record),
+            ("Because.", false)
+        );
+        messages[1].has_record = true;
+        storage.save_chat(1, &messages, None).expect("save");
+        assert_eq!(storage.load_chat(1).expect("load"), messages);
     }
 
     #[test]

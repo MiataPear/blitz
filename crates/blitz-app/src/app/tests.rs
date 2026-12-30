@@ -10,20 +10,23 @@ use std::time::{Duration, Instant};
 
 use blitz_agent::{Browse, Input, Output, Shown};
 use blitz_assistant::{Assistant, KeyStore, News, Secret, StoreFailed};
-use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_config::BlitzConfig;
-use blitz_runtime::blitz_core::TabId;
 use blitz_runtime::blitz_core::page::{
-    HeldId, HeldWhat, Item, ItemKind, ItemRef, PageAnswer, PageNews, PageReading, PageRect,
-    PageRequest, RequestId, Seen, Submits,
+    ControlId, DialogKind, HeldId, HeldWhat, Item, ItemKind, ItemRef, PageAnswer, PageNews,
+    PageReading, PageRect, PageRequest, RequestId, Seen, Submits,
 };
+use blitz_runtime::blitz_core::{AddressState, TabId};
 use blitz_runtime::blitz_engine::{EngineEvent, MockCall};
+use blitz_runtime::{BrowserCommand, EngineSync};
+use blitz_ui::geometry::Rect;
 use blitz_ui::{
-    AiNotice, ChatCommand, ConnectRequest, PageDialog, Target, Task, TaskStatus, Ui, UiCommand,
+    AiNotice, ChatCommand, ConnectRequest, ConnectStatus, PageCommand, PageDialog, PageDropdown,
+    Target, Task, TaskStatus, Ui, UiCommand,
 };
 use serde_json::{Value, json};
 
 use super::agents::{Bolt, Runner, Step};
+use super::pass::Host;
 use crate::backend::{Backend, in_memory};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -56,6 +59,8 @@ pub(super) struct Rig {
     assistant: Assistant,
     runner: Runner,
     dialogs: Vec<PageDialog>,
+    #[cfg(feature = "capture")]
+    demo: crate::demo::Demo,
     stale: bool,
     news: Receiver<News>,
     /// How far the clock is ahead, so that nothing has to be waited for.
@@ -74,6 +79,8 @@ impl Rig {
             assistant,
             runner: Runner::default(),
             dialogs: Vec::new(),
+            #[cfg(feature = "capture")]
+            demo: crate::demo::Demo::default(),
             stale: false,
             news,
             ahead: Duration::ZERO,
@@ -87,18 +94,6 @@ impl Rig {
         rig
     }
 
-    pub fn bolt(&mut self) -> Bolt<'_> {
-        Bolt {
-            backend: &mut self.backend,
-            ui: &mut self.ui,
-            assistant: &mut self.assistant,
-            runner: &mut self.runner,
-            dialogs: &mut self.dialogs,
-            stale: &mut self.stale,
-            now: Instant::now() + self.ahead,
-        }
-    }
-
     fn layout(&mut self) {
         self.bolt().choose_dialog();
         self.ui.layout(1440.0, 900.0, &self.backend.model);
@@ -110,9 +105,8 @@ impl Rig {
         while let Ok(news) = self.news.try_recv() {
             self.bolt().chat_news(news);
         }
-        let mut sync = self.backend.spin_and_sync();
-        self.bolt().take_in(&mut sync);
-        self.bolt().catch_up();
+        self.sync_engine();
+        self.pass();
         self.layout();
     }
 
@@ -210,6 +204,29 @@ impl Rig {
     }
 }
 
+impl Host for Rig {
+    fn bolt(&mut self) -> Bolt<'_> {
+        Bolt {
+            backend: &mut self.backend,
+            ui: &mut self.ui,
+            assistant: &mut self.assistant,
+            runner: &mut self.runner,
+            dialogs: &mut self.dialogs,
+            #[cfg(feature = "capture")]
+            demo: &mut self.demo,
+            stale: &mut self.stale,
+            now: Instant::now() + self.ahead,
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.stale = false;
+        self.layout();
+    }
+
+    fn show_page(&mut self, _: &EngineSync) {}
+}
+
 /// For real pages.
 #[cfg(feature = "servo-backend")]
 impl Rig {
@@ -290,14 +307,13 @@ impl Asked {
         self.send(&json!({ "tool_calls": [{ "index": 0, "id": "c", "function": function }] }));
     }
 
-    fn refuse(mut self, why: &str) {
+    fn refuse(self, why: &str) {
+        self.fail("400 Bad Request", why);
+    }
+
+    fn fail(mut self, status: &str, why: &str) {
         let body = json!({ "error": { "message": why } }).to_string();
-        respond(
-            &mut self.stream,
-            "400 Bad Request",
-            "application/json",
-            &body,
-        );
+        respond(&mut self.stream, status, "application/json", &body);
     }
 
     /// The last thing that it was told.
@@ -1215,4 +1231,439 @@ fn the_app_wakes_for_what_pages_owe_an_answer_to() {
     backend.spin_and_sync();
     backend.set_guarded(tab, false);
     assert!(backend.needs_sync());
+}
+
+// --- What a chat keeps ---------------------------------------------------------------------------
+
+impl Play {
+    /// Leave the chat and open it again, as after a restart.
+    fn reopen(&mut self) {
+        let chat = self.rig.backend.model.chat.expect("a saved chat");
+        self.rig.run(UiCommand::Chat(ChatCommand::New));
+        self.rig.run(UiCommand::Chat(ChatCommand::Open(chat)));
+        self.rig.layout();
+        assert!(!self.rig.ui.state.conversation.is_empty());
+    }
+
+    fn close_with(&mut self, words: &str) {
+        self.next().say(words);
+        self.until("the closing words", |play| play.rig.kept().contains(words));
+    }
+
+    /// What the last reply offers.
+    fn offers_retry(&self) -> bool {
+        let last = self.rig.ui.state.conversation.len() - 1;
+        let scene = self.rig.ui.scene();
+        scene.region(Target::AiRetry(last)).is_some()
+    }
+
+    /// Try again in every way there is.
+    fn retry_everywhere(&mut self) {
+        let last = self.rig.ui.state.conversation.len() - 1;
+        self.rig.press(Target::AiRetry(last));
+        self.rig.press(Target::AiRetry(0));
+        self.rig.ui.state.ai_notices.push(AiNotice::Failed {
+            title: String::new(),
+            detail: String::new(),
+            needs_edit: false,
+        });
+        self.rig.press(Target::AiNoticeAction(0, 0));
+        self.rig.ui.state.ai_notices.clear();
+        self.rig.run(UiCommand::Chat(ChatCommand::Retry));
+    }
+}
+
+#[test]
+fn a_reopened_chat_keeps_the_record_of_its_task() {
+    for stops in [false, true] {
+        let mut play = Play::working();
+        if stops {
+            play.waiting.clear();
+            play.rig.press(Target::AiStop);
+        } else {
+            play.finish();
+            play.close_with("There you go.");
+        }
+        play.reopen();
+        let shown = play.rig.ui.state.conversation.clone();
+        play.retry_everywhere();
+        assert!(play.next_is_none(), "the model was asked again");
+        assert!(
+            play.rig.kept().contains("Look around"),
+            "{}",
+            play.rig.kept()
+        );
+        assert_eq!(play.rig.ui.state.conversation, shown);
+        assert!(!play.rig.ui.state.ai_status.is_answering());
+        assert!(!play.offers_retry());
+
+        // On the disk too, and the model gets it with the next message.
+        play.reopen();
+        play.rig.say("Was that done?");
+        let asked = play.next();
+        let sent = asked.body["messages"].to_string();
+        assert!(sent.contains("Look around"), "{sent}");
+        asked.say("Yes, it was.");
+        play.until("the answer", |play| {
+            play.rig.kept().contains("Yes, it was.")
+        });
+        play.reopen();
+        assert!(play.rig.kept().contains("Look around"));
+        assert!(play.offers_retry(), "this answer has no record");
+    }
+}
+
+#[test]
+fn trying_again_keeps_the_saved_record_until_there_is_a_new_answer() {
+    let mut play = Play::working();
+    play.finish();
+    play.close_with("There you go.");
+    let last = play.rig.ui.state.conversation.len() - 1;
+    play.rig.press(Target::AiRetry(last));
+    play.until_asked();
+    // Blitz could crash here.
+    let chat = play.rig.backend.model.chat.expect("a saved chat");
+    let saved = format!("{:?}", play.rig.backend.open_chat(chat));
+    assert!(saved.contains("Look around"), "{saved}");
+}
+
+#[test]
+fn the_last_message_of_a_reopened_chat_starts_no_task() {
+    let mut play = Play::new();
+    play.rig.say("Look at the shop");
+    play.close_with("What for?");
+    play.reopen();
+    assert!(play.offers_retry());
+    let last = play.rig.ui.state.conversation.len() - 1;
+    play.rig.press(Target::AiRetry(last));
+    play.plan();
+    let again = play.next();
+    assert!(!again.is_agent());
+    assert!(again.last().contains("new message"), "{}", again.last());
+    assert_eq!(play.rig.runner.count(), 0);
+}
+
+// --- What a task gets to know --------------------------------------------------------------------
+
+#[test]
+fn a_task_gets_only_what_the_person_typed_as_their_request() {
+    let mut play = Play::new();
+    let open = BrowserCommand::OpenTab {
+        url: "https://news.example/".to_string(),
+        title: None,
+        activate: false,
+    };
+    play.rig.run(UiCommand::Browser(open));
+    let typed = "Compare with https://typed.example/";
+    play.rig.say(typed);
+    play.plan();
+    let agent = play.next();
+    assert!(agent.is_agent());
+    let messages = agent.body["messages"].as_array().expect("messages");
+    let job = messages[1]["content"].as_str().expect("text");
+    let request = format!("The user's request:\n{typed}\n\nYour job:");
+    assert!(job.starts_with(&request), "{job}");
+    // What they typed counts as a yes to going there. Nothing else does.
+    agent.call(
+        "open_address",
+        &json!({ "address": "https://typed.example/" }),
+    );
+    let went = |call: &MockCall| matches!(call, MockCall::Navigate(..));
+    play.until("the way there", |play| play.engine.iter().any(went));
+    assert_eq!(play.rig.card(), None);
+    play.reply(
+        "open_address",
+        &json!({ "address": "https://news.example/" }),
+    );
+    play.until_card();
+}
+
+#[test]
+fn a_task_hears_when_an_address_is_in_doubt() {
+    let mut play = Play::working();
+    let doubt = EngineEvent::AddressInDoubt {
+        tab_id: play.tab,
+        claimed: "https://bank.example/".to_string(),
+        replace_current: true,
+    };
+    play.rig.backend.mock().report([doubt]);
+    play.turn();
+    let mut log = play.rig.runner.log.iter().rev();
+    let told = log.find_map(|(_, step)| match step {
+        Step::Told(Input::Tabs { tabs, .. }) => Some(tabs[0].address),
+        _ => None,
+    });
+    assert_eq!(told, Some(AddressState::Doubtful));
+}
+
+#[test]
+fn a_task_that_nobody_can_see_starts_paused() {
+    let mut play = Play::new();
+    play.rig.say("Look at the shop");
+    play.until_asked();
+    play.rig.ui.state.connect.editing = true;
+    play.plan();
+    play.until("the task", |play| !play.rig.ui.state.tasks.is_empty());
+    assert_eq!(play.status(), TaskStatus::Paused);
+    assert!(play.rig.was_told(1, |input| *input == Input::Pause));
+}
+
+#[test]
+fn what_pops_up_after_an_agents_click_goes_to_its_task() {
+    let mut play = Play::working();
+    play.answers_acts = false;
+    play.click(1);
+    play.until("the click", |play| play.acts() == 1);
+    play.report(PageNews::Dialog {
+        tab: play.tab,
+        id: ControlId(3),
+        site: "shop.example".to_string(),
+        kind: DialogKind::Confirm,
+        message: "Really?".to_string(),
+    });
+    play.report(PageNews::Dropdown {
+        tab: play.tab,
+        id: ControlId(4),
+        at: PLACE,
+        choices: Vec::new(),
+        chosen: Vec::new(),
+        several: false,
+    });
+    play.turn();
+    let is_dialog = |input: &Input| matches!(input, Input::Page(PageNews::Dialog { .. }));
+    let is_list = |input: &Input| matches!(input, Input::Page(PageNews::Dropdown { .. }));
+    assert!(play.rig.was_told(1, is_dialog) && play.rig.was_told(1, is_list));
+    assert!(play.rig.dialogs.is_empty() && play.rig.backend.model.dialog.is_none());
+}
+
+#[test]
+fn a_choice_in_a_pages_list_is_the_persons_act() {
+    let mut play = Play::working();
+    play.answers_acts = false;
+    play.click(1);
+    play.until("the click", |play| play.acts() == 1);
+    play.engine.clear();
+    let id = ControlId(4);
+    play.rig.backend.model.dropdown = Some(PageDropdown {
+        id,
+        at: Rect::new(0.0, 0.0, 10.0, 10.0),
+        choices: Vec::new(),
+        chosen: Vec::new(),
+        several: false,
+    });
+    let chosen = Some(vec![0]);
+    let choose = PageCommand::Choose {
+        id,
+        chosen: chosen.clone(),
+    };
+    play.rig.run(UiCommand::Page(choose));
+    let tab = play.tab;
+    assert!(
+        play.rig
+            .was_told(1, |input| *input == Input::PersonActed(tab))
+    );
+    play.turn();
+    let find = |what: MockCall| play.engine.iter().position(|call| *call == what);
+    let unguarded = find(MockCall::Guard(tab, false)).expect("let go");
+    let answered = find(MockCall::AnswerDropdown(id, chosen)).expect("an answer");
+    assert!(unguarded < answered, "{:?}", play.engine);
+}
+
+// --- When a task ends or waits -------------------------------------------------------------------
+
+#[test]
+fn connecting_or_deleting_the_chat_stops_the_task_first() {
+    let mut play = Play::working();
+    let nowhere = ConnectRequest {
+        address: "http://127.0.0.1:1/v1".to_string(),
+        model: "small".to_string(),
+        key: String::new(),
+        keep_key: false,
+    };
+    play.rig.run(UiCommand::Chat(ChatCommand::Connect(nowhere)));
+    assert!(play.rig.was_told(1, |input| *input == Input::Stop));
+    assert_eq!(play.status(), TaskStatus::Finished);
+    play.until("the failure", |play| {
+        matches!(play.rig.ui.state.connect.status, ConnectStatus::Failed(_))
+    });
+    let panel = play.rig.panel();
+    assert!(!panel.contains("was changed"), "nothing was: {panel}");
+    assert!(panel.contains("Connect"), "it says why: {panel}");
+
+    let mut play = Play::working();
+    let chat = play.rig.backend.model.chat.expect("a saved chat");
+    // Another chat has nothing to do with it.
+    play.rig.run(UiCommand::Chat(ChatCommand::Delete(chat + 1)));
+    assert!(!play.rig.was_told(1, |input| *input == Input::Stop));
+    play.rig.run(UiCommand::Chat(ChatCommand::Delete(chat)));
+    assert!(play.rig.was_told(1, |input| *input == Input::Stop));
+}
+
+#[test]
+fn only_a_failure_that_can_pass_is_tried_again_and_the_app_wakes_for_it() {
+    let mut play = Play::new();
+    play.start();
+    play.next()
+        .fail("503 Service Unavailable", "too much to do");
+    let failed = |input: &Input| matches!(input, Input::ReplyFailed { .. });
+    play.until("the failure", |play| play.rig.was_told(1, failed));
+    assert_eq!(play.status(), TaskStatus::Working);
+    let bolt = play.rig.bolt();
+    let wake = bolt.wakes_at().expect("a wake-up") - bolt.now;
+    assert!(wake > Duration::from_secs(3) && wake <= Duration::from_secs(5));
+    play.rig.later(Duration::from_secs(5));
+    play.until_asked();
+
+    play.next().fail("401 Unauthorized", "no such key");
+    play.until("the end", |play| play.rig.ui.state.active_task().is_none());
+
+    // At once, if there is no hope from the start.
+    let mut play = Play::new();
+    play.start();
+    play.next().fail("401 Unauthorized", "no such key");
+    play.until("the failure", |play| play.rig.was_told(1, failed));
+    assert_eq!(play.status(), TaskStatus::Finished);
+}
+
+// --- The order of what is told -------------------------------------------------------------------
+
+#[test]
+fn tasks_hear_of_the_tabs_before_a_failed_reply() {
+    for (status, why) in [
+        ("401 Unauthorized", "no such key"),
+        ("400 Bad Request", "this model does not support tools"),
+    ] {
+        let mut play = Play::new();
+        play.start();
+        play.rig.runner.log.clear();
+        play.next().fail(status, why);
+        // Nobody has told the task yet.
+        play.rig.backend.open_new_tab();
+        let new = play.rig.tab();
+        let failed = |input: &Input| matches!(input, Input::ReplyFailed { .. });
+        while !play.rig.was_told(1, failed) {
+            let news = play.rig.news.recv_timeout(PATIENCE).expect("news");
+            play.rig.bolt().chat_news(news);
+        }
+        let tabs = play.rig.place(
+            "tabs",
+            |step| matches!(step, Step::Told(Input::Tabs { active, .. }) if *active == Some(new)),
+        );
+        let failed = play.rig.place(
+            "failure",
+            |step| matches!(step, Step::Told(input) if failed(input)),
+        );
+        assert!(tabs < failed, "{why}");
+    }
+}
+
+#[test]
+fn a_window_that_opens_during_a_command_stays_behind() {
+    let mut play = Play::working();
+    let open = BrowserCommand::OpenTab {
+        url: "https://news.example/".to_string(),
+        title: None,
+        activate: false,
+    };
+    play.rig.run(UiCommand::Browser(open));
+    let tabs = &play.rig.backend.model.tabs;
+    let other = tabs.iter().map(|tab| tab.id).find(|id| *id != play.tab);
+    let other = other.expect("a tab");
+    play.click(1);
+    play.until("the click", |play| play.acts() == 1);
+    let pin = BrowserCommand::SetPinned {
+        tab_id: play.tab,
+        pinned: true,
+    };
+    // The person stays, or goes elsewhere in that moment.
+    for (command, showing) in [(pin, play.tab), (BrowserCommand::ActivateTab(other), other)] {
+        let tabs = play.rig.backend.model.tabs.len();
+        for _ in 0..2 {
+            let window = EngineEvent::WebViewOpened {
+                url: String::new(),
+                opener: Some(play.tab),
+            };
+            play.rig.backend.mock().report([window]);
+        }
+        play.rig.run(UiCommand::Browser(command));
+        assert_eq!(play.rig.backend.model.tabs.len(), tabs + 2);
+        play.turn();
+        assert_eq!(play.rig.tab(), showing);
+    }
+}
+
+// --- The demo ------------------------------------------------------------------------------------
+
+#[cfg(feature = "capture")]
+mod demo {
+    use blitz_ui::EXPENSES_URL;
+
+    use super::*;
+    use crate::capture::Capture;
+
+    /// `blitz --demo` up to its card.
+    fn at_the_card() -> (Rig, u64) {
+        let capture = Capture::from_args(&["--demo".to_string()]).expect("the demo");
+        let mut rig = Rig::new(capture.backend());
+        capture.stage(&mut rig.ui, &mut rig.backend);
+        let mut tabs = rig.backend.model.tabs.iter();
+        let tab = tabs.find(|tab| tab.url == EXPENSES_URL).expect("the page");
+        rig.press(Target::AiTabCheck(tab.id));
+        rig.press(Target::Send);
+        for _ in 0..100 {
+            if rig.card().is_some() {
+                break;
+            }
+            rig.later(Duration::from_millis(250));
+        }
+        // It stays for as long as it takes.
+        for _ in 0..5 {
+            rig.later(Duration::from_secs(1));
+            rig.bolt().tabs_changed();
+        }
+        assert_eq!(rig.task().status(), TaskStatus::NeedsApproval);
+        let (card, _) = rig.card().expect("the card");
+        assert!(!is_submitted(&rig));
+        (rig, card)
+    }
+
+    fn is_submitted(rig: &Rig) -> bool {
+        rig.backend
+            .model
+            .expenses
+            .as_ref()
+            .expect("a page")
+            .submitted
+    }
+
+    fn allow(rig: &mut Rig, card: u64) {
+        rig.press(Target::AiApprove(card));
+        for _ in 0..20 {
+            rig.later(Duration::from_millis(250));
+        }
+        assert_eq!(rig.task().status(), TaskStatus::Finished);
+        assert!(is_submitted(rig));
+    }
+
+    #[test]
+    fn the_demo_waits_at_its_card_and_goes_on_after_allow() {
+        let (mut rig, card) = at_the_card();
+        allow(&mut rig, card);
+    }
+
+    #[test]
+    fn the_demo_submits_nothing_after_not_yet() {
+        let (mut rig, card) = at_the_card();
+        rig.press(Target::AiDecline(card));
+        for _ in 0..20 {
+            rig.later(Duration::from_secs(1));
+        }
+        assert_eq!(rig.task().status(), TaskStatus::Paused);
+        assert!(!is_submitted(&rig));
+        // The question is still there once the person goes on.
+        rig.press(Target::AiPause);
+        rig.later(Duration::from_secs(1));
+        assert_eq!(rig.task().status(), TaskStatus::NeedsApproval);
+        allow(&mut rig, card);
+    }
 }

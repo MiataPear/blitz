@@ -691,7 +691,7 @@ impl AiPanel {
                 let copy_rect = Rect::new(area.x - 12.0, y, 84.0, 44.0);
                 layout.copy_rect = Some(copy_rect);
                 // Only the newest answer can be replaced.
-                if index + 1 == state.conversation.len() {
+                if index + 1 == state.conversation.len() && !message.is_final {
                     layout.retry_rect = Some(Rect::new(copy_rect.right(), y, 106.0, 44.0));
                 }
                 y += 52.0;
