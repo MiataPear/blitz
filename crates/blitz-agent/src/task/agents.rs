@@ -13,6 +13,7 @@ use super::{
     settles,
 };
 use crate::card::quoted;
+use crate::names::agent_names;
 use crate::rules::shown;
 use crate::talk::{Text, tab_line};
 use crate::tools::{Job, StepMark, Tool, definitions, parse};
@@ -199,7 +200,8 @@ impl Task {
         let Some(agent) = self.agents.get_mut(index) else {
             return;
         };
-        agent.running = Some((id, format!("{} {}", call.name, call.arguments.trim())));
+        let tool = parse(&call.name, &call.arguments);
+        agent.running = Some((id, attempt(&call.name, tool.as_ref().ok())));
         if WITHHELD.contains(&call.name.as_str()) {
             let text = format!(
                 "{} isn't available. Use only the tools you were given. If only the user can go \
@@ -208,7 +210,7 @@ impl Task {
             );
             return self.answer(index, Went::Failed, &Text::ours(text), None);
         }
-        let tool = match parse(&call.name, &call.arguments) {
+        let tool = match tool {
             Ok(tool) => tool,
             Err(why) => return self.answer(index, Went::Failed, &Text::ours(why), None),
         };
@@ -414,12 +416,7 @@ impl Task {
 /// The whole plan as the job of one agent.
 pub(super) fn one_job(agents: Vec<Job>, request: &str) -> Job {
     let name = agents.first().map_or("", |job| &job.name);
-    let name = shown(name, usize::MAX).chars().take(24).collect::<String>();
-    let name = if name.trim().is_empty() {
-        "Bolt".to_string()
-    } else {
-        name.trim_end().to_string()
-    };
+    let name = agent_names([name]).remove(0);
     let work = agents
         .into_iter()
         .take(3)
@@ -432,6 +429,29 @@ pub(super) fn one_job(agents: Vec<Job>, request: &str) -> Job {
         work
     };
     Job { name, work }
+}
+
+/// What a call tries to do, which is the same in other words: the same tool on the same items, or
+/// else with the same arguments.
+fn attempt(name: &str, tool: Option<&Tool>) -> String {
+    let item = match tool {
+        None => return name.to_string(),
+        Some(Tool::FillForm(entries)) => {
+            let items: Vec<u32> = entries.iter().map(|entry| entry.item).collect();
+            return format!("{name} {items:?}");
+        }
+        Some(
+            Tool::Click { item, .. }
+            | Tool::Type { item, .. }
+            | Tool::Choose { item, .. }
+            | Tool::PressKey { item, .. }
+            | Tool::Scroll {
+                item: Some(item), ..
+            },
+        ) => item,
+        Some(tool) => return format!("{tool:?}"),
+    };
+    format!("{name} {item}")
 }
 
 /// The definitions of the tools that agents are given.

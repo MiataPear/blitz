@@ -6,20 +6,28 @@
 use blitz_core::page::{HeldWhat, Item, ItemKind, PageAction, PageKey, Seen, Submits};
 
 use crate::rules::{Reason, shown};
-use crate::task::Shown;
-use crate::words::is_nameless;
+use crate::sites::Site;
+use crate::words::{is_consequential, is_nameless};
 
 const MAX_NAME: usize = 80;
 const MAX_VALUE: usize = 200;
 const MAX_ADDRESS: usize = 200;
 const MAX_FIELDS: usize = 12;
 
-fn card(title: String, detail: &[String]) -> Shown {
-    Shown::Approval {
-        title,
-        detail: detail.join("\n"),
-        confirm: "Allow".to_string(),
-    }
+/// The most that is shown of the part of a long name that a card asks about.
+const MAX_PART: usize = 100;
+
+/// What a card says. What comes from a page or a model is in quotation marks, except addresses and
+/// the names of agents and sites.
+#[derive(Debug)]
+pub(crate) struct Words {
+    pub title: String,
+    pub detail: String,
+}
+
+fn card(title: String, detail: &[String]) -> Words {
+    let detail = detail.join("\n");
+    Words { title, detail }
 }
 
 /// A page's or model's words in quotation marks, which they can't close themselves.
@@ -95,7 +103,7 @@ pub(crate) fn act(
     reason: &Reason,
     site: &str,
     again: bool,
-) -> Shown {
+) -> Words {
     let item = &seen.item;
     let (deed, _) = deed(item, action);
     let mut detail = Vec::new();
@@ -112,6 +120,13 @@ pub(crate) fn act(
         Reason::SendsMessage => detail.push("This can send what is written there.".to_string()),
         Reason::AgentSaid => {
             detail.push(format!("{agent} says that this has consequences."));
+        }
+        Reason::Words(_) => {
+            let part = match action {
+                PageAction::Choose(option) => asked_part(option, MAX_VALUE),
+                _ => asked_part(&item.name, MAX_NAME),
+            };
+            detail.extend(part.map(|part| format!("It also says: {}", quoted(&part, MAX_PART))));
         }
         _ => {}
     }
@@ -135,9 +150,12 @@ pub(crate) fn act(
     let filled = seen.form.iter().filter(|(_, value)| !value.is_empty());
     let more = filled.clone().count().saturating_sub(MAX_FIELDS);
     for (name, value) in filled.take(MAX_FIELDS) {
-        let name = shown(name, MAX_NAME);
-        let name = if name.is_empty() { "No name" } else { &name };
-        detail.push(format!("{name}: {}", shown(value, MAX_VALUE)));
+        let name = if shown(name, MAX_NAME).is_empty() {
+            "A field without a name".to_string()
+        } else {
+            quoted(name, MAX_NAME)
+        };
+        detail.push(format!("{name}: {}", quoted(value, MAX_VALUE)));
     }
     if more > 0 {
         detail.push(format!("And {more} more."));
@@ -145,12 +163,54 @@ pub(crate) fn act(
     card(format!("Let {agent} {deed} on {site}?"), &detail)
 }
 
+/// The part of a name that says what the card asks about, if it is cut off after `most`.
+fn asked_part(name: &str, most: usize) -> Option<String> {
+    let name: Vec<char> = shown(name, usize::MAX).chars().collect();
+    if name.len() <= most {
+        return None;
+    }
+    // Without the halves of words at its ends: "payroll" isn't "pay".
+    let part = |start: usize, end: usize| -> String {
+        let end = end.min(name.len());
+        let mut part = &name[start..end];
+        if start > 0
+            && name[start - 1] != ' '
+            && let Some(space) = part.iter().position(|c| *c == ' ')
+        {
+            part = &part[space..];
+        }
+        if end < name.len()
+            && name[end] != ' '
+            && let Some(space) = part.iter().rposition(|c| *c == ' ')
+        {
+            part = &part[..space];
+        }
+        part.iter().collect()
+    };
+    if is_consequential(&part(0, most)) {
+        return None;
+    }
+    (0..name.len())
+        .step_by(MAX_PART / 2)
+        .map(|start| part(start, start + MAX_PART))
+        .find(|part| is_consequential(part))
+        .or_else(|| Some(part(name.len().saturating_sub(MAX_PART), name.len())))
+}
+
+/// Ask about using the page that is in place, whose site is new to the task.
+pub(crate) fn site(agent: &str, site: &Site) -> Words {
+    card(
+        format!("Let {agent} use this page on {site}?"),
+        &["It can then click and type on this site.".to_string()],
+    )
+}
+
 fn whole_address(url: &str) -> String {
     format!("Address: {}", shown(url, MAX_ADDRESS))
 }
 
 /// Ask about going to an address.
-pub(crate) fn go(agent: &str, url: &str, reason: &Reason) -> Shown {
+pub(crate) fn go(agent: &str, url: &str, reason: &Reason) -> Words {
     let to = match reason {
         Reason::NewSite(site) => site.to_string(),
         _ => "another page".to_string(),
@@ -165,7 +225,7 @@ pub(crate) fn load(
     reason: &Reason,
     target: Option<&str>,
     site: &str,
-) -> Shown {
+) -> Words {
     let (HeldWhat::Page { url } | HeldWhat::Submission { url }) = what;
     let is_form = matches!(what, HeldWhat::Submission { .. });
     let mut detail = vec![if is_form {
@@ -192,7 +252,7 @@ pub(crate) fn load(
 }
 
 /// Ask what to answer to a page's "Are you sure?". `words` have been through [`shown`].
-pub(crate) fn dialog(agent: &str, site: &str, words: &str) -> Shown {
+pub(crate) fn dialog(agent: &str, site: &str, words: &str) -> Words {
     let site = shown(site, MAX_NAME);
     let title = if site.is_empty() {
         format!("Let {agent} answer OK to this page?")
@@ -207,7 +267,7 @@ pub(crate) fn dialog(agent: &str, site: &str, words: &str) -> Shown {
     card(title, &[words])
 }
 
-pub(crate) fn more_replies(agent: &str, used: usize) -> Shown {
+pub(crate) fn more_replies(agent: &str, used: usize) -> Words {
     card(
         format!("Let {agent} keep going?"),
         &[format!("It has used {used} replies of your model.")],

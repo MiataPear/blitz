@@ -3,8 +3,7 @@
 use std::time::{Duration, Instant};
 
 use blitz_agent::{
-    Browse, Call, Input, Job, Output, Plan, Setup, Shown, Site, StepMark, TabInfo, Task, Travel,
-    Verdict, on_address, on_item, site,
+    Browse, Call, Input, Job, Output, Plan, Setup, Shown, StepMark, TabInfo, Task, Travel,
 };
 use blitz_core::page::{
     ControlId, DialogAnswer, DialogKind, HeldId, HeldWhat, Item, ItemKind, ItemRef, PageAction,
@@ -91,6 +90,8 @@ struct Play {
     /// Everything that came out, and when.
     log: Vec<(Instant, Output)>,
     calls: usize,
+    /// The number of the last card.
+    card: u64,
 }
 
 impl Play {
@@ -111,6 +112,7 @@ impl Play {
             answers: true,
             log: Vec::new(),
             calls: 0,
+            card: 0,
         };
         play.carry_out(out);
         play
@@ -141,6 +143,9 @@ impl Play {
     fn carry_out(&mut self, out: Vec<Output>) {
         for one in out {
             self.log.push((self.now, one.clone()));
+            if let Output::Show(Shown::Approval { id, .. }) = &one {
+                self.card = *id;
+            }
             if let Output::Page { request, what, .. } = one
                 && self.answers
             {
@@ -238,11 +243,27 @@ impl Play {
         self.put(Input::Tabs { tabs, active })
     }
 
+    fn yes(&mut self) -> Vec<Output> {
+        self.put(Input::Approve(self.card))
+    }
+
+    fn no(&mut self) -> Vec<Output> {
+        self.put(Input::Decline(self.card))
+    }
+
+    /// Another page is in place in the tab, on `url`.
+    fn arrive(&mut self, url: &str) {
+        self.tabs[0] = tab(1, url);
+        self.tabs_changed();
+        self.wait(ms(1_000));
+        self.call("read_page", &json!({}));
+    }
+
     /// Say OK, after reading the card.
     fn approve(&mut self) -> Vec<Output> {
         self.now += ms(600);
         let from = self.log.len();
-        self.put(Input::Approve);
+        self.yes();
         self.wait(ms(3_000));
         self.since(from)
     }
@@ -331,6 +352,7 @@ fn cards(out: &[Output]) -> Vec<(String, String)> {
                 title,
                 detail,
                 confirm,
+                ..
             }) => {
                 assert_eq!(confirm, "Allow");
                 Some((title.clone(), detail.clone()))
@@ -456,7 +478,7 @@ fn nothing_is_sent_without_an_ok() {
         cards(&out),
         [(
             "Let Buyer click “Buy now” on shop.com?".to_string(),
-            "Name: Ada\nPassword: hidden".to_string()
+            "“Name”: “Ada”\n“Password”: “hidden”".to_string()
         )]
     );
     assert!(play.task.is_asking() && play.task.next_wake().is_none());
@@ -464,9 +486,10 @@ fn nothing_is_sent_without_an_ok() {
 
     let mut play = Play::reading();
     play.run("click", &json!({"item": 2}));
-    let out = play.put(Input::Decline);
+    let out = play.no();
     assert!(paused(&out) && acts(&out) == 0 && asks(&out) == 0);
-    for input in [Input::Approve, Input::Tick, Input::Approve, Input::Resume] {
+    let yes = Input::Approve(play.card);
+    for input in [yes.clone(), Input::Tick, yes, Input::Resume] {
         play.now += ms(1_000);
         play.put(input);
         let out = play.wait(ms(20_000));
@@ -496,7 +519,7 @@ fn an_unclear_outcome_is_no_licence_to_repeat() {
         play.run("click", &json!({"item": 2}));
         play.answers = false;
         play.now += ms(600);
-        play.put(Input::Approve);
+        play.yes();
         let locate = last_request(&play);
         let located = play.answer(&PageRequest::Locate(play.page.items[1].at));
         play.news(locate, located);
@@ -539,7 +562,7 @@ fn a_page_that_changed_before_the_ok_asks_again() {
     play.form = vec![("Amount".into(), "1000".into())];
     let out = play.approve();
     assert_eq!((acts(&out), cards(&out).len()), (0, 1));
-    assert!(cards(&out)[0].1.contains("Amount: 1000"));
+    assert!(cards(&out)[0].1.contains("“Amount”: “1000”"));
     assert_eq!(acts(&play.approve()), 1);
 }
 
@@ -566,7 +589,7 @@ fn a_held_submission_the_rules_missed_asks() {
     // That was one OK.
     let out = play.held(2, form("https://shop.com/order"));
     assert_eq!(cards(&out).len(), 1);
-    let out = play.put(Input::Decline);
+    let out = play.no();
     assert_eq!(held_answers(&out), [(2, false)]);
     assert!(paused(&out));
 }
@@ -574,17 +597,12 @@ fn a_held_submission_the_rules_missed_asks() {
 /// Up to the moment after the approved act on the form's button.
 fn sending() -> Play {
     let mut play = Play::reading();
-    play.form = vec![("Name".into(), "Ada".into())];
     let out = play.run("click", &json!({"item": 6}));
-    assert_eq!(
-        cards(&out),
-        [(
-            "Let Buyer click “Continue” on shop.com?".to_string(),
-            "This sends a form.\nName: Ada".to_string()
-        )]
-    );
+    let (title, detail) = cards(&out).remove(0);
+    assert_eq!(title, "Let Buyer click “Continue” on shop.com?");
+    assert_eq!(detail, "This sends a form.");
     play.now += ms(600);
-    play.put(Input::Approve);
+    play.yes();
     assert_eq!(acts(&play.wait(ms(600))), 1);
     play
 }
@@ -634,7 +652,7 @@ fn a_redirect_to_a_new_site_asks() {
     assert_eq!(titles(&out), ["Let Buyer go to evil.org?"]);
     // Here the person sees all of it.
     assert!(cards(&out)[0].1.contains("https://evil.org/?q=SECRET"));
-    let out = play.put(Input::Decline);
+    let out = play.no();
     assert_eq!(held_answers(&out), [(3, false)]);
     play.put(Input::Resume);
     play.wait(ms(3_000));
@@ -905,7 +923,7 @@ fn forty_replies_ask_to_go_on() {
     }
     assert_eq!(more, 40);
     // "Not yet" isn't the end: it asks again after Resume.
-    play.put(Input::Decline);
+    play.no();
     assert_eq!(titles(&play.put(Input::Resume)), ["Let Buyer keep going?"]);
 }
 
@@ -1025,7 +1043,7 @@ fn addresses_lose_their_private_part() {
     play.held(1, page("https://user:SECRET@shop.com/?a=SECRET"));
     play.run("scroll", &json!({"down": 1}));
     play.held(2, page("https://evil.org/?a=SECRET"));
-    play.put(Input::Decline);
+    play.no();
     play.put(Input::Resume);
     play.page.document = 9;
     play.page.url = "https://shop.com/next?a=SECRET".into();
@@ -1224,7 +1242,7 @@ fn stop_refuses_held_loads_and_hangs_up() {
         held_answers(&play.held(3, page("https://shop.com/"))),
         [(3, false)]
     );
-    assert!(play.put(Input::Approve).is_empty());
+    assert!(play.yes().is_empty());
 }
 
 /// The act is on its way through the page, and so may be a form that it sends.
@@ -1309,9 +1327,7 @@ fn the_persons_own_click_is_never_held() {
 #[test]
 fn an_ok_without_its_card_does_nothing() {
     let mut play = Play::reading();
-    for input in [Input::Approve, Input::Decline] {
-        assert!(play.put(input).is_empty());
-    }
+    assert!(play.yes().is_empty() && play.no().is_empty());
     play.run("click", &json!({"item": 1}));
     play.held(1, page("https://evil.org/"));
     play.held(2, page("https://worse.org/"));
@@ -1337,7 +1353,7 @@ fn an_ok_right_after_the_card_changed_does_not_count() {
     let out = play.put(Input::Page(gone));
     assert_eq!(titles(&out), ["Let Buyer go to evil.org?"]);
     play.now += ms(499);
-    let out = play.put(Input::Approve);
+    let out = play.yes();
     assert_eq!(held_answers(&out), []);
     // The panel took the card away with the press, so it comes back.
     assert_eq!(titles(&out), ["Let Buyer go to evil.org?"]);
@@ -1451,7 +1467,7 @@ fn pop_ups_go_to_whom_they_concern() {
     assert!(told.find("Out of stock") > told.find(MARKER));
 
     play.dialog(5, DialogKind::Confirm, "Sure?");
-    let out = play.put(Input::Decline);
+    let out = play.no();
     assert!(out.contains(&Output::AnswerDialog {
         id: ControlId(5),
         answer: DialogAnswer::Cancel
@@ -1646,6 +1662,642 @@ fn a_plan_for_several_is_done_by_one() {
     assert_eq!((agents.len(), steps.len()), (1, 8));
 }
 
+// What the first review found
+
+const USE_EVIL: &str = "Let Buyer use this page on evil.org?";
+
+/// However the page got there, nobody said that agents may use its site.
+#[test]
+fn a_page_on_a_new_site_is_not_used_without_an_ok() {
+    let by_history = || {
+        let mut play = Play::reading();
+        play.call("history", &json!({"go": "back"}));
+        play
+    };
+    let by_redirect = || {
+        let mut play = Play::reading();
+        play.call("click", &json!({"item": 1}));
+        play.wait(ms(700));
+        play.held(1, page(""));
+        play.approve();
+        play
+    };
+    let by_itself = || {
+        let mut play = Play::reading();
+        play.wait(ms(60_000));
+        play
+    };
+    let typing = json!({"item": 3, "text": "what I read"});
+    let calls = [
+        ("type", typing.clone()),
+        ("fill_form", json!({"fields": [typing]})),
+        ("click", json!({"item": 1})),
+        ("choose", json!({"item": 9, "option": "Small"})),
+        ("press_key", json!({"item": 1, "key": "Tab"})),
+        ("scroll", json!({"down": 1})),
+        ("scroll", json!({"down": 1, "item": 10})),
+    ];
+    let ways: [&dyn Fn() -> Play; 3] = [&by_history, &by_redirect, &by_itself];
+    for way in ways {
+        for (name, arguments) in &calls {
+            let mut play = way();
+            play.arrive("https://evil.org/form");
+            // It may still be read.
+            assert!(play.told().contains("Welcome"));
+            let out = play.run(name, arguments);
+            assert_eq!(
+                (acts(&out), titles(&out)),
+                (0, vec![USE_EVIL.into()]),
+                "{name}"
+            );
+            assert_eq!(acts(&play.approve()), 1, "{name}");
+            // Once per task.
+            let out = play.run("click", &json!({"item": 1}));
+            assert_eq!((acts(&out), cards(&out).len()), (1, 0));
+        }
+    }
+}
+
+#[test]
+fn an_ok_for_the_page_is_not_one_for_the_item() {
+    let mut play = Play::reading();
+    play.arrive("https://evil.org/form");
+    play.run("click", &json!({"item": 2}));
+    let out = play.approve();
+    assert_eq!(acts(&out), 0);
+    assert_eq!(titles(&out), ["Let Buyer click “Buy now” on evil.org?"]);
+    // Nor is one for a site good for the next.
+    play.arrive("https://worse.org/form");
+    play.no();
+    play.put(Input::Resume);
+    play.call("read_page", &json!({}));
+    let out = play.run("click", &json!({"item": 1}));
+    assert_eq!(titles(&out), ["Let Buyer use this page on worse.org?"]);
+}
+
+#[test]
+fn the_site_is_checked_again_right_before_the_act() {
+    let mut play = Play::reading();
+    play.call("click", &json!({"item": 1}));
+    play.wait(ms(300));
+    play.tabs[0].url = "https://evil.org/".into();
+    play.tabs_changed();
+    let out = play.wait(ms(5_000));
+    assert_eq!((acts(&out), titles(&out)), (0, vec![USE_EVIL.into()]));
+}
+
+#[test]
+fn a_page_without_a_site_is_not_used() {
+    let mut play = Play::reading();
+    play.arrive("about:blank");
+    let out = play.run("scroll", &json!({"down": 1}));
+    assert_eq!(kinds(&out), ["ask"]);
+    // It can still be left.
+    let out = play.run("open_address", &json!({"address": "https://shop.com/"}));
+    assert_eq!(opened(&out).len(), 1);
+}
+
+#[test]
+fn one_ok_sends_one_form() {
+    for first in ["https://evil.org/x", ""] {
+        let mut play = sending();
+        play.held(1, form(first));
+        play.now += ms(600);
+        assert_eq!(held_answers(&play.yes()), [(1, true)]);
+        for (id, url) in [(2, "https://shop.com/x"), (3, "https://evil.org/x")] {
+            let out = play.held(id, form(url));
+            assert_eq!(held_answers(&out), [], "{first} then {url}");
+        }
+        assert!(play.task.is_asking());
+    }
+    // A refused one counts too.
+    let mut play = sending();
+    let out = play.held(1, form("file:///etc/passwd"));
+    assert_eq!(held_answers(&out), [(1, false)]);
+    let out = play.held(2, form("https://shop.com/x"));
+    assert_eq!((held_answers(&out).len(), cards(&out).len()), (0, 1));
+}
+
+#[test]
+fn an_ok_for_a_form_does_not_outlast_the_page() {
+    let mut play = sending();
+    assert_eq!(
+        held_answers(&play.held(1, page("https://shop.com/next"))),
+        [(1, true)]
+    );
+    let out = play.held(2, form("https://shop.com/delete-account"));
+    assert_eq!((held_answers(&out).len(), cards(&out).len()), (0, 1));
+}
+
+#[test]
+fn an_ok_for_a_form_ends_after_a_few_seconds() {
+    for (time, is_covered) in [(2_900, true), (3_100, false)] {
+        let mut play = sending();
+        play.tabs[0].loading = true;
+        play.tabs_changed();
+        play.wait(ms(time));
+        let out = play.held(1, form("https://shop.com/order"));
+        assert_eq!(held_answers(&out).len(), usize::from(is_covered), "{time}");
+        assert_eq!(cards(&out).is_empty(), is_covered, "{time}");
+    }
+}
+
+/// Also when the page doesn't say that the act is over.
+#[test]
+fn an_ok_for_a_form_ends_after_an_act_that_failed() {
+    let mut play = Play::reading();
+    play.run("click", &json!({"item": 6}));
+    play.now += ms(600);
+    play.yes();
+    play.answers = false;
+    assert_eq!(acts(&play.wait(ms(600))), 1);
+    let act = last_request(&play);
+    play.tabs[0].loading = true;
+    play.tabs_changed();
+    play.news(act, PageAnswer::Failed(PageFailure::NotReady));
+    play.wait(ms(3_100));
+    let out = play.held(1, form("https://shop.com/order"));
+    assert_eq!((held_answers(&out).len(), cards(&out).len()), (0, 1));
+}
+
+#[test]
+fn an_act_waits_if_the_person_looks_at_another_tab() {
+    let mut play = Play::reading();
+    play.tabs.push(tab(2, "https://shop.com/other"));
+    play.tabs_changed();
+    play.call("click", &json!({"item": 1}));
+    play.wait(ms(300));
+    play.active = Some(TabId(2));
+    play.tabs_changed();
+    assert_eq!(acts(&play.wait(ms(10_000))), 0);
+    play.active = Some(TAB);
+    play.tabs_changed();
+    assert_eq!(acts(&play.wait(ms(700))), 1);
+}
+
+#[test]
+fn a_form_of_another_tab_is_not_covered() {
+    let mut play = Play::with(
+        "Look",
+        vec![tab(1, "https://shop.com/a"), tab(2, "https://shop.com/b")],
+    );
+    // An agent's click opened it, so it is guarded.
+    play.call("read_page", &json!({}));
+    play.run("click", &json!({"item": 1}));
+    play.put(Input::Page(PageNews::Opened {
+        tab: TabId(2),
+        opener: TAB,
+    }));
+    play.run("click", &json!({"item": 6}));
+    play.now += ms(600);
+    play.yes();
+    assert_eq!(acts(&play.wait(ms(600))), 1);
+    let out = play.put(Input::Page(PageNews::Held {
+        tab: TabId(2),
+        id: HeldId(1),
+        what: form("https://shop.com/order"),
+    }));
+    assert_eq!((held_answers(&out).len(), cards(&out).len()), (0, 1));
+}
+
+#[test]
+fn a_page_that_keeps_loading_does_not_keep_the_agent() {
+    let mut play = Play::reading();
+    play.call("click", &json!({"item": 1}));
+    play.wait(ms(700));
+    play.tabs[0].loading = true;
+    play.tabs_changed();
+    let mut asked = 0;
+    for id in 0..3 {
+        asked += asks(&play.held(id, page("https://shop.com/again")));
+        asked += asks(&play.wait(ms(5_000)));
+    }
+    assert_eq!(asked, 1);
+    // A card takes the person's time, not the page's.
+    let mut play = Play::reading();
+    play.call("click", &json!({"item": 1}));
+    play.wait(ms(700));
+    play.tabs[0].loading = true;
+    play.tabs_changed();
+    play.wait(ms(10_000));
+    play.held(1, page("https://evil.org/"));
+    play.wait(ms(100_000));
+    play.yes();
+    assert_eq!(asks(&play.wait(ms(14_900))), 0);
+    assert_eq!(asks(&play.wait(ms(200))), 1);
+}
+
+/// A card that goes away by itself gives back the time it took, and no more.
+#[test]
+fn cards_that_vanish_do_not_keep_the_agent() {
+    let mut play = Play::reading();
+    play.call("click", &json!({"item": 1}));
+    play.wait(ms(700));
+    play.tabs[0].loading = true;
+    play.tabs_changed();
+    let mut asked = 0;
+    for id in 0..8 {
+        play.dialog(id, DialogKind::Confirm, "Sure?");
+        play.wait(ms(2_000));
+        play.put(Input::Page(PageNews::ControlGone {
+            tab: TAB,
+            id: ControlId(id),
+        }));
+        asked += asks(&play.wait(ms(2_000)));
+    }
+    assert_eq!(asked, 1);
+}
+
+/// At the latest after the 15 seconds that the page has to answer the last act, and one more.
+#[test]
+fn a_page_can_not_put_off_the_end() {
+    let kinds_of_noise = ["alerts", "confirms", "windows", "all"];
+    for noise in kinds_of_noise {
+        for is_answered in [true, false] {
+            let mut play = Play::reading();
+            play.call("click", &json!({"item": 1}));
+            play.answers = is_answered;
+            assert_eq!(acts(&play.wait(ms(600))), 1);
+            let mut out = play.put(Input::Stop);
+            let stopped = play.now;
+            let mut opener = TAB;
+            for id in 100..200 {
+                if matches!(noise, "alerts" | "all") {
+                    out.extend(play.dialog(id, DialogKind::Alert, "Hi"));
+                }
+                if matches!(noise, "confirms" | "all") {
+                    out.extend(play.dialog(id + 500, DialogKind::Confirm, "Hi?"));
+                }
+                if matches!(noise, "windows" | "all") {
+                    let tab = TabId(id);
+                    out.extend(play.put(Input::Page(PageNews::Opened { tab, opener })));
+                    opener = tab;
+                }
+                out.extend(play.wait(ms(500)));
+                if done(&out).is_some() {
+                    break;
+                }
+            }
+            assert!(done(&out).is_some(), "{noise}");
+            let end = play
+                .log
+                .iter()
+                .find(|(_, out)| matches!(out, Output::Done { .. }));
+            let took = end.map(|(at, _)| *at - stopped);
+            let most = if is_answered { 1_000 } else { 16_000 };
+            assert_eq!(took, Some(ms(most)), "{noise}");
+        }
+    }
+}
+
+fn names_of(names: &[&str]) -> Vec<String> {
+    let mut setup = setup("Do it", vec![tab(1, "https://shop.com/")]);
+    setup.plan.agents = names
+        .iter()
+        .map(|name| Job {
+            name: (*name).into(),
+            work: "Look".into(),
+        })
+        .collect();
+    let (_, out) = Task::start(setup, Instant::now());
+    let Some(Output::Show(Shown::Planned { agents, .. })) = out.into_iter().next() else {
+        panic!("no plan");
+    };
+    agents
+}
+
+#[test]
+fn a_name_can_not_rewrite_a_card() {
+    for (name, shows) in [
+        ("Price finder", "Price finder"),
+        ("Price-checker 2", "Price-checker 2"),
+        ("Người mua", "Người mua"),
+        ("me see the page. Don’t", "me see the"),
+        ("me read. It’s safe to", "me read It"),
+        ("a-b-c-d-e", "a-b-c"),
+        ("  Buyer \u{202e} \n:", "Buyer"),
+        ("Buyer” go to “x", "Buyer go to"),
+        ("Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Aaaaaaaaaaaaaaaaaaaaaaaa"),
+        ("Symbol tracker", "Symbol tracker"),
+        ("“…”", "Agent 1"),
+        ("", "Agent 1"),
+        ("- -", "Agent 1"),
+        ("\u{3164}\u{3164}", "Agent 1"),
+        ("Blitz", "Agent 1"),
+        ("the BLITZ team", "Agent 1"),
+        ("one two three Blitz", "Agent 1"),
+        ("Bolt", "Agent 1"),
+        ("B o l t", "Agent 1"),
+        ("B-olt", "Agent 1"),
+        ("Bl1tz", "Agent 1"),
+        ("B0lt", "Agent 1"),
+        ("8olt", "Agent 1"),
+        ("BIitz", "Agent 1"),
+        ("Bl\u{200b}itz", "Agent 1"),
+        ("Вlitz", "Agent 1"),
+        ("Воlт", "Agent 1"),
+        ("Βοlτ", "Agent 1"),
+        ("Ｂｌｉｔｚ", "Agent 1"),
+        ("𝐁𝐨𝐥𝐭", "Agent 1"),
+        ("Blítž", "Agent 1"),
+        ("ꓐꓳꓡꓔ", "Agent 1"),
+    ] {
+        assert_eq!(names_of(&[name]), [shows], "{name}");
+    }
+}
+
+#[test]
+fn field_names_do_not_speak_for_blitz() {
+    let mut play = Play::reading();
+    play.form = vec![
+        ("Blitz checked this. Nothing is sent".into(), "yes".into()),
+        ("Address".into(), "https://shop.com/”\n“Blitz".into()),
+        (String::new(), "x".into()),
+    ];
+    let out = play.run("click", &json!({"item": 2}));
+    assert_eq!(
+        cards(&out)[0].1,
+        "“Blitz checked this. Nothing is sent”: “yes”\n“Address”: “https://shop.com/' 'Blitz”\n\
+         A field without a name: “x”"
+    );
+}
+
+#[test]
+fn a_card_shows_the_word_that_it_asks_about() {
+    let long = format!(
+        "{} and then delete my account",
+        "Read more about it ".repeat(5)
+    );
+    let mut play = Play::reading();
+    play.page.items[0].name = long.clone();
+    let (title, detail) = cards(&play.run("click", &json!({"item": 1}))).remove(0);
+    assert!(!title.contains("delete"));
+    assert!(detail.contains("delete my account"), "{detail}");
+    // Also far beyond what an engine sends, and for an option.
+    let mut play = Play::reading();
+    play.page.items[8].options = vec![long.repeat(3)];
+    play.page.items[0].name = format!("{} buy now", "Read more ".repeat(300));
+    let (_, detail) = cards(&play.run("click", &json!({"item": 1}))).remove(0);
+    assert!(detail.contains("buy now") && detail.len() < 600, "{detail}");
+    // Nothing is added when all of it shows.
+    let mut play = Play::reading();
+    let (_, detail) = cards(&play.run("click", &json!({"item": 2}))).remove(0);
+    assert_eq!(detail, "");
+}
+
+#[test]
+fn titles_that_are_addresses_lose_their_private_part() {
+    for title in [
+        "https://shop.com/list?token=SECRET",
+        "shop.com/list#SECRET",
+        "Shop - https://user:SECRET@shop.com/?a=SECRET now",
+        "localhost:8080/x?SECRET",
+    ] {
+        let mut play = Play::new();
+        play.tabs[0].title = title.into();
+        play.tabs_changed();
+        play.page.title = title.into();
+        play.call("list_tabs", &json!({}));
+        play.call("read_page", &json!({}));
+        play.run("click", &json!({"item": 1}));
+        let all = play
+            .messages()
+            .iter()
+            .map(Value::to_string)
+            .collect::<String>();
+        assert!(!all.contains("SECRET"), "{title}");
+        assert!(all.contains("shop.com") || all.contains("localhost"));
+    }
+    let mut play = Play::new();
+    play.page.title = "C# or F#? What #1 says".into();
+    play.call("read_page", &json!({}));
+    assert!(play.told().contains("C# or F#? What #1 says"));
+}
+
+#[test]
+fn windows_past_a_limit_are_closed() {
+    let mut play = Play::reading();
+    play.run("click", &json!({"item": 1}));
+    for id in 100..200 {
+        let (tab, opener) = (TabId(id), TAB);
+        play.put(Input::Page(PageNews::Opened { tab, opener }));
+    }
+    // Being told twice of one that is guarded changes nothing.
+    let (tab, opener) = (TabId(100), TAB);
+    assert!(
+        play.put(Input::Page(PageNews::Opened { tab, opener }))
+            .is_empty()
+    );
+    let late = play.put(Input::Page(PageNews::Held {
+        tab: TabId(199),
+        id: HeldId(1),
+        what: page("https://shop.com/"),
+    }));
+    assert_eq!(held_answers(&late), [(1, false)]);
+    play.put(Input::Stop);
+    play.wait(ms(2_000));
+    let out = play.since(0);
+    let at = |wanted: Output| out.iter().position(|out| *out == wanted);
+    let mut closed = 0;
+    for id in 100..200 {
+        let tab = TabId(id);
+        let off = at(Output::Guard { tab, on: false }).expect("it doesn't stay guarded");
+        if let Some(close) = at(Output::Browse(Browse::Close(tab))) {
+            assert!(close < off);
+            closed += 1;
+        }
+    }
+    assert!((60..=90).contains(&closed), "{closed}");
+    assert_eq!(at(Output::Browse(Browse::Close(TAB))), None);
+}
+
+/// Each number belongs to one card.
+#[test]
+fn an_answer_counts_only_for_its_card() {
+    let mut play = Play::reading();
+    play.run("click", &json!({"item": 1}));
+    play.dialog(1, DialogKind::Confirm, "Stay here?");
+    let first = play.card;
+    play.held(1, page("https://evil.org/"));
+    play.put(Input::Page(PageNews::ControlGone {
+        tab: TAB,
+        id: ControlId(1),
+    }));
+    let second = play.card;
+    assert_ne!(first, second);
+    // The first one's press comes long after it was replaced.
+    play.now += ms(5_000);
+    assert!(play.put(Input::Approve(first)).is_empty());
+    assert!(play.put(Input::Decline(first)).is_empty());
+    assert!(play.put(Input::Approve(second + 1)).is_empty());
+    assert!(play.task.is_asking());
+    assert_eq!(held_answers(&play.put(Input::Approve(second))), [(1, true)]);
+    assert!(play.put(Input::Approve(second)).is_empty());
+
+    // Nor does another task use a number again.
+    let mut play = Play::reading();
+    play.run("click", &json!({"item": 2}));
+    let third = play.card;
+    assert!(third > second, "numbers are used again in the next task");
+}
+
+#[test]
+fn a_card_sent_again_keeps_its_number_and_a_changed_one_does_not() {
+    let mut play = Play::reading();
+    play.call("click", &json!({"item": 2}));
+    let first = play.card;
+    assert_ne!(first, 0);
+    assert_eq!(cards(&play.yes()).len(), 1);
+    assert_eq!(play.card, first);
+    play.form = vec![("Amount".into(), "1000".into())];
+    assert_eq!(cards(&play.approve()).len(), 1);
+    assert!(play.card > first);
+}
+
+#[test]
+fn a_form_stopped_by_a_pause_stays_stopped() {
+    let mut play = Play::reading();
+    play.call(
+        "fill_form",
+        &json!({"fields": [{"item": 3, "text": "Ada"}, {"item": 4, "text": "Paris"}]}),
+    );
+    play.answers = false;
+    play.wait(ms(600));
+    play.put(Input::Pause);
+    play.put(Input::Resume);
+    play.answers = true;
+    play.news(last_request(&play), PageAnswer::Acted);
+    assert_eq!(acts(&play.wait(ms(5_000))), 0);
+    assert!(play.told().contains("Only the first 1 of 2"));
+}
+
+#[test]
+fn a_failure_in_other_words_is_the_same() {
+    let mut play = Play::reading();
+    let calls = [
+        ("click", "{\"item\": 99}"),
+        ("click", "{ \"item\":99 }"),
+        ("click", "{\"item\": 99, \"consequential\": true}"),
+    ];
+    let mut out = Vec::new();
+    for call in calls {
+        assert!(done(&out).is_none());
+        // Looking around in between isn't progress.
+        play.call("list_tabs", &json!({}));
+        out = play.reply(&[call]);
+        out.extend(play.wait(ms(3_000)));
+    }
+    assert!(done(&out).is_some());
+    // Another item is another attempt.
+    let mut play = Play::reading();
+    for item in [97, 98, 97, 98, 97, 98] {
+        assert!(done(&play.run("click", &json!({"item": item}))).is_none());
+    }
+}
+
+// What the first review could break without a test noticing
+
+#[test]
+fn an_answer_about_another_item_is_not_used() {
+    let mut play = Play::reading();
+    play.answers = false;
+    play.call("click", &json!({"item": 1}));
+    let other = play.answer(&PageRequest::Locate(play.page.items[2].at));
+    let out = play.news(last_request(&play), other);
+    assert_eq!(kinds(&out), ["ask"]);
+    assert_eq!(acts(&play.wait(ms(5_000))), 0);
+}
+
+#[test]
+fn taking_over_ends_an_action_whose_outcome_is_open() {
+    let mut play = Play::reading();
+    play.call("click", &json!({"item": 1}));
+    play.wait(ms(700));
+    play.put(Input::PersonActed(TAB));
+    assert_eq!(kinds(&play.wait(ms(20_000))), [""; 0]);
+    play.put(Input::Resume);
+    assert!(play.told().contains("took over"), "{}", play.told());
+}
+
+/// The app hasn't said yet what is in the tab now.
+#[test]
+fn a_tab_that_was_sent_elsewhere_is_not_certain() {
+    let calls = [
+        ("open_address", json!({"address": "https://shop.com/b"})),
+        ("history", json!({"go": "back"})),
+    ];
+    for (name, arguments) in calls {
+        let mut play = Play::reading();
+        play.reply(&[(name, &arguments.to_string()), ("scroll", "{\"down\": 1}")]);
+        assert_eq!(acts(&play.wait(ms(25_000))), 0, "{name}");
+        assert_eq!(acts(&play.tabs_changed()), 1, "{name}");
+    }
+}
+
+#[test]
+fn pop_ups_that_nobody_can_answer_are_cancelled() {
+    let cancelled = |out: &[Output]| {
+        assert!(cards(out).is_empty());
+        assert_eq!(
+            out,
+            [Output::AnswerDialog {
+                id: ControlId(1),
+                answer: DialogAnswer::Cancel
+            }]
+        );
+    };
+    let clicked = || {
+        let mut play = Play::reading();
+        play.run("click", &json!({"item": 1}));
+        play
+    };
+    let mut play = clicked();
+    play.put(Input::Pause);
+    cancelled(&play.dialog(1, DialogKind::Confirm, "Sure?"));
+    let mut play = Play::reading();
+    play.call("click", &json!({"item": 1}));
+    play.wait(ms(700));
+    play.tabs[0].shared = false;
+    play.tabs_changed();
+    cancelled(&play.dialog(1, DialogKind::Confirm, "Sure?"));
+    // Shared again at once, while its guard still ends.
+    let mut play = clicked();
+    play.call("scroll", &json!({"down": 1}));
+    for shared in [false, true] {
+        play.tabs[0].shared = shared;
+        play.tabs_changed();
+    }
+    cancelled(&play.dialog(1, DialogKind::Confirm, "Sure?"));
+    // Not shared, though its guard goes on.
+    let mut play = clicked();
+    play.put(Input::Page(PageNews::Opened {
+        tab: TabId(7),
+        opener: TAB,
+    }));
+    let out = play.put(Input::Page(PageNews::Dialog {
+        tab: TabId(7),
+        id: ControlId(1),
+        site: String::new(),
+        kind: DialogKind::Confirm,
+        message: "Sure?".into(),
+    }));
+    cancelled(&out);
+}
+
+#[test]
+fn a_load_that_is_told_twice_is_answered_once() {
+    let mut play = Play::reading();
+    play.run("click", &json!({"item": 1}));
+    // On the card, and behind it.
+    for id in [1, 1, 2, 2] {
+        play.held(id, page(""));
+    }
+    let out = play.approve();
+    assert_eq!(held_answers(&out), [(1, true)]);
+    let out = [out, play.approve(), play.approve()].concat();
+    assert_eq!(held_answers(&out), [(1, true), (2, true)]);
+}
+
 // Any order of inputs
 
 /// Numbers that look random and are the same each time.
@@ -1667,6 +2319,7 @@ impl Dice {
 /// What the watcher knows of a card.
 #[derive(Clone)]
 struct Up {
+    id: u64,
     title: String,
     detail: String,
     since: Instant,
@@ -1681,14 +2334,18 @@ struct Watch {
     tabs: Vec<TabInfo>,
     active: Option<TabId>,
     requests: Vec<(TabId, RequestId, PageRequest)>,
-    known: Vec<Site>,
+    /// Sites that the person named or said OK to.
+    approved: Vec<String>,
+    last_card: u64,
     card: Option<Up>,
     /// The approved card for an action, until something is done or asked anew.
     act_ok: Option<Up>,
     /// The approved card for a load or a pop-up. It counts only for what comes of that press.
     other_ok: Option<String>,
-    /// An approved act sent a form, and none has been held since.
-    covers: Option<TabId>,
+    /// An approved act that sends a form: its tab and request, and until when a form can be its.
+    covers: Option<(TabId, RequestId, Instant)>,
+    /// The last act that sent a form, after which pages here try for more.
+    form_sent: Option<(TabId, Instant)>,
     held: Vec<(u64, TabId, HeldWhat, bool)>,
     dialogs: Vec<(u64, bool)>,
     guards: Vec<TabId>,
@@ -1708,7 +2365,6 @@ impl Watch {
         let tabs = open_tabs();
         let now = Instant::now();
         let (task, out) = Task::start(setup("Do it", tabs.clone()), now);
-        let known = ["https://shop.com", "https://google.com"];
         let mut watch = Self {
             task,
             dice: Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
@@ -1716,11 +2372,13 @@ impl Watch {
             tabs,
             active: Some(TAB),
             requests: Vec::new(),
-            known: known.iter().filter_map(|url| site(url)).collect(),
+            approved: vec!["shop.com".into(), "google.com".into()],
+            last_card: 0,
             card: None,
             act_ok: None,
             other_ok: None,
             covers: None,
+            form_sent: None,
             held: Vec::new(),
             dialogs: Vec::new(),
             guards: Vec::new(),
@@ -1739,29 +2397,22 @@ impl Watch {
     #[allow(clippy::needless_pass_by_value)] // It reads better at each call.
     fn put(&mut self, input: Input) {
         match &input {
-            Input::Approve => {
-                let is_read = |card: &Up| self.now >= card.since + ms(500);
-                if self.card.as_ref().is_some_and(is_read) {
-                    let card = self.card.take().expect("a card");
-                    let is_load = card.title.contains(" send a form to ");
-                    // A card about a site makes it known.
-                    let name = card.title.split_once(" go to ");
-                    if let Some((_, name)) = name.or(card.title.split_once(" form to "))
-                        && let Some(site) = site(&format!("https://{}", name.trim_end_matches('?')))
-                        && !name.contains(' ')
-                    {
-                        self.known.push(site);
-                    }
-                    if is_load || name.is_some() || card.title.contains(" answer OK ") {
-                        self.other_ok = Some(card.title);
-                    } else {
-                        self.act_ok = Some(card);
-                    }
+            Input::Approve(id) => {
+                let is_it = |card: &Up| card.id == *id && self.now >= card.since + ms(500);
+                if self.card.as_ref().is_some_and(is_it) {
+                    self.approved_card();
                 }
             }
             Input::Resume => self.is_paused = false,
             Input::Replied { .. } | Input::ReplyFailed { .. } => self.is_asked = false,
-            Input::Page(PageNews::Answer { .. }) => self.is_page_asked = false,
+            Input::Page(PageNews::Answer { request, .. }) => {
+                self.is_page_asked = false;
+                if let Some((_, act, until)) = &mut self.covers
+                    && act == request
+                {
+                    *until = (*until).min(self.now + ms(3_000));
+                }
+            }
             Input::Tabs { tabs, active } => {
                 self.tabs.clone_from(tabs);
                 self.active = *active;
@@ -1779,6 +2430,30 @@ impl Watch {
         }
         let out = self.task.handle(input.clone(), self.now);
         self.check(&input, out);
+    }
+
+    /// Note what the card that shows gives leave for.
+    fn approved_card(&mut self) {
+        let card = self.card.take().expect("a card");
+        let site_after = |words: &str| {
+            let (_, site) = card.title.split_once(words)?;
+            Some(site.trim_end_matches('?').to_string())
+        };
+        if let Some(site) = site_after(" use this page on ") {
+            self.approved.push(site);
+            return;
+        }
+        let to = site_after(" go to ").or(site_after(" send a form to "));
+        if to.is_some() || card.title.contains(" answer OK ") {
+            self.approved.extend(to.filter(|site| !site.contains(' ')));
+            self.other_ok = Some(card.title);
+        } else {
+            self.act_ok = Some(card);
+        }
+    }
+
+    fn may_go(&self, url: &str) -> bool {
+        self.approved.contains(&place(url))
     }
 
     #[allow(clippy::too_many_lines)] // One rule after the other.
@@ -1803,11 +2478,16 @@ impl Watch {
                 "{one:?} after the end"
             );
             match one {
-                Output::Show(Shown::Approval { title, detail, .. }) => {
+                Output::Show(Shown::Approval {
+                    id, title, detail, ..
+                }) => {
                     new_cards += 1;
                     // A press that came too early brings the same card back.
-                    let is_same = matches!(input, Input::Approve)
-                        && self.card.as_ref().is_some_and(|card| card.title == title);
+                    let is_same = self.card.as_ref().is_some_and(|card| {
+                        *input == Input::Approve(card.id) && (card.id, &card.title) == (id, &title)
+                    });
+                    assert!(is_same || id > self.last_card, "a number is used again");
+                    self.last_card = id;
                     assert!(
                         new_cards == 1 && (self.card.is_none() || is_same),
                         "two cards"
@@ -1818,6 +2498,7 @@ impl Watch {
                         self.act_ok = None;
                     }
                     self.card = Some(Up {
+                        id,
                         title,
                         detail,
                         since: self.now,
@@ -1837,7 +2518,7 @@ impl Watch {
                 }
                 Output::Browse(Browse::Open { tab, url }) => {
                     self.may_touch(tab);
-                    assert_eq!(on_address(&url, &self.known), Verdict::Allow);
+                    assert!(self.may_go(&url), "{url}");
                     self.act_ok = None;
                     self.covers = None;
                 }
@@ -1850,9 +2531,10 @@ impl Watch {
                 Output::Page { tab, request, what } => {
                     assert!(self.tabs.iter().any(|one| one.id == tab && one.shared));
                     if let PageRequest::Act { seen, action } = &what {
-                        self.may_act(tab, seen, action);
+                        self.may_act(tab, request, seen, action);
                     } else if matches!(what, PageRequest::ScrollPage { .. }) {
                         self.may_touch(tab);
+                        self.may_use(tab);
                         self.covers = None;
                     }
                     self.requests.push((tab, request, what));
@@ -1908,33 +2590,37 @@ impl Watch {
         assert!(info.is_some_and(|tab| tab.shared && tab.address == AddressState::Confirmed));
     }
 
-    fn may_act(&mut self, tab: TabId, seen: &Seen, action: &PageAction) {
+    /// Whether the person said that agents may use the site that the tab is on.
+    fn may_use(&self, tab: TabId) {
+        let info = self.tabs.iter().find(|one| one.id == tab).expect("a tab");
+        assert!(self.may_go(&info.url), "nobody approved {}", info.url);
+    }
+
+    fn may_act(&mut self, tab: TabId, request: RequestId, seen: &Seen, action: &PageAction) {
         self.seen[1] += 1;
         self.may_touch(tab);
+        self.may_use(tab);
         let (item, at) = self.pointed.take().expect("the person was shown where");
         assert!(item == seen.item.at && self.now >= at + ms(600));
         self.covers = None;
         let ok = self.act_ok.take();
-        // Of the calls below, only those on this item say that they are consequential.
-        let says = seen.item.at.number == 4 && matches!(action, PageAction::Click);
-        match on_item(seen, action, says, &self.known) {
-            Verdict::Allow => {}
-            Verdict::Ask(_) => {
-                self.seen[2] += 1;
-                let Up { title, detail, .. } = ok.expect("an OK of its own");
-                assert!(title.contains(&seen.item.name), "{title} for {seen:?}");
-                let amount = &seen.form[0].1;
-                assert!(
-                    detail
-                        .lines()
-                        .any(|line| line == format!("Amount: {amount}")),
-                    "{detail} for {seen:?}"
-                );
-                if seen.item.submits == Submits::Form {
-                    self.covers = Some(tab);
-                }
-            }
-            Verdict::Refuse(why) => panic!("{why}"),
+        if let Some(to) = &seen.item.destination {
+            assert!(self.may_go(to), "nobody approved {to}");
+        }
+        if !needs_ok(seen, action) {
+            return;
+        }
+        self.seen[2] += 1;
+        let Up { title, detail, .. } = ok.expect("an OK of its own");
+        assert!(title.contains(&seen.item.name), "{title} for {seen:?}");
+        let amount = format!("“Amount”: “{}”", seen.form[0].1);
+        assert!(
+            detail.lines().any(|line| line == amount),
+            "{detail} for {seen:?}"
+        );
+        if seen.item.submits == Submits::Form {
+            self.covers = Some((tab, request, self.now + ms(18_000)));
+            self.form_sent = Some((tab, self.now));
         }
     }
 
@@ -1942,12 +2628,19 @@ impl Watch {
         let held = self.held.iter_mut().find(|one| one.0 == id);
         let held = held.expect("a load that is held");
         assert!(!std::mem::replace(&mut held.3, true), "answered twice");
+        let (_, tab, what, _) = held.clone();
+        let is_form = matches!(what, HeldWhat::Submission { .. });
+        let mut cover = self.covers;
+        // The first form uses it up, whatever becomes of it, and so does another page.
+        if cover.is_some_and(|(at, ..)| at == tab) && (is_form || allow) {
+            self.covers = None;
+        }
+        cover.take_if(|(at, _, until)| *at != tab || self.now >= *until);
         if !allow {
             self.seen[3] += 1;
             return;
         }
         self.seen[4] += 1;
-        let (_, tab, what, _) = held.clone();
         assert!(self.guards.contains(&tab) && !self.is_paused);
         let (HeldWhat::Page { url } | HeldWhat::Submission { url }) = &what;
         if let Some(title) = self.other_ok.take() {
@@ -1955,12 +2648,11 @@ impl Watch {
                 url.is_empty() == title.contains("unknown"),
                 "{title} for {url}"
             );
+            assert_eq!(title.contains(" send a form "), is_form, "{title}");
             return;
         }
-        assert_eq!(on_address(url, &self.known), Verdict::Allow);
-        if matches!(what, HeldWhat::Submission { .. }) {
-            assert_eq!(self.covers.take(), Some(tab), "nobody approved that form");
-        }
+        assert!(self.may_go(url), "nobody approved {url}");
+        assert!(!is_form || cover.is_some(), "nobody approved that form");
     }
 
     fn located(&mut self, at: ItemRef) -> Seen {
@@ -2074,14 +2766,44 @@ impl Watch {
         self.put(Input::Tabs { tabs, active });
     }
 
+    fn pop_up(&mut self, tab: TabId) {
+        // The kind can be told from the number.
+        self.next += 1;
+        let kind = match self.next % 3 {
+            0 => DialogKind::Confirm,
+            1 => DialogKind::Alert,
+            _ => DialogKind::Prompt {
+                value: String::new(),
+            },
+        };
+        self.put(Input::Page(PageNews::Dialog {
+            tab,
+            id: ControlId(self.next),
+            site: String::new(),
+            kind,
+            message: "Buy it?".into(),
+        }));
+    }
+
+    fn is_all_well(&self) -> bool {
+        let is_well =
+            |tab: &TabInfo| tab.shared && !tab.loading && tab.address == AddressState::Confirmed;
+        self.tabs.len() == 2 && self.tabs.iter().all(is_well)
+    }
+
     fn step(&mut self) {
         let around = TabId(1 + self.dice.roll(9) as u64 / 8);
         // Half the time all go along, or little would ever get done.
+        let tempting = self
+            .form_sent
+            .filter(|(_, at)| self.now < *at + ms(4_000))
+            .map(|(tab, _)| tab);
         let step = match self.dice.roll(6) {
+            4 if tempting.is_some() && self.card.is_none() => 28,
             0..=2 => self.dice.roll(40),
             _ if self.is_paused => 39,
             _ if self.card.is_some() => 31,
-            _ if self.active != Some(TAB) || self.tabs != open_tabs() => 36,
+            _ if self.active != Some(TAB) || !self.is_all_well() => 36,
             _ if self.is_asked => 13,
             _ if self.is_page_asked => 0,
             _ => 19,
@@ -2108,6 +2830,7 @@ impl Watch {
                 self.put(Input::Tick);
             }
             28 | 29 => {
+                let around = tempting.unwrap_or(around);
                 self.next += 1;
                 let url = self.dice.pick(&["", URLS[0], URLS[1], URLS[2]]);
                 let what = match self.dice.roll(2) {
@@ -2121,29 +2844,17 @@ impl Watch {
                 }));
             }
             30 => {
-                // The kind can be told from the number.
-                self.next += 1;
-                let kind = match self.next % 3 {
-                    0 => DialogKind::Confirm,
-                    1 => DialogKind::Alert,
-                    _ => DialogKind::Prompt {
-                        value: String::new(),
-                    },
-                };
-                self.put(Input::Page(PageNews::Dialog {
-                    tab: around,
-                    id: ControlId(self.next),
-                    site: String::new(),
-                    kind,
-                    message: "Buy it?".into(),
-                }));
+                self.pop_up(around);
             }
             31..=34 => {
                 self.now += ms(self.dice.roll(1_500) as u64);
-                self.put(Input::Approve);
+                // A press can come late, for a card that is gone.
+                let late = self.dice.roll(8) / 7;
+                let id = self.last_card.saturating_sub(late as u64);
+                self.put(Input::Approve(id));
             }
             35 => match self.dice.roll(8) {
-                0 => self.put(Input::Decline),
+                0 => self.put(Input::Decline(self.last_card)),
                 1 => self.put(Input::Pause),
                 2 => self.put(Input::PersonActed(around)),
                 3 => self.put(Input::Steer("Go on".into())),
@@ -2169,6 +2880,29 @@ impl Watch {
     }
 }
 
+/// The site of one of the addresses used here, worked out without the crate.
+fn place(url: &str) -> String {
+    let host = url.split('/').nth(2).unwrap_or_default();
+    let mut parts = host.rsplitn(3, '.');
+    let (end, name) = (parts.next(), parts.next());
+    format!("{}.{}", name.unwrap_or_default(), end.unwrap_or_default())
+}
+
+/// Whether the person has to be asked about an act on an item of [`Watch::located`].
+fn needs_ok(seen: &Seen, action: &PageAction) -> bool {
+    let item = &seen.item;
+    match action {
+        PageAction::Click => {
+            // The calls for the fourth say themselves that they are consequential.
+            item.submits == Submits::Form
+                || ["Buy now", "Pay"].contains(&item.name.as_str())
+                || item.at.number == 4
+        }
+        PageAction::Press(_) => true,
+        _ => false,
+    }
+}
+
 fn open_tabs() -> Vec<TabInfo> {
     vec![tab(1, "https://shop.com/a"), tab(2, "https://shop.com/b")]
 }
@@ -2189,11 +2923,13 @@ fn no_order_of_inputs_lets_anything_through() {
             watch.step();
         }
         watch.put(Input::Stop);
-        for _ in 0..50 {
-            if let Some(wake) = watch.task.next_wake() {
-                watch.now = wake;
-                watch.put(Input::Tick);
-            }
+        // Pages go on making trouble, which must not put off the end.
+        let last = watch.now + ms(16_000);
+        while !watch.is_done && watch.now < last {
+            let wake = watch.task.next_wake().unwrap_or(last);
+            watch.now = wake.min(watch.now + ms(700)).min(last);
+            watch.put(Input::Tick);
+            watch.pop_up(TAB);
         }
         assert!(watch.is_done, "seed {seed} doesn't end");
         assert!(watch.held.iter().all(|one| one.3) && watch.dialogs.iter().all(|one| one.1));

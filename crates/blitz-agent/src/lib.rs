@@ -6,6 +6,7 @@
 //! There is no window, network or engine code here.
 
 mod card;
+mod names;
 pub mod rules;
 pub mod sites;
 pub mod talk;

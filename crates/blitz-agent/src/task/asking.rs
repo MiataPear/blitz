@@ -4,6 +4,7 @@
 //! refused with all others.
 
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use blitz_core::TabId;
@@ -12,10 +13,10 @@ use blitz_core::page::{
 };
 
 use super::{
-    CARD_REST, Card, Guarded, MAX_QUESTIONS, MAX_REPLIES, MAX_SAID, MAX_WHY, Output, PAGE_PATIENCE,
-    Question, State, Task, Went,
+    CARD_REST, Card, Guarded, LAST_CARD, MAX_QUESTIONS, MAX_REPLIES, MAX_SAID, MAX_WHY, Output,
+    PAGE_PATIENCE, Question, Shown, State, Task, Went,
 };
-use crate::card::{self};
+use crate::card::{self, Words};
 use crate::rules::{Reason, Verdict, on_address, shown};
 use crate::sites::{bare, site};
 use crate::talk::Text;
@@ -69,6 +70,8 @@ impl Task {
         {
             return;
         }
+        // An OK is for the first form after the act, whatever becomes of that one.
+        let is_covered = matches!(what, HeldWhat::Submission { .. }) && self.take_cover(tab, now);
         let guard = self.guards.get(&tab).filter(|guard| !guard.is_ending);
         let Some(agent) = guard.map(|guard| guard.agent) else {
             return self.answer_held(id, false);
@@ -81,7 +84,7 @@ impl Task {
                 &refused(&what, "it came at a time when you may not act"),
             );
         }
-        match self.judge_load(tab, &what) {
+        match self.judge_load(&what, is_covered) {
             Verdict::Allow => self.let_go(tab, id, now),
             Verdict::Refuse(why) => {
                 self.answer_held(id, false);
@@ -99,26 +102,24 @@ impl Task {
         }
     }
 
-    /// Judge a held load. An approved submission counts for one.
-    fn judge_load(&mut self, tab: TabId, what: &HeldWhat) -> Verdict {
+    /// Judge a held load. `is_covered` is whether the person has just approved sending a form.
+    fn judge_load(&self, what: &HeldWhat, is_covered: bool) -> Verdict {
         let (HeldWhat::Page { url } | HeldWhat::Submission { url }) = what;
         if url.is_empty() {
             return Verdict::Ask(Reason::Held);
         }
         let verdict = on_address(url, &self.known);
-        if verdict != Verdict::Allow || matches!(what, HeldWhat::Page { .. }) {
-            return verdict;
+        if verdict == Verdict::Allow && matches!(what, HeldWhat::Submission { .. }) && !is_covered {
+            return Verdict::Ask(Reason::Held);
         }
-        let covers = self
-            .turn
-            .as_mut()
-            .filter(|turn| turn.tab == tab)
-            .is_some_and(|turn| std::mem::take(&mut turn.covers_submission));
-        if covers {
-            Verdict::Allow
-        } else {
-            Verdict::Ask(Reason::Held)
-        }
+        verdict
+    }
+
+    /// Use up the OK for a form that the current action sends. Gives whether there was one.
+    fn take_cover(&mut self, tab: TabId, now: Instant) -> bool {
+        let turn = self.turn.as_mut().filter(|turn| turn.tab == tab);
+        turn.and_then(|turn| turn.covers_until.take())
+            .is_some_and(|until| now < until)
     }
 
     pub(super) fn answer_held(&mut self, id: HeldId, allow: bool) {
@@ -129,14 +130,14 @@ impl Task {
     fn let_go(&mut self, tab: TabId, id: HeldId, now: Instant) {
         self.answer_held(id, true);
         self.stir(tab, now);
-        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.tab == tab) {
-            turn.starts_waiting_anew(now);
-        }
+        // What the next page sends is none of what was approved here.
+        self.take_cover(tab, now);
     }
 
-    /// Note that a page can go on with what an agent's act began.
+    /// Note that a page can go on with what an agent's act began. It can't put off the end of a
+    /// guard with it.
     fn stir(&mut self, tab: TabId, now: Instant) {
-        if let Some(guard) = self.guards.get_mut(&tab) {
+        if let Some(guard) = self.guards.get_mut(&tab).filter(|guard| !guard.is_ending) {
             guard.last = now;
         }
     }
@@ -227,7 +228,7 @@ impl Task {
         let Some(question) = self.questions.pop_front() else {
             return false;
         };
-        let (reason, shows) = match &question {
+        let (reason, words) = match &question {
             Question::Act => match self.turn.as_ref().and_then(|turn| self.card_of(turn)) {
                 Some(card) => card,
                 None => return true,
@@ -235,7 +236,7 @@ impl Task {
             Question::Load { id, tab, what } => {
                 let (id, tab, what) = (*id, *tab, what.clone());
                 // An answer to another card can have settled this one.
-                match self.judge_load(tab, &what) {
+                match self.judge_load(&what, false) {
                     Verdict::Allow => {
                         self.let_go(tab, id, now);
                         return true;
@@ -249,8 +250,8 @@ impl Task {
                         let target = site(url).map(|site| site.to_string());
                         let name = self.guard_name(tab);
                         let from = self.site_name(tab);
-                        let shows = card::load(&name, &what, &reason, target.as_deref(), &from);
-                        (reason, shows)
+                        let words = card::load(&name, &what, &reason, target.as_deref(), &from);
+                        (reason, words)
                     }
                 }
             }
@@ -286,8 +287,17 @@ impl Task {
         if let Some(agent) = asking {
             self.show_activity(agent, "Waiting for your OK");
         }
+        let Words { title, detail } = words;
+        let id = LAST_CARD.fetch_add(1, Ordering::Relaxed) + 1;
+        let shows = Shown::Approval {
+            id,
+            title,
+            detail,
+            confirm: "Allow".to_string(),
+        };
         self.out.push(Output::Show(shows.clone()));
         self.card = Some(Card {
+            id,
             question,
             reason,
             shows,
@@ -300,20 +310,25 @@ impl Task {
         self.guards
             .get(&tab)
             .and_then(|guard| self.agents.get(guard.agent))
-            .map_or_else(|| "Bolt".to_string(), |agent| agent.name.clone())
+            .map_or_else(|| "Agent 1".to_string(), |agent| agent.name.clone())
     }
 
-    /// Take the card away. The turn that stood still meanwhile gets its time back.
-    pub(super) fn take_card(&mut self, now: Instant) -> Option<Card> {
+    /// Take the card away. The turn that stood still meanwhile gets back the time that this took,
+    /// or all of it if the person answered: a page can't answer.
+    pub(super) fn take_card(&mut self, is_answered: bool, now: Instant) -> Option<Card> {
         let card = self.card.take()?;
         if let Some(turn) = &mut self.turn {
-            turn.starts_waiting_anew(now);
+            if is_answered {
+                turn.starts_waiting_anew(now);
+            } else {
+                turn.waits_longer(now.saturating_duration_since(card.since));
+            }
         }
         Some(card)
     }
 
-    pub(super) fn approve(&mut self, now: Instant) {
-        match &mut self.card {
+    pub(super) fn approve(&mut self, id: u64, now: Instant) {
+        match self.card.as_mut().filter(|card| card.id == id) {
             None => return,
             Some(card) if now < card.since + CARD_REST => {
                 // The panel took it away with that press, so it has to come back.
@@ -325,7 +340,7 @@ impl Task {
         }
         let Some(Card {
             question, reason, ..
-        }) = self.take_card(now)
+        }) = self.take_card(true, now)
         else {
             return;
         };
@@ -353,8 +368,11 @@ impl Task {
         }
     }
 
-    pub(super) fn decline(&mut self, now: Instant) {
-        let Some(card) = self.take_card(now) else {
+    pub(super) fn decline(&mut self, id: u64, now: Instant) {
+        if self.card.as_ref().is_none_or(|card| card.id != id) {
+            return;
+        }
+        let Some(card) = self.take_card(true, now) else {
             return;
         };
         if card.question == Question::Act {
@@ -405,7 +423,7 @@ impl Task {
     pub(super) fn refuse_all(&mut self, now: Instant, is_it: impl Fn(&Question) -> bool) {
         let card = self.card.as_ref();
         if card.is_some_and(|card| is_it(&card.question))
-            && let Some(card) = self.take_card(now)
+            && let Some(card) = self.take_card(false, now)
         {
             self.refuse(card.question, now);
         }

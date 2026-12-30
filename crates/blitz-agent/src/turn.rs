@@ -14,7 +14,7 @@ use blitz_core::page::{
     Seen,
 };
 
-use crate::card;
+use crate::card::{self, Words};
 use crate::rules::{Reason, Verdict, on_address, on_item};
 use crate::talk::{Text, changed};
 use crate::task::{
@@ -25,6 +25,8 @@ use crate::tools::{Tool, Travel};
 
 /// How long the cursor travels to an item before the agent acts on it.
 const TRAVEL: Duration = Duration::from_millis(600);
+/// How long after an approved act a form can be the one that was approved.
+const COVERS: Duration = Duration::from_secs(3);
 /// Most things a page does meanwhile that the agent is told of.
 const MAX_NOTES: usize = 10;
 
@@ -145,8 +147,10 @@ enum Phase {
 pub(crate) struct Turn {
     pub agent: usize,
     pub tab: TabId,
-    /// The person has just approved sending the form that the item belongs to.
-    pub covers_submission: bool,
+    /// Until when the person's OK for the act counts for the form that it sends.
+    pub covers_until: Option<Instant>,
+    /// The person paused after its act, so nothing more is done.
+    pub is_stopped: bool,
     kind: Kind,
     /// The deed at hand.
     at: usize,
@@ -181,7 +185,8 @@ impl Turn {
         Self {
             agent,
             tab,
-            covers_submission: false,
+            covers_until: None,
+            is_stopped: false,
             kind,
             at: 0,
             is_judged: false,
@@ -230,8 +235,37 @@ impl Turn {
     /// Stand still while the person is asked about something else.
     pub fn hold(&mut self) {
         if !self.has_acted() && !matches!(self.phase, Phase::Asking { .. }) {
-            self.phase = Phase::Start { until: None };
+            let until = match self.phase {
+                Phase::Start { until } => until,
+                Phase::Locating { until, .. } => Some(until),
+                _ => None,
+            };
+            self.phase = Phase::Start { until };
         }
+    }
+
+    /// Don't count time in which the page had to wait for a card that went away by itself.
+    pub fn waits_longer(&mut self, time: Duration) {
+        match &mut self.phase {
+            Phase::Start { until } => {
+                if let Some(until) = until {
+                    *until += time;
+                }
+            }
+            Phase::Settling { quiet, until } => {
+                *quiet = None;
+                *until += time;
+            }
+            Phase::Locating { until, .. }
+            | Phase::Acting { until, .. }
+            | Phase::Rereading { until, .. } => *until += time,
+            Phase::Asking { .. } | Phase::Pointing { .. } => {}
+        }
+    }
+
+    /// The act is over, so the form that it sends has to come soon.
+    fn covers_no_longer_than(&mut self, until: Instant) {
+        self.covers_until = self.covers_until.map(|old| old.min(until));
     }
 
     /// Give the page its whole time again, after it had to wait for the person.
@@ -359,6 +393,20 @@ impl Task {
             return;
         };
         let (tab, agent) = (turn.tab, turn.agent);
+        // Opening another page only leaves this one.
+        if matches!(turn.kind, Kind::Items(_) | Kind::Scroll(_)) {
+            match self.site_of(tab) {
+                Some(site) if self.known.contains(&site) => {}
+                Some(site) => return self.ask_first(Reason::NewSite(site), None, false),
+                None => {
+                    let text = "Not done: this isn't a page of a website, so you can only read it.";
+                    return self.fail(&Text::ours(text));
+                }
+            }
+        }
+        let Some(turn) = &mut self.turn else {
+            return;
+        };
         match &turn.kind {
             Kind::Items(deeds) => {
                 let Some(at) = deeds.get(turn.at).map(|deed| deed.at) else {
@@ -413,7 +461,7 @@ impl Task {
     }
 
     /// The card for the question of a turn.
-    pub(crate) fn card_of(&self, turn: &Turn) -> Option<(Reason, Shown)> {
+    pub(crate) fn card_of(&self, turn: &Turn) -> Option<(Reason, Words)> {
         let Phase::Asking {
             reason,
             seen,
@@ -425,16 +473,20 @@ impl Task {
         let name = self
             .agents
             .get(turn.agent)
-            .map_or("Bolt", |agent| &agent.name);
-        let shows = match (&turn.kind, seen, turn.deed()) {
+            .map_or("Agent 1", |agent| &agent.name);
+        let words = match (&turn.kind, seen, turn.deed()) {
             (_, Some(seen), Some(deed)) => {
                 let site = self.site_name(turn.tab);
                 card::act(name, seen, &deed.action, reason, &site, *again)
             }
             (Kind::Open(url), ..) => card::go(name, url, reason),
+            (Kind::Items(_) | Kind::Scroll(_), ..) => match reason {
+                Reason::NewSite(site) => card::site(name, site),
+                _ => return None,
+            },
             _ => return None,
         };
-        Some((reason.clone(), shows))
+        Some((reason.clone(), words))
     }
 
     /// The person said OK to the action. It is looked at once more before it happens.
@@ -482,8 +534,9 @@ impl Task {
             }
             (Phase::Acting { .. }, PageAnswer::Acted) => {
                 turn.done += 1;
+                turn.covers_no_longer_than(now + COVERS);
                 let count = turn.count();
-                if turn.done < count && !self.is_paused {
+                if turn.done < count && !turn.is_stopped {
                     turn.at += 1;
                     turn.phase = Phase::Start { until: None };
                     return;
@@ -584,7 +637,10 @@ impl Task {
             return;
         };
         // Otherwise it starts again, and is judged again once the tab is back.
-        if !self.can_act(tab) {
+        let is_known = self
+            .site_of(tab)
+            .is_some_and(|site| self.known.contains(&site));
+        if !self.can_act(tab) || !is_known {
             return;
         }
         let Some(turn) = &mut self.turn else {
@@ -596,7 +652,7 @@ impl Task {
         let action = deed.action.clone();
         // From here on the OK is used up.
         let covers = matches!(deed.ok.take(), Some((_, Reason::Submits)));
-        turn.covers_submission = covers;
+        turn.covers_until = covers.then(|| now + PAGE_PATIENCE + COVERS);
         self.send_act(PageRequest::Act { seen, action }, now);
     }
 
@@ -639,6 +695,7 @@ impl Task {
         let Some(turn) = &mut self.turn else {
             return;
         };
+        turn.covers_no_longer_than(now + COVERS);
         let is_typing = matches!(
             turn.deed().map(|deed| &deed.action),
             Some(PageAction::Type { .. })

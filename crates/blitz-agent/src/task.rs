@@ -48,6 +48,8 @@ const MAX_FAILURES: usize = 3;
 const MAX_CALLS: usize = 16;
 /// Loads and pop-ups that wait for the person.
 const MAX_QUESTIONS: usize = 16;
+/// Guarded tabs. Windows that a page opens past this are closed.
+const MAX_GUARDS: usize = 32;
 const MAX_STEPS: usize = 8;
 const MAX_SAID: usize = 1_000;
 const MAX_WHY: usize = 300;
@@ -112,9 +114,10 @@ pub enum Input {
     Steer(String),
     Pause,
     Resume,
-    Approve,
-    /// "Not yet".
-    Decline,
+    /// Yes to the card with this number. It does nothing if another card shows, or none.
+    Approve(u64),
+    /// "Not yet" to the card with this number.
+    Decline(u64),
     Stop,
     Tick,
 }
@@ -155,6 +158,8 @@ pub enum Output {
     Browse(Browse),
     Show(Shown),
     /// The last output of a task. `result` is for Bolt, and `record` is what to keep in the chat.
+    /// After [`Input::Stop`] it comes at most 16 seconds later, whatever the pages do: 15 for the
+    /// page to answer the last act, and one for what may follow from that.
     Done {
         result: String,
         record: String,
@@ -194,8 +199,10 @@ pub enum Shown {
         index: usize,
         state: StepMark,
     },
-    /// The card that asks for an OK. It replaces any other.
+    /// The card that asks for an OK. It replaces any other. A card that is sent again keeps its
+    /// number; no two cards have the same.
     Approval {
+        id: u64,
         title: String,
         detail: String,
         confirm: String,
@@ -336,6 +343,7 @@ pub(crate) enum Question {
 
 #[derive(Debug)]
 struct Card {
+    id: u64,
     question: Question,
     reason: Reason,
     shows: Shown,
@@ -368,6 +376,8 @@ pub struct Task {
 
 /// Page requests are told apart by number, also those of a task that ended before this one.
 static LAST_REQUEST: AtomicU64 = AtomicU64::new(0);
+/// So are cards, for an answer that comes late.
+static LAST_CARD: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn new_request() -> RequestId {
     RequestId(LAST_REQUEST.fetch_add(1, Ordering::Relaxed) + 1)
@@ -488,8 +498,8 @@ impl Task {
             }
             Input::Pause => self.pause(now),
             Input::Resume => self.resume(),
-            Input::Approve => self.approve(now),
-            Input::Decline => self.decline(now),
+            Input::Approve(id) => self.approve(id, now),
+            Input::Decline(id) => self.decline(id, now),
             Input::Stop => self.close("The user stopped the task.", now),
         }
         self.go_on(now);
@@ -578,11 +588,16 @@ impl Task {
                 .is_some_and(|tab| tab.shared && tab.address == AddressState::Confirmed)
     }
 
-    /// What to call the site of a tab on a card.
-    pub(crate) fn site_name(&self, tab: TabId) -> String {
+    /// The site of the page in a tab, if it is certain and agents can go there at all.
+    pub(crate) fn site_of(&self, tab: TabId) -> Option<Site> {
         self.info(tab)
             .filter(|tab| tab.address == AddressState::Confirmed)
             .and_then(|tab| site(&tab.url))
+    }
+
+    /// What to call the site of a tab on a card.
+    pub(crate) fn site_name(&self, tab: TabId) -> String {
+        self.site_of(tab)
             .map_or("this page".to_string(), |site| site.to_string())
     }
 
@@ -674,24 +689,37 @@ impl Task {
                 let is_it = |question: &Question| matches!(question, Question::Dialog { id: one, .. } if *one == id);
                 self.questions.retain(|question| !is_it(question));
                 if self.card.as_ref().is_some_and(|card| is_it(&card.question)) {
-                    self.take_card(now);
+                    self.take_card(false, now);
                 }
             }
             PageNews::Opened { tab, opener } => {
                 let Some(guard) = self.guards.get(&opener) else {
                     return;
                 };
+                if self.guards.contains_key(&tab) {
+                    return;
+                }
+                let agent = guard.agent;
+                if self.guards.len() >= MAX_GUARDS {
+                    self.out.push(Output::Browse(Browse::Close(tab)));
+                    self.out.push(Output::Guard { tab, on: false });
+                    return;
+                }
                 // The engine guards the new window itself. Until agents can work with tabs, nothing
-                // opens in it.
-                let (agent, is_ending) = (guard.agent, guard.is_ending);
-                let is_open = self.info(tab).is_some();
-                self.guards.entry(tab).or_insert(Guarded {
+                // opens in it. One from a tab whose guard ends doesn't put off that end.
+                let (act, last) = if guard.is_ending {
+                    (guard.act, guard.last)
+                } else {
+                    (None, now)
+                };
+                let guard = Guarded {
                     agent,
-                    act: None,
-                    last: now,
-                    is_ending,
-                    is_open,
-                });
+                    act,
+                    last,
+                    is_ending: guard.is_ending,
+                    is_open: self.info(tab).is_some(),
+                };
+                self.guards.insert(tab, guard);
                 self.tell(
                     agent,
                     opener,
@@ -816,6 +844,9 @@ impl Task {
         self.is_paused = true;
         let text = Text::ours("Not done: the user paused the task first. Read the page again.");
         self.cancel_turns(None, false, &text, Went::Dropped);
+        if let Some(turn) = &mut self.turn {
+            turn.is_stopped = true;
+        }
         self.refuse_all(now, |_| true);
         self.out.push(Output::Show(Shown::Paused));
     }

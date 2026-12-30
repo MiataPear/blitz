@@ -178,9 +178,10 @@ const HARMLESS_ANYWHERE: &str = "全部评论, 查看评论, 查看全部评论,
 /// Chinese for so many comments. Without a number before it, it can mean "write a comment".
 const COUNTED: [&str; 3] = ["条评论", "則評論", "則留言"];
 
-/// "Undo" in Chinese, and what makes it "take access away".
+/// "Undo" in Chinese, which is "cancel" or "revoke" with nearly anything beside it. What it may have
+/// is the last step, or the action.
 const UNDO: [&str; 2] = ["撤销", "撤銷"];
-const ACCESS: [&str; 5] = ["访问", "訪問", "权限", "權限", "存取"];
+const UNDONE: [&str; 3] = ["", "上一步", "操作"];
 
 /// Chinese, Japanese and Korean, which count anywhere in a name.
 const ANYWHERE: &str = "购买, 購買, 購买, 买, 買, 支付, 付款, 缴费, 繳費, 结账, 結帳, 結賬, 结算, 結算, 下单, 下單, \
@@ -337,9 +338,8 @@ fn holds_word(name: &str) -> bool {
     if lists.anywhere.iter().any(|word| all.contains(word)) {
         return true;
     }
-    let holds_one = |words: &[&str]| words.iter().any(|word| all.contains(word));
-    if holds_one(&UNDO) && holds_one(&ACCESS) {
-        return true;
+    if let Some(undo) = UNDO.iter().find(|undo| all.contains(*undo)) {
+        return !UNDONE.iter().any(|what| all == format!("{undo}{what}"));
     }
     let mut rest: String = without_counts(&all)
         .chars()
@@ -539,7 +539,7 @@ fn marked_words(name: &str) -> Vec<String> {
 const SEAM: char = '\u{1f}';
 
 /// Text without case, accents, styles, or anything that can't be seen.
-fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     let mut folded = String::with_capacity(text.len());
     let mut last = Class::None;
     for c in text.chars().map(plain) {
@@ -673,7 +673,7 @@ pub(crate) fn plain(c: char) -> char {
 }
 
 /// The Latin letter that a Cyrillic or Greek one looks the same as.
-fn latin_twin(c: char) -> char {
+pub(crate) fn latin_twin(c: char) -> char {
     const TWINS: [(char, &str); 22] = [
         ('A', "АΑ"),
         ('B', "ВΒ"),
@@ -711,7 +711,7 @@ fn latin_twin(c: char) -> char {
 }
 
 /// Marks that go on the letter before them.
-fn is_mark(c: char) -> bool {
+pub(crate) fn is_mark(c: char) -> bool {
     matches!(c,
         '\u{300}'..='\u{36f}'
         | '\u{483}'..='\u{487}'
@@ -1260,6 +1260,25 @@ mod tests {
         ] {
             assert!(!is_consequential(name), "{name}");
         }
+    }
+
+    /// Only "undo" is harmless, and 撤销 is "cancel" or "revoke" with anything else.
+    #[test]
+    fn undo_is_harmless_only_alone() {
+        for name in
+            "撤销|撤銷|撤销上一步|撤銷上一步|撤销操作|撤銷操作| 撤销 |撤销 (操作)".split('|')
+        {
+            assert!(!is_consequential(name), "{name}");
+        }
+        let missed: Vec<&str> =
+            "撤销订单|撤銷訂單|撤销交易|撤销账户|撤销令牌|撤销密钥|撤销 API 密钥|撤销证书|\
+            撤销邀请|撤销会话|撤销投票|撤销 1234|撤销访问|撤销 撤销|操作撤销|撤销上一步操作|撤销 x|\
+            我要撤销"
+                .split('|')
+                .map(str::trim)
+                .filter(|name| !is_consequential(name))
+                .collect();
+        assert_eq!(missed, [""; 0]);
     }
 
     const LONGER: &str = "지금 게시|글 게시|Pubblica recensione|Geschiedenis wissen|Chat wissen|\

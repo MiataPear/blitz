@@ -393,6 +393,26 @@ fn address(url: &str) -> String {
     shown(&bare(url), MAX_ADDRESS)
 }
 
+/// A title for a model. Pages without one are often called by their address, which may hold
+/// something private.
+fn titled_as(title: &str, most: usize) -> String {
+    let title = shown(title, usize::MAX);
+    let words: Vec<String> = title.split(' ').map(without_private_part).collect();
+    shown(&words.join(" "), most)
+}
+
+fn without_private_part(word: &str) -> String {
+    if word.contains("://") {
+        return bare(word);
+    }
+    let (address, rest) = word.split_at(word.find(['?', '#']).unwrap_or(word.len()));
+    if rest.len() > 1 && address.contains(['.', '/']) {
+        address.to_string()
+    } else {
+        word.to_string()
+    }
+}
+
 const fn kind_name(kind: &ItemKind) -> &'static str {
     match kind {
         ItemKind::Link => "link",
@@ -407,7 +427,7 @@ const fn kind_name(kind: &ItemKind) -> &'static str {
 }
 
 fn titled(page: &PageReading) -> String {
-    let mut text = format!("Title: {}", shown(&page.title, MAX_LINE));
+    let mut text = format!("Title: {}", titled_as(&page.title, MAX_LINE));
     if !page.url.is_empty() {
         let _ = write!(text, "\nAddress: {}", address(&page.url));
     }
@@ -509,7 +529,7 @@ pub(crate) fn found(tab: TabId, items: &[Item]) -> Text {
 
 /// A tab in the answer to `list_tabs`: its number and state, then its title and address.
 pub(crate) fn tab_line(title: &str, url: &str) -> String {
-    let title = shown(title, 100);
+    let title = titled_as(title, 100);
     if url.is_empty() {
         format!("“{title}”, address not certain")
     } else {
