@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Adverts</title>
+    <script src="/ads/banner.js"></script>
+  </head>
+  <body>
+    <img src="/ads/pixel.png" alt="" />
+    <iframe src="/ads/frame.html"></iframe>
+    <img src="/picture.png" alt="" />
+    <form method="post" action="/ads/order">
+      <label>Item <input name="item" /></label>
+      <button>Order</button>
+    </form>
+    <button id="track">Track</button>
+    <p id="tracked"></p>
+    <script>
+      document.getElementById("track").onclick = () => {
+        const say = (text) => () => (document.getElementById("tracked").textContent = text);
+        fetch("/ads/track", { method: "POST" }).then(say("Was tracked"), say("Was not tracked"));
+      };
+    </script>
+  </body>
+</html>

@@ -311,7 +311,7 @@ the real pages out, and the script says so at the end.
 | --- | --- | --- |
 | Stop | Works once a page starts arriving. Servo 0.9 can't cancel a request the server hasn't answered, so the button stays Refresh until then | Report loading from the request on, once Servo can abort it |
 | Load failures | Servo shows its own error page in the page area | Set `UiModel::page_error` once Servo reports failed loads |
-| Ad blocking | The switch works; nothing is blocked and counts stay at 0 | Fill `UiModel::protection` and act on `UiState::blocking_paused` |
+| Ad blocking | EasyList and EasyPrivacy rules stop ads and trackers before they are requested. The switch pauses that for every site | `blocks` and `load_web_resource` in `crates/blitz-engine/src/servo_backend.rs`, and [adblock.md](adblock.md) |
 | Agents in frames and rich text boxes | Agents say that they can't use them | `page.js`, and `dom_exec_command_enabled` once Servo handles it well |
 | Downloads | Panel UI works with empty and active rows; commands log only | `UiCommand::{CancelDownload, OpenDownload, RetryDownload}` in `blitz-app/src/app.rs` |
 

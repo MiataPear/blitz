@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use blitz_adblock::{CompiledList, ContentBlocker, FilterList};
 use blitz_core::TabId;
 use blitz_core::page::{
     Choice, ControlId, DialogAnswer, DialogKind, HeldId, HeldWhat, Item, ItemKind, ItemRef,
@@ -156,6 +157,7 @@ impl Browser {
             isolation: IsolationMode::SingleProcess,
             enable_sandbox: false,
             https_first: false,
+            http_disk_cache_path: None,
         };
         let context: Rc<dyn RenderingContext> = Rc::new(context);
         let log = Log::default();
@@ -522,6 +524,8 @@ fn pages_in_servo() {
     your_click_cancels_a_running_agent_act(&mut browser);
     mouse_move_and_wheel_do_not_cancel_a_running_agent_act(&mut browser);
     liar_truncated_form_action_and_get_forms(&mut browser);
+    the_last_tab_can_be_closed_and_opened_again(&mut browser);
+    adverts_are_blocked_while_an_order_waits(&mut browser);
     closing_the_browser_refuses_what_is_held(browser);
 }
 
@@ -1408,6 +1412,89 @@ fn a_submission_waits_for_an_answer(browser: &mut Browser) {
     browser.stay_quiet();
     assert_eq!(browser.asked("/sent"), [format!("POST {sent} name=Ada")]);
     assert_ne!(browser.read(0).title, "Leave");
+}
+
+/// Without a tab the surface that pages are painted on shrinks, and it has to grow back.
+fn the_last_tab_can_be_closed_and_opened_again(browser: &mut Browser) {
+    browser.engine.set_guarded(TAB, false);
+    for tab in 1..10 {
+        browser.engine.destroy_webview(TabId(tab));
+    }
+    for _ in 0..3 {
+        assert_eq!(browser.engine.live_view_count(), 0);
+        browser.stay_quiet();
+        browser.open("leave.html?other=/form.html");
+        click(browser, "Count");
+        browser.wait_to_read("Counted 1");
+        browser.engine.destroy_webview(TAB);
+    }
+    browser.open("form.html");
+}
+
+/// The ad blocker and the check of what agents send see the same requests.
+fn adverts_are_blocked_while_an_order_waits(browser: &mut Browser) {
+    const ADVERTS: [&str; 4] = [
+        "/ads/banner.js",
+        "/ads/pixel.png",
+        "/ads/frame.html",
+        "/ads/track",
+    ];
+    let blocker = Rc::new(ContentBlocker::default());
+    for (list, rules) in [(FilterList::Ads, "/ads/*"), (FilterList::Trackers, "")] {
+        let compiled = CompiledList::compile(list, rules.to_string());
+        blocker.load(&compiled).expect("the rules");
+    }
+    browser.engine.attach_blocker(Rc::clone(&blocker));
+    browser.engine.set_guarded(TAB, false);
+    browser.log.lock().expect("the log").clear();
+    browser.open("adverts.html");
+    browser.engine.set_guarded(TAB, true);
+    click(browser, "Track");
+    browser.wait_to_read("Was not tracked");
+    browser.wait_until_asked("/picture.png");
+    for advert in ADVERTS {
+        assert_eq!(browser.asked(advert), [""; 0], "{advert}");
+    }
+    // Servo can ask twice for a script: once ahead of time, and again when it gets there.
+    let count = blocker.blocked(FilterList::Ads);
+    assert!((4..=6).contains(&count), "{count}");
+
+    // The rules match the order's address too, but where a tab goes is not up to them. It waits.
+    let order = format!("{}/ads/order", browser.site);
+    browser.act("Item", type_in("Lamp", true));
+    click(browser, "Order");
+    let (refused, what) = browser.next_held(TAB);
+    assert_eq!(what, submission(order.clone()));
+    browser.stay_quiet();
+    browser.refuse(TAB, refused);
+    browser.stay_quiet();
+    assert_eq!(browser.asked("/ads/order"), [""; 0]);
+
+    click(browser, "Order");
+    let (allowed, what) = browser.next_held(TAB);
+    assert_eq!(what, submission(order.clone()));
+    browser.engine.answer_held(allowed, true);
+    browser.wait_until_asked("/ads/order");
+    browser.stay_quiet();
+    assert_eq!(
+        browser.asked("/ads/order"),
+        [format!("POST {order} item=Lamp")]
+    );
+    assert_eq!(blocker.blocked(FilterList::Ads), count);
+
+    // The tab still opens pages, and a pause lets everything through.
+    browser.engine.set_guarded(TAB, false);
+    blocker.set_paused(true);
+    browser.open("adverts.html");
+    browser.engine.set_guarded(TAB, true);
+    click(browser, "Track");
+    browser.wait_to_read("Was tracked");
+    for advert in ADVERTS {
+        browser.wait_until_asked(advert);
+    }
+    assert_eq!(blocker.blocked(FilterList::Ads), count);
+    browser.engine.set_guarded(TAB, false);
+    browser.engine.attach_blocker(Rc::default());
 }
 
 fn pages_wait_for_an_answer(browser: &mut Browser) {

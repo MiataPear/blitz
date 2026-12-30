@@ -18,7 +18,7 @@ use std::error::Error;
 
 use winit::event_loop::EventLoop;
 
-use crate::app::App;
+use crate::app::{App, UserEvent};
 use crate::backend::Backend;
 
 #[cfg(all(feature = "dhat-heap", not(feature = "servo-backend")))]
@@ -67,7 +67,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         event_loop.run_app(&mut app)?;
         return app.finish();
     }
-    let mut app = App::new(Backend::open(), proxy);
+    let mut backend = Backend::open();
+    let updates = proxy.clone();
+    backend.start_filter_updates(move |update| {
+        // Fails only while Blitz is closing, when filters no longer matter.
+        let _ = updates.send_event(UserEvent::Filters(update));
+    });
+    let mut app = App::new(backend, proxy);
     event_loop.run_app(&mut app)?;
     app.finish()
 }

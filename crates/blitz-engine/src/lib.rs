@@ -11,8 +11,11 @@ mod popups;
 pub mod servo_backend;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Instant;
 
+use blitz_adblock::{ContentBlocker, ResourceKind, ResourceRequest, Verdict};
 use blitz_config::SecurityConfig;
 use blitz_core::TabId;
 use blitz_core::page::{
@@ -80,6 +83,7 @@ pub enum EngineEvent {
     NewFrameReady {
         tab_id: TabId,
     },
+    ContentBlocked,
     OpenNewTab {
         url: String,
     },
@@ -103,11 +107,22 @@ pub enum IsolationMode {
 }
 
 /// Engine startup settings derived from user security preferences.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
     pub isolation: IsolationMode,
     pub enable_sandbox: bool,
     pub https_first: bool,
+    /// Optional SQLite file path for Servo's on-disk HTTP cache (reduces in-RAM cache pressure).
+    pub http_disk_cache_path: Option<PathBuf>,
+}
+
+impl EngineConfig {
+    /// Configure an on-disk HTTP cache file path for the rendering engine.
+    #[must_use]
+    pub fn with_http_disk_cache(mut self, path: PathBuf) -> Self {
+        self.http_disk_cache_path = Some(path);
+        self
+    }
 }
 
 impl From<&SecurityConfig> for EngineConfig {
@@ -120,6 +135,7 @@ impl From<&SecurityConfig> for EngineConfig {
             },
             enable_sandbox: cfg.enable_sandbox,
             https_first: cfg.https_first,
+            http_disk_cache_path: None,
         }
     }
 }
@@ -217,6 +233,14 @@ pub trait WebEngine {
         Vec::new()
     }
 
+    /// Share the blocker to consult before every network request.
+    fn attach_blocker(&mut self, blocker: Rc<ContentBlocker>);
+
+    /// `true` only if this engine cancels the requests its blocker rejects.
+    ///
+    /// Filter lists are downloaded, and the UI claims protection, based on this answer.
+    fn blocks_requests(&self) -> bool;
+
     /// When the event loop has to be pumped at the latest, if nothing wakes it before.
     fn wakes_at(&self) -> Option<Instant> {
         None
@@ -241,6 +265,8 @@ pub struct MockEngine {
     events: Vec<EngineEvent>,
     dns: DnsResolver,
     journal: Option<Vec<MockCall>>,
+    blocker: Rc<ContentBlocker>,
+    blocks_requests: bool,
 }
 
 /// Something that a [`MockEngine`] was told to do.
@@ -271,6 +297,8 @@ impl MockEngine {
             events: Vec::new(),
             dns: DnsResolver::system(256, 600),
             journal: None,
+            blocker: Rc::default(),
+            blocks_requests: false,
         }
     }
 
@@ -292,6 +320,33 @@ impl MockEngine {
         if let Some(journal) = &mut self.journal {
             journal.push(call);
         }
+    }
+
+    /// Act like an engine that loads resources and honours the blocker, for tests.
+    #[must_use]
+    pub const fn with_request_blocking(mut self) -> Self {
+        self.blocks_requests = true;
+        self
+    }
+
+    /// Pretend the page in `tab_id` wants to load `url`, and return what happens to the request.
+    pub fn simulate_request(
+        &self,
+        tab_id: TabId,
+        url: &str,
+        kind: ResourceKind,
+    ) -> Result<Verdict, EngineError> {
+        let page_url = self
+            .current_url(tab_id)
+            .ok_or(EngineError::UnknownTab(tab_id))?;
+        if !self.blocks_requests {
+            return Ok(Verdict::Allow);
+        }
+        Ok(self.blocker.check(&ResourceRequest {
+            url,
+            page_url,
+            kind,
+        }))
     }
 
     /// Borrow the engine's bounded DNS resolver.
@@ -435,6 +490,14 @@ impl WebEngine for MockEngine {
         self.note(MockCall::AnswerDropdown(id, chosen));
     }
 
+    fn attach_blocker(&mut self, blocker: Rc<ContentBlocker>) {
+        self.blocker = blocker;
+    }
+
+    fn blocks_requests(&self) -> bool {
+        self.blocks_requests
+    }
+
     fn spin_event_loop(&mut self) {}
 
     fn reclaim_memory(&mut self) {
@@ -457,6 +520,7 @@ mod tests {
             isolation: IsolationMode::MultiProcessSandboxed,
             enable_sandbox: true,
             https_first: true,
+            http_disk_cache_path: None,
         };
         let mut engine = MockEngine::new(cfg);
         let vp = ViewportRect {
@@ -487,6 +551,7 @@ mod tests {
             isolation: IsolationMode::SingleProcess,
             enable_sandbox: false,
             https_first: false,
+            http_disk_cache_path: None,
         });
         let (tab, request) = (TabId(1), RequestId(7));
         engine.page_request(tab, request, PageRequest::Read { from: 0 });

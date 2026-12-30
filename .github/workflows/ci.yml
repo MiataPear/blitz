@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Linux UI & system libraries
+      - name: Install Linux UI, audio, and system libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -31,6 +31,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Run Clippy without Servo (UI-only / voice / capture check)
+        run: cargo clippy -p blitz-app --no-default-features --features capture,voice --all-targets -- -D warnings
 
   # Runs fast Windows + Linux CI on every push/PR; macOS is verified locally via `./scripts/check.sh`
   # to avoid GitHub's slow macOS runner queue.
@@ -43,7 +45,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Linux UI & system libraries
+      - name: Install Linux UI, audio, and system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update

@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use blitz_assistant::{Details, Turn};
+use blitz_runtime::blitz_adblock::{FilterStore, FilterUpdate, FilterUpdater, HttpSource};
 use blitz_runtime::blitz_config::{AssistantConfig, BlitzConfig, SearchEngine};
 use blitz_runtime::blitz_core::TabId;
 use blitz_runtime::blitz_core::page::{
@@ -56,7 +57,11 @@ pub struct Backend {
     deadlines: Vec<(Instant, Option<RequestId>)>,
     /// See [`Self::front`].
     front: Option<TabId>,
+    filter_updater: Option<FilterUpdater>,
     pub model: UiModel,
+    /// Numbers to show instead of the real ones in design screenshots.
+    #[cfg(feature = "capture")]
+    pub sample_protection: Option<blitz_ui::Protection>,
 }
 
 impl Backend {
@@ -112,6 +117,9 @@ impl Backend {
             may_have_answered: false,
             deadlines: Vec::new(),
             front: None,
+            filter_updater: None,
+            #[cfg(feature = "capture")]
+            sample_protection: None,
         };
         backend.refresh();
         backend.list_chats();
@@ -142,8 +150,15 @@ impl Backend {
             return;
         };
         let (config, storage) = mock_ctrl.into_parts();
+        let mut engine_config = EngineConfig::from(&config.security);
+        // A throwaway profile, such as the demo's or a test's, has no file and leaves none behind.
+        if let Some(dir) = self.config_path.as_deref().and_then(Path::parent)
+            && std::fs::create_dir_all(dir).is_ok()
+        {
+            engine_config = engine_config.with_http_disk_cache(dir.join("http-cache.sqlite3"));
+        }
         let mut servo_engine = ServoEngine::new(
-            EngineConfig::from(&config.security),
+            engine_config,
             offscreen,
             waker,
             scale_factor,
@@ -201,6 +216,37 @@ impl Backend {
             Some(EngineController::Mock(ctrl)) => ctrl.engine_mut(),
             _ => panic!("the engine has real pages"),
         }
+    }
+
+    /// Download the filter lists and keep them fresh, once the web engine can use them.
+    pub fn start_filter_updates(&mut self, deliver: impl FnMut(FilterUpdate) + Send + 'static) {
+        if self.filter_updater.is_some() || !self.model.protection.connected {
+            return;
+        }
+        let store = profile_dir().map(|dir| FilterStore::new(dir.join("filters")));
+        match FilterUpdater::start(HttpSource::default(), store, deliver) {
+            Ok(updater) => self.filter_updater = Some(updater),
+            Err(error) => eprintln!("blitz: ads won't be blocked this session: {error}"),
+        }
+    }
+
+    /// Use a filter list that arrived from the background, or log why it did not.
+    pub fn apply_filter_update(&mut self, update: FilterUpdate) {
+        match update {
+            Ok(filters) => {
+                let result = match self.controller.as_ref() {
+                    Some(EngineController::Mock(ctrl)) => ctrl.load_filters(&filters),
+                    #[cfg(feature = "servo-backend")]
+                    Some(EngineController::Servo(ctrl)) => ctrl.load_filters(&filters),
+                    None => Ok(()),
+                };
+                if let Err(error) = result {
+                    eprintln!("blitz: {error}");
+                }
+            }
+            Err(error) => eprintln!("blitz: {error}"),
+        }
+        self.refresh();
     }
 
     pub const fn window_size(&self) -> (u32, u32) {
@@ -666,6 +712,10 @@ impl Backend {
 
     fn refresh(&mut self) {
         self.model.apply_snapshot(self.snapshot());
+        #[cfg(feature = "capture")]
+        if let Some(sample) = self.sample_protection {
+            self.model.protection = sample;
+        }
         match self.load_lists() {
             Ok(()) => {}
             Err(error) => eprintln!("blitz: could not read bookmarks or history: {error}"),

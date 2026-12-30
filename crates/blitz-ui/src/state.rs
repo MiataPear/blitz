@@ -1808,7 +1808,9 @@ impl Ui {
                 let on = if self.state.blocking_paused { 0.0 } else { 1.0 };
                 let duration = self.motion_duration(motion::MOVE);
                 self.switch_motion.go(on, duration, Easing::InOut, now);
-                Vec::new()
+                vec![UiCommand::Browser(BrowserCommand::SetBlockingPaused(
+                    self.state.blocking_paused,
+                ))]
             }
             Target::Row(index) => match self.row_action(index) {
                 Some(action) => self.run_row(action, model, now),

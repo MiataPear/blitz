@@ -303,8 +303,15 @@ fn shield_popover_toggles_and_closes_on_outside_click() {
     let mut app = Harness::new(&[NEW_TAB_URL]);
     app.click(Target::Shield);
     assert_eq!(app.ui.state.open_popover(), Some(PopoverKind::Shield));
-    app.click(Target::ToggleBlocking);
-    assert!(app.ui.state.blocking_paused);
+    for paused in [true, false, true] {
+        assert_eq!(
+            app.click(Target::ToggleBlocking),
+            [UiCommand::Browser(BrowserCommand::SetBlockingPaused(
+                paused
+            ))]
+        );
+        assert_eq!(app.ui.state.blocking_paused, paused);
+    }
     assert_eq!(app.ui.state.open_popover(), Some(PopoverKind::Shield));
 
     // The same button closes it again instead of reopening it.

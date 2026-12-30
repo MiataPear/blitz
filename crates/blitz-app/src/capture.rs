@@ -66,6 +66,14 @@ const BOOKMARKS: [(&str, &str, &str); 9] = [
     ("Repository", "https://github.com/MiataPear/blitz", "Blitz"),
 ];
 
+/// What the shield shows in design screenshots.
+const SAMPLE_PROTECTION: Protection = Protection {
+    connected: true,
+    filters_ready: true,
+    ads_blocked: 24,
+    trackers_blocked: 12,
+};
+
 /// Options parsed from the command line.
 #[derive(Debug)]
 pub struct Capture {
@@ -179,6 +187,7 @@ impl Capture {
             _ => 0,
         };
         let id = backend.model.tabs[tab].id;
+        backend.sample_protection = Some(SAMPLE_PROTECTION);
         backend.dispatch(BrowserCommand::ActivateTab(id));
         if self.scene == "address-in-doubt" {
             let title = backend.model.tabs[tab].title.clone();
@@ -195,11 +204,6 @@ impl Capture {
         let model = &mut backend.model;
         model.clock = "21:08".to_string();
         model.now_unix_secs = chrono::Local::now().timestamp();
-        model.protection = Protection {
-            connected: true,
-            ads_blocked: 24,
-            trackers_blocked: 12,
-        };
         model.ai_connected = self.scene != "ai-disconnected";
         model.voice_ready = true;
         ui.state.motion_paused = false;

@@ -74,12 +74,21 @@ pub(crate) const BUTTERFLIES: [Butterfly; 7] = [
     butterfly(4.0, (95.4, 435.2), -14.0, 0.31),
 ];
 
-/// GPU resources that belong to one canvas: icons and pre-rendered wallpaper art.
+/// Cached ASCII clock texture rendered once per minute at the active display scale.
+#[derive(Debug)]
+pub(crate) struct ClockImage {
+    pub(crate) time: String,
+    pub(crate) scale: f32,
+    pub(crate) image: ImageId,
+}
+
+/// GPU resources that belong to one canvas: icons and pre-rendered start page art.
 #[derive(Debug, Default)]
 pub struct Artwork {
     pub(crate) icons: IconSet,
     pub(crate) butterflies: Vec<ImageId>,
     butterfly_scale: f32,
+    pub(crate) clock: Option<ClockImage>,
 }
 
 impl Artwork {
@@ -88,6 +97,19 @@ impl Artwork {
         for image in self.butterflies.drain(..) {
             canvas.delete_image(image);
         }
+    }
+
+    /// Free the cached start page clock.
+    fn release_clock<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
+        if let Some(clock) = self.clock.take() {
+            canvas.delete_image(clock.image);
+        }
+    }
+
+    /// Free everything that only the start page shows.
+    pub fn release_start_page<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
+        self.release_wallpaper(canvas);
+        self.release_clock(canvas);
     }
 
     /// Render each butterfly once, upright, at 1.5 times the display resolution.
@@ -131,6 +153,72 @@ impl Artwork {
             self.butterflies.push(image);
         }
     }
+
+    /// Render the ASCII clock once per minute to a texture (avoiding ~600 glyph draws per frame).
+    fn prepare_clock<R: Renderer>(
+        &mut self,
+        canvas: &mut Canvas<R>,
+        ui: &mut Ui,
+        time: &str,
+        rect: Rect,
+        scale: f32,
+    ) {
+        let art_scale = rect.w / crate::clock::width(time).max(1.0);
+        let tex_scale = (scale * art_scale).max(0.5);
+        if self
+            .clock
+            .as_ref()
+            .is_some_and(|c| c.time == time && c.scale.to_bits() == tex_scale.to_bits())
+        {
+            return;
+        }
+        self.release_clock(canvas);
+        let base_w = crate::clock::width(time);
+        if base_w <= 0.0 {
+            return;
+        }
+        let width = ((base_w + 4.0) * tex_scale).ceil() as usize;
+        let height = (crate::clock::HEIGHT * tex_scale).ceil() as usize;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let flags = ImageFlags::FLIP_Y | ImageFlags::PREMULTIPLIED;
+        let Ok(image) = canvas.create_image_empty(width, height, PixelFormat::Rgba8, flags) else {
+            return;
+        };
+        canvas.save();
+        canvas.reset();
+        canvas.set_render_target(RenderTarget::Image(image));
+        canvas.clear_rect(
+            0,
+            0,
+            width as u32,
+            height as u32,
+            Color::rgbaf(0.0, 0.0, 0.0, 0.0),
+        );
+        canvas.scale(tex_scale, tex_scale);
+        let style = crate::clock::DIGIT_TEXT;
+        let lift = (crate::clock::ROW_HEIGHT - style.line_height().round()) / 2.0;
+        let mut x = 0.0;
+        for digit in crate::clock::digits(time) {
+            for (row, letters) in digit.rows.iter().enumerate() {
+                if !letters.is_empty() {
+                    let top = digit.top + row as f32 * crate::clock::ROW_HEIGHT + lift;
+                    let left = x + digit.left;
+                    ui.text
+                        .draw(canvas, letters, style, theme::TEXT_CLOCK, left, top);
+                }
+            }
+            x += digit.width;
+        }
+        canvas.set_render_target(RenderTarget::Screen);
+        canvas.restore();
+        self.clock = Some(ClockImage {
+            time: time.to_string(),
+            scale: tex_scale,
+            image,
+        });
+    }
 }
 
 impl Ui {
@@ -164,14 +252,19 @@ impl Ui {
         if !self.popover_motion.is_active(now) {
             self.closing = None;
         }
-        if self.scene.start.is_some() && self.state.wallpaper {
-            artwork.prepare(canvas, self, scale);
+        if let Some(clock) = self.scene.start.as_ref().map(|start| start.clock) {
+            if self.state.wallpaper {
+                artwork.prepare(canvas, self, scale);
+            } else {
+                artwork.release_wallpaper(canvas);
+            }
+            artwork.prepare_clock(canvas, self, &model.clock, clock, scale);
         } else {
-            artwork.release_wallpaper(canvas);
+            artwork.release_start_page(canvas);
         }
 
-        canvas.set_render_target(target);
         let (width, height) = (canvas.width(), canvas.height());
+        canvas.set_render_target(target);
         canvas.reset();
         // The engine's page lies underneath and shows through wherever nothing is drawn.
         let background = if model.engine_paints_page && self.scene.shows_web_page() {

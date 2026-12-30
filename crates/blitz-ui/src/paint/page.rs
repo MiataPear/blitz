@@ -140,8 +140,20 @@ impl<R: Renderer> Painter<'_, R> {
         self.wallpaper_controls(start.controls);
     }
 
-    /// Figma component: `Blitz / Clock digit`.
+    /// Figma component: `Blitz / Clock digit` (rendered from the cached per-minute texture).
     fn clock(&mut self, rect: Rect) {
+        if let Some(cached) = &self.art.clock {
+            let base_w = clock::width(&cached.time).max(1.0);
+            let scale = rect.w / base_w;
+            let w = (base_w + 4.0) * scale;
+            let h = clock::HEIGHT * scale;
+            let mut path = Path::new();
+            path.rect(rect.x, rect.y, w, h);
+            let paint =
+                Paint::image(cached.image, rect.x, rect.y, w, h, 0.0, 1.0).with_anti_alias(false);
+            self.canvas.fill_path(&path, &paint);
+            return;
+        }
         let time = self.model.clock.as_str();
         let scale = rect.w / clock::width(time).max(1.0);
         let style = TextStyle {

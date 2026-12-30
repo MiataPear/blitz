@@ -2,7 +2,8 @@
 //!
 //! Built behind the `servo-backend` Cargo feature so fast headless unit tests and CI
 //! continue using [`crate::MockEngine`], while desktop Blitz renders real HTML5, CSS3,
-//! and `SpiderMonkey` `JavaScript` directly into `Scene::page` with zero-copy GPU blitting.
+//! and `SpiderMonkey` `JavaScript` directly into `Scene::page` with zero-copy GPU blitting
+//! and live [`blitz_adblock::ContentBlocker`] request interception.
 
 #[cfg(not(feature = "servo-backend"))]
 mod placeholder {
@@ -16,7 +17,7 @@ mod placeholder {
 
     impl ServoEmbedderPlaceholder {
         /// Attempt to initialize the Servo engine backend.
-        pub fn try_new(config: EngineConfig) -> Result<Self, EngineError> {
+        pub fn try_new(config: &EngineConfig) -> Result<Self, EngineError> {
             let _ = config;
             Err(EngineError::ServoUnavailable)
         }
@@ -40,6 +41,7 @@ mod live {
     use std::sync::Once;
     use std::time::{Duration, Instant};
 
+    use blitz_adblock::{ContentBlocker, ResourceKind, ResourceRequest, Verdict};
     use blitz_core::TabId;
     use blitz_core::page::{
         Choice, ControlId, DialogAnswer, HeldId, HeldWhat, ItemKind, ItemRef, PageAction,
@@ -55,8 +57,8 @@ mod live {
         LoadStatus, Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
         MouseMoveEvent, NamedKey, OffscreenRenderingContext, Opts, Preferences, RenderingContext,
         SelectElement, SelectElementOption, SelectElementOptionOrOptgroup, Servo, ServoBuilder,
-        TraversalId, WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
-        WebViewPoint,
+        ServoUrl, TraversalId, WebResourceLoad, WebResourceRequest, WebResourceResponse, WebView,
+        WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint,
     };
     use url::Url;
 
@@ -221,7 +223,11 @@ mod live {
 
     struct SharedState {
         webview_to_tab: RefCell<HashMap<WebViewId, TabId>>,
+        /// The page of each WebView, or the one on its way, for the ad blocker's rules only. What a
+        /// person or an agent is told comes from `report_address`.
+        webview_urls: RefCell<HashMap<WebViewId, String>>,
         last_history_index: RefCell<HashMap<WebViewId, usize>>,
+        blocker: RefCell<Rc<ContentBlocker>>,
         events: RefCell<Vec<EngineEvent>>,
         active_cursor: Cell<PageCursor>,
         animating_views: RefCell<HashMap<WebViewId, bool>>,
@@ -262,7 +268,9 @@ mod live {
         fn new() -> Self {
             Self {
                 webview_to_tab: RefCell::new(HashMap::new()),
+                webview_urls: RefCell::new(HashMap::new()),
                 last_history_index: RefCell::new(HashMap::new()),
+                blocker: RefCell::new(Rc::default()),
                 events: RefCell::new(Vec::new()),
                 active_cursor: Cell::new(PageCursor::Default),
                 animating_views: RefCell::new(HashMap::new()),
@@ -288,6 +296,28 @@ mod live {
 
         fn tab_for(&self, webview: &WebView) -> Option<TabId> {
             self.webview_to_tab.borrow().get(&webview.id()).copied()
+        }
+
+        /// What this request is for, if the ad blocker rejects it. It never rejects a page of a tab.
+        fn blocks(&self, view: WebViewId, request: &WebResourceRequest) -> Option<ResourceKind> {
+            let url = request.url.as_str();
+            let pages = self.webview_urls.borrow();
+            let page_url = pages
+                .get(&view)
+                .map(String::as_str)
+                .or_else(|| request.referrer_url.as_ref().map(ServoUrl::as_str))
+                .unwrap_or(url);
+            let kind = map_resource_kind(request.is_for_main_frame, url, &request.destination);
+            let verdict = self.blocker.borrow().check(&ResourceRequest {
+                url,
+                page_url,
+                kind,
+            });
+            matches!(verdict, Verdict::Block(_)).then_some(kind)
+        }
+
+        fn expect_page(&self, view: WebViewId, url: &Url) {
+            self.webview_urls.borrow_mut().insert(view, url.to_string());
         }
 
         fn push(&self, event: EngineEvent) {
@@ -614,6 +644,7 @@ mod live {
                 // What a new tab shows before its first page.
                 return;
             }
+            self.shared.expect_page(view, url);
             let prev = self
                 .shared
                 .last_history_index
@@ -696,8 +727,23 @@ mod live {
         }
 
         /// Every request comes by here before it leaves the PC. Dropping `load` lets it go.
+        ///
+        /// The ad blocker looks first, so nobody is asked about a request that never leaves anyway.
         fn load_web_resource(&self, webview: WebView, load: WebResourceLoad) {
             let (view, holding) = (webview.id(), &self.shared.holding);
+            if let Some(kind) = self.shared.blocks(view, load.request()) {
+                let url = load.request().url.clone().into_url();
+                let blocked = load.intercept(WebResourceResponse::new(url));
+                if kind == ResourceKind::Subdocument {
+                    // Servo forgets a cancelled frame, and the page around it would load forever.
+                    // This one is empty.
+                    blocked.finish();
+                } else {
+                    blocked.cancel();
+                }
+                self.shared.push(EngineEvent::ContentBlocked);
+                return;
+            }
             if load.request().is_for_main_frame {
                 holding.page_requested(view, load.request().url.as_url());
                 self.shared.check(&webview);
@@ -781,6 +827,7 @@ mod live {
         shared: Rc<SharedState>,
         views: HashMap<TabId, WebView>,
         active_tab: Option<TabId>,
+        last_viewport: Option<ViewportRect>,
         scale_factor: f32,
         dns: DnsResolver,
         /// One at a time, as there is one mouse and one keyboard.
@@ -835,7 +882,7 @@ mod live {
             let _ = rendering_context.make_current();
 
             let opts = build_low_ram_opts();
-            let preferences = build_low_ram_preferences(config);
+            let preferences = build_low_ram_preferences(&config);
             let servo = ServoBuilder::default()
                 .opts(opts)
                 .preferences(preferences)
@@ -859,6 +906,7 @@ mod live {
                 shared,
                 views: HashMap::new(),
                 active_tab: None,
+                last_viewport: None,
                 scale_factor: scale_factor.max(1.0),
                 dns: DnsResolver::system(256, 600),
                 act: None,
@@ -1035,10 +1083,12 @@ mod live {
             url: Url,
             viewport: Option<ViewportRect>,
         ) -> &WebView {
-            if let Some(vp) = viewport {
+            if let Some(vp) = viewport.or(self.last_viewport) {
+                self.last_viewport = Some(vp);
                 self.resize_surface(vp);
             }
             if !self.views.contains_key(&tab_id) {
+                let first_page = url.clone();
                 let mut builder =
                     WebViewBuilder::new(&self.servo, Rc::clone(&self.rendering_context))
                         .url(url)
@@ -1052,6 +1102,7 @@ mod live {
                     .webview_to_tab
                     .borrow_mut()
                     .insert(webview.id(), tab_id);
+                self.shared.expect_page(webview.id(), &first_page);
                 if self.active_tab == Some(tab_id) {
                     webview.show();
                     webview.set_focused(true);
@@ -1073,9 +1124,27 @@ mod live {
                 if let Some(webview) = self.active_webview() {
                     webview.resize(size);
                 } else {
-                    self.rendering_context.resize(size);
+                    self.resize_unused_surface(size);
                 }
             }
+        }
+
+        /// Shrink the shared offscreen GPU surface to 1x1 when no live WebViews exist
+        /// (e.g. on `about:newtab` or after closing/hibernating all web tabs) to release
+        /// full-resolution IOSurface/VRAM memory.
+        fn shrink_offscreen_surface(&self) {
+            let minimal = dpi::PhysicalSize::new(1, 1);
+            if self.rendering_context.size() != minimal {
+                let _ = self.rendering_context.make_current();
+                self.resize_unused_surface(minimal);
+            }
+        }
+
+        /// Resize the surface while no WebView paints on it.
+        fn resize_unused_surface(&self, size: dpi::PhysicalSize<u32>) {
+            self.rendering_context.resize(size);
+            // Resizing can leave a GL error behind. Debug builds of Servo stop at the next WebView then.
+            let _ = self.rendering_context.gleam_gl_api().get_error();
         }
     }
 
@@ -1117,11 +1186,12 @@ mod live {
             url: &str,
             viewport: ViewportRect,
         ) -> Result<(), EngineError> {
-            self.resize_surface(viewport);
+            self.last_viewport = Some(viewport);
             if is_internal_chrome_url(url) {
                 self.destroy_webview(tab_id);
                 return Ok(());
             }
+            self.resize_surface(viewport);
             let parsed = Url::parse(url).map_err(|_| EngineError::InvalidUrl(url.to_string()))?;
             self.active_tab = Some(tab_id);
             let _ = self.ensure_webview(tab_id, parsed, Some(viewport));
@@ -1148,6 +1218,7 @@ mod live {
                 }
             }
             if let Some(webview) = self.views.get(&tab_id) {
+                self.shared.expect_page(webview.id(), &parsed);
                 self.shared.holding.open(webview.id(), parsed.clone());
                 if self.shared.holding.is_settling(webview.id()) {
                     self.shared.holding.want(webview.id(), parsed);
@@ -1186,6 +1257,10 @@ mod live {
         }
 
         fn resize(&mut self, tab_id: TabId, viewport: ViewportRect) -> Result<(), EngineError> {
+            self.last_viewport = Some(viewport);
+            if self.views.is_empty() {
+                return Ok(());
+            }
             self.resize_surface(viewport);
             if let Some(webview) = self.views.get(&tab_id) {
                 let size = dpi::PhysicalSize::new(viewport.width.max(1), viewport.height.max(1));
@@ -1203,6 +1278,7 @@ mod live {
                     .webview_to_tab
                     .borrow_mut()
                     .remove(&webview.id());
+                self.shared.webview_urls.borrow_mut().remove(&webview.id());
                 self.shared
                     .last_history_index
                     .borrow_mut()
@@ -1218,6 +1294,9 @@ mod live {
                     .borrow_mut()
                     .retain(|entry| entry.tab != tab_id);
                 drop(webview);
+                if self.views.is_empty() {
+                    self.shrink_offscreen_surface();
+                }
             }
             self.shared.drop_dropdowns(|one| one.tab == tab_id);
             self.shared
@@ -1260,6 +1339,14 @@ mod live {
             }
             self.views.insert(tab_id, webview);
             let _ = self.resize(tab_id, viewport);
+        }
+
+        fn attach_blocker(&mut self, blocker: Rc<ContentBlocker>) {
+            *self.shared.blocker.borrow_mut() = blocker;
+        }
+
+        fn blocks_requests(&self) -> bool {
+            true
         }
 
         fn set_guarded(&mut self, tab: TabId, guarded: bool) {
@@ -1430,9 +1517,14 @@ mod live {
         }
 
         fn reclaim_memory(&mut self) {
+            self.servo.network_manager().clear_cache();
             self.dns.clear();
+            if self.views.is_empty() {
+                self.shrink_offscreen_surface();
+            }
             self.views.shrink_to_fit();
             self.shared.webview_to_tab.borrow_mut().shrink_to_fit();
+            self.shared.webview_urls.borrow_mut().shrink_to_fit();
             self.shared.last_history_index.borrow_mut().shrink_to_fit();
             self.shared.animating_views.borrow_mut().shrink_to_fit();
         }
@@ -2209,24 +2301,55 @@ mod live {
         }
     }
 
-    fn build_low_ram_preferences(config: EngineConfig) -> Preferences {
-        // Aggressive, layout-safe SpiderMonkey GC limits (keep compacting GC off per servo#47577),
-        // lean HTTP memory cache, bounded worker pools, and a Servo 0.9 feature-accurate desktop
-        // User-Agent (`Firefox/109.0`, the last release prior to CSS `@container` queries, which
-        // Servo 0.9 does not yet evaluate in layout — preventing broken `@container`-gated layouts
-        // such as Google Search's overlapping left AI-mode rail).
+    fn build_low_ram_preferences(config: &EngineConfig) -> Preferences {
+        // Low-RAM Servo + SpiderMonkey tuning:
+        // - Keep compacting GC off per servo#47577, but cap per-ScriptThread JS heap (`192 MiB`),
+        //   enable per-zone GC, and tighten GC growth triggers so heavy SPAs (YouTube/Discord)
+        //   collect dead objects eagerly instead of ballooning.
+        // - Keep one page behind and one ahead alive instead of Servo's 20, so older ones close
+        //   their pipelines (Blitz keeps lightweight URL Back/Forward stacks in `TabManager`).
+        //   With none, a page's own `history.back()` loads again, and leaves the address in doubt
+        //   where nothing is wrong.
+        // - Shrink Servo's in-RAM HTTP cache from 2,000 responses (`UnitWeighter`) to 128 hot
+        //   responses and spill the rest to a 64 MiB SQLite disk cache.
+        // - Trim worker thread pools (Stylo, Tokio, WebRender, GlobalPool, Canvas) and disable
+        //   unused WebXR/Gamepad APIs to cut thread-stack and arena overhead.
+        // - Use a Servo 0.9 feature-accurate desktop User-Agent (`Firefox/109.0`, the last
+        //   release prior to CSS `@container` queries, which Servo 0.9 does not yet evaluate).
+        let disk_cache = config
+            .http_disk_cache_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut prefs = Preferences {
+            js_mem_max: 192,
+            js_mem_gc_per_zone_enabled: true,
             js_mem_gc_empty_chunk_count_min: 0,
-            js_mem_gc_high_frequency_heap_growth_max: 200,
-            js_mem_gc_high_frequency_high_limit_mb: 256,
-            js_mem_gc_high_frequency_low_limit_mb: 64,
+            js_mem_gc_high_frequency_heap_growth_max: 150,
+            js_mem_gc_high_frequency_heap_growth_min: 120,
+            js_mem_gc_low_frequency_heap_growth: 115,
+            js_mem_gc_high_frequency_high_limit_mb: 128,
+            js_mem_gc_high_frequency_low_limit_mb: 32,
             // Scripts leave little on the heap itself, but much beside it, such as their source.
             // Agents run many. With 16 or more, memory still grew after 30 tasks; less than 12 saved little.
             js_mem_gc_malloc_threshold_base_mb: 12,
-            network_http_cache_size: 2000,
+            js_mem_gc_urgent_threshold_mb: 8,
+            session_history_max_length: 1,
+            network_http_cache_size: 128,
+            network_http_disk_cache: disk_cache,
+            network_http_disk_cache_size: 64 * 1024 * 1024,
+            network_max_content_length: 2 * 1024 * 1024,
             network_enforce_tls_enabled: config.https_first,
-            thread_pool_async_runtime_workers_max: 4,
-            thread_pool_canvas_workers: 2,
+            layout_threads: 2,
+            thread_pool_workers_max: 2,
+            thread_pool_async_runtime_workers_max: 2,
+            thread_pool_webrender_workers_max: 2,
+            thread_pool_canvas_workers: 0,
+            dom_gamepad_enabled: false,
+            dom_webxr_enabled: false,
+            dom_webxr_glwindow_enabled: false,
+            dom_webxr_openxr_enabled: false,
+            dom_webxr_hands_enabled: false,
             embedder_name: "Blitz".to_string(),
             user_agent: compatibility_user_agent().to_string(),
             shell_background_color_rgba: PAGE_CANVAS_RGBA,
@@ -2247,6 +2370,32 @@ mod live {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/109.0"
         } else {
             "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/109.0"
+        }
+    }
+
+    fn map_resource_kind(
+        is_for_main_frame: bool,
+        url: &str,
+        destination: &impl fmt::Debug,
+    ) -> ResourceKind {
+        if is_for_main_frame {
+            return ResourceKind::Document;
+        }
+        if url.starts_with("ws://") || url.starts_with("wss://") {
+            return ResourceKind::WebSocket;
+        }
+        match format!("{destination:?}").as_str() {
+            "Document" | "Frame" | "IFrame" => ResourceKind::Subdocument,
+            "Script" | "Worker" | "SharedWorker" | "ServiceWorker" | "AudioWorklet"
+            | "PaintWorklet" => ResourceKind::Script,
+            "Style" => ResourceKind::Stylesheet,
+            "Image" => ResourceKind::Image,
+            "Font" => ResourceKind::Font,
+            "Audio" | "Video" | "Track" => ResourceKind::Media,
+            "Object" | "Embed" => ResourceKind::Object,
+            "None" => ResourceKind::Fetch,
+            "Report" => ResourceKind::Ping,
+            _ => ResourceKind::Other,
         }
     }
 
