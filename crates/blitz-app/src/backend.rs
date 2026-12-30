@@ -138,7 +138,7 @@ impl Backend {
             engine_config = engine_config.with_http_disk_cache(dir.join("http-cache.sqlite3"));
         }
         let mut servo_engine = ServoEngine::new(
-            engine_config,
+            &engine_config,
             offscreen,
             waker,
             scale_factor,
@@ -385,6 +385,16 @@ impl Backend {
             Some(EngineController::Mock(ctrl)) => ctrl.reclaim_memory(),
             #[cfg(feature = "servo-backend")]
             Some(EngineController::Servo(ctrl)) => ctrl.reclaim_memory(),
+            None => {}
+        }
+    }
+
+    /// Free page textures and unused heap. The page stays on screen.
+    pub fn release_idle_memory(&mut self) {
+        match self.controller.as_mut() {
+            Some(EngineController::Mock(ctrl)) => ctrl.release_idle_memory(),
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.release_idle_memory(),
             None => {}
         }
     }

@@ -1,6 +1,6 @@
 # Blitz Architecture
 
-Blitz is a native desktop web browser written in Rust focused on minimal RAM/CPU consumption, bounded caches, automatic tab hibernation, and process isolation—without Electron or Chromium.
+Blitz is a native desktop web browser written in Rust focused on minimal RAM/CPU consumption, bounded caches, and automatic tab hibernation—without Electron or Chromium.
 
 ## Workspace Crate Map
 
@@ -28,11 +28,13 @@ Blitz is a native desktop web browser written in Rust focused on minimal RAM/CPU
 - **Automatic tab hibernation:** Non-pinned background tabs exceeding `hibernate_after_secs` or `max_live_tabs` transition to `TabState::Hibernated`, triggering `WebEngine::destroy_webview` while retaining URL, title, history stack, and scroll offset.
 - **Bounded caches:** `BoundedCache<K, V>` enforces strict entry-count and byte caps via deterministic LRU eviction. SQLite runs in WAL mode with `PRAGMA cache_size = -2000` (~2 MiB cap).
 - **Honest protection:** The UI only claims to block ads, and filter lists are only downloaded, when `WebEngine::blocks_requests` is `true`.
-- **Process isolation:** `EngineConfig` defaults to `IsolationMode::MultiProcessSandboxed` for Servo's multiprocess + OS-sandboxing boundary.
+- **No sandbox yet:** Web pages run in Blitz's own process on every platform (`IsolationMode::SingleProcess`). A flaw in the web engine that a page can exploit reaches everything Blitz can reach, and a crash closes every tab. The `enable_multiprocess` and `enable_sandbox` settings have no effect: Servo 0.9 starts page processes without a sandbox on Apple Silicon and Windows, and panics if asked for one. Until pages have a restricted process of their own, no feature may act on a page's behalf by default.
+- **Memory of a quiet page:** Five seconds after a page last drew something, or when the window can't be seen, `WebEngine::release_idle_memory` frees WebRender's textures and glyphs and returns unused heap to macOS. The picture on screen stays, and is built again when the page next changes. This needs a small patch to Servo, in [vendor/servo-paint](../vendor/servo-paint/README.md).
 
 ## Profiling & Testing
 
 - **Local quality gate:** `./scripts/check.sh` runs `rustfmt`, `clippy --all-features -- -D warnings`, workspace unit + UI interaction tests, and `blitz-backend --smoke`.
+- **Memory on real pages (macOS):** `./scripts/memory.py --save before.json`, then `--compare before.json` after a change. Use it for every change meant to save memory.
 - **DHAT heap profiling:**
   ```bash
   cargo run --profile profiling -p blitz-runtime --features dhat-heap -- --smoke

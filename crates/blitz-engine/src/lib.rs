@@ -65,18 +65,20 @@ pub enum EngineEvent {
     },
 }
 
-/// Process-isolation strategy enforced by the engine backend.
+/// How web pages are kept apart from the browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolationMode {
-    /// Separate OS-sandboxed content processes per pipeline/site (Servo `--multiprocess`).
+    /// Pages in their own processes, held back by the operating system's sandbox. No engine
+    /// offers this yet.
     MultiProcessSandboxed,
-    /// Single-process embedding mode (lower IPC overhead for local testing).
+    /// Pages in Blitz's own process, with no sandbox around them.
     SingleProcess,
 }
 
 /// Engine startup settings derived from user security preferences.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
+    /// What the settings ask for. [`WebEngine::isolation_mode`] says what is in place.
     pub isolation: IsolationMode,
     pub enable_sandbox: bool,
     pub https_first: bool,
@@ -133,7 +135,7 @@ pub trait WebEngine {
     /// Human-readable engine name (e.g., `"Servo + SpiderMonkey"` or `"Blitz MockEngine"`).
     fn backend_name(&self) -> &'static str;
 
-    /// Active process isolation policy.
+    /// The isolation really in place, which may be less than the settings ask for.
     fn isolation_mode(&self) -> IsolationMode;
 
     /// Allocate a new rendering/JS WebView for `tab_id` and start loading `url`.
@@ -192,6 +194,11 @@ pub trait WebEngine {
 
     /// Release cached engine/network memory (e.g. DNS cache, decoded images) under memory pressure.
     fn reclaim_memory(&mut self) {}
+
+    /// Free everything the engine can build again, such as page textures and glyphs, and give
+    /// unused heap back to the system. The next change to the page takes a little longer to draw,
+    /// so call this once the page has gone quiet or can't be seen.
+    fn release_idle_memory(&mut self) {}
 
     /// Number of currently live engine WebViews.
     fn live_view_count(&self) -> usize;
@@ -299,7 +306,7 @@ impl WebEngine for MockEngine {
     }
 
     fn isolation_mode(&self) -> IsolationMode {
-        self.config.isolation
+        IsolationMode::SingleProcess
     }
 
     fn create_webview(
@@ -375,6 +382,8 @@ mod tests {
             http_disk_cache_path: None,
         };
         let mut engine = MockEngine::new(cfg);
+        // Asking for a sandbox does not make one.
+        assert_eq!(engine.isolation_mode(), IsolationMode::SingleProcess);
         let vp = ViewportRect {
             x: 0,
             y: 80,

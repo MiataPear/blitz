@@ -49,6 +49,13 @@ const WHEEL_NOTCH: f32 = 64.0;
 /// Periodic sweep interval for hibernating idle background tabs.
 const HIBERNATION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long a page has to stay the same before the memory used to draw it is freed.
+#[cfg(feature = "servo-backend")]
+const PAGE_QUIET: Duration = Duration::from_secs(5);
+/// Shortest time between two of those, for pages that change every few seconds.
+#[cfg(feature = "servo-backend")]
+const RELEASE_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Messages delivered to the event loop from other threads.
 #[derive(Debug)]
 pub enum UserEvent {
@@ -103,6 +110,13 @@ struct Clicks {
     count: u32,
 }
 
+/// When to free the memory used to draw a page that changed `now`.
+#[cfg(feature = "servo-backend")]
+fn release_after(now: Instant, last: Option<Instant>) -> Instant {
+    let quiet = now + PAGE_QUIET;
+    last.map_or(quiet, |last| quiet.max(last + RELEASE_INTERVAL))
+}
+
 /// The running browser.
 #[allow(clippy::struct_excessive_bools)] // Unrelated facts, not one state.
 pub struct App {
@@ -124,6 +138,9 @@ pub struct App {
     pace: Pace,
     next_minute: Instant,
     next_hibernation: Instant,
+    /// When to free the memory used to draw the page. `None` if nothing was drawn since.
+    next_release: Option<Instant>,
+    last_release: Option<Instant>,
     visible: bool,
     /// The last frame showed a live web page.
     live_page: bool,
@@ -167,6 +184,8 @@ impl App {
             pace: Pace::new(now),
             next_minute: now,
             next_hibernation: now + HIBERNATION_SWEEP_INTERVAL,
+            next_release: None,
+            last_release: None,
             visible: true,
             live_page: false,
             viewport: None,
@@ -233,7 +252,16 @@ impl App {
             self.backend.dispatch(BrowserCommand::TickHibernation);
             changed = true;
         }
+        if self.next_release.is_some_and(|at| now >= at) {
+            self.release_idle_memory(now);
+        }
         changed
+    }
+
+    fn release_idle_memory(&mut self, now: Instant) {
+        self.next_release = None;
+        self.last_release = Some(now);
+        self.backend.release_idle_memory();
     }
 
     /// Pump Servo and refresh chrome / request redraw when page state or frames update.
@@ -288,6 +316,7 @@ impl App {
             shell.gpu.release_chrome_target();
         }
         self.backend.reclaim_memory();
+        self.release_idle_memory(Instant::now());
     }
 
     fn update_cursor(&mut self) {
@@ -1242,6 +1271,8 @@ impl ApplicationHandler<UserEvent> for App {
                     // Wait 1.5s after first Servo frame so async fonts/images/JS settle cleanly.
                     self.live_capture_ready = Some(Instant::now() + Duration::from_millis(1500));
                 }
+                // Wait for the page to go quiet.
+                self.next_release = Some(release_after(Instant::now(), self.last_release));
                 self.redraw();
             }
         }
@@ -1366,6 +1397,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.refresh();
         }
         let mut wake = self.next_minute.min(self.next_hibernation);
+        if let Some(release) = self.next_release {
+            wake = wake.min(release);
+        }
         #[cfg(feature = "capture")]
         if let Some(cue) = self.demo.next() {
             wake = wake.min(cue);
@@ -1380,5 +1414,19 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+}
+
+#[cfg(all(test, feature = "servo-backend"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_that_keeps_changing_is_not_built_again_every_few_seconds() {
+        let now = Instant::now();
+        assert_eq!(release_after(now, None), now + PAGE_QUIET);
+        assert_eq!(release_after(now, Some(now)), now + RELEASE_INTERVAL);
+        let later = now + RELEASE_INTERVAL;
+        assert_eq!(release_after(later, Some(now)), later + PAGE_QUIET);
     }
 }

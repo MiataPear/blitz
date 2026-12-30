@@ -524,6 +524,11 @@ impl<E: WebEngine> BrowserController<E> {
         let _ = self.storage.reclaim_memory();
     }
 
+    /// Free what the engine can build again, once the page has gone quiet or can't be seen.
+    pub fn release_idle_memory(&mut self) {
+        self.engine.release_idle_memory();
+    }
+
     fn handle_open_tab(
         &mut self,
         raw_url: &str,

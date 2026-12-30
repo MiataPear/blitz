@@ -232,7 +232,6 @@ mod live {
     /// - Background tabs are hidden and unfocused (`hide()` / `set_focused(false)`), and
     ///   hibernated or closed tabs drop their `WebView` completely to free SpiderMonkey RAM.
     pub struct ServoEngine {
-        config: EngineConfig,
         servo: Servo,
         rendering_context: Rc<OffscreenRenderingContext>,
         delegate: Rc<BlitzWebViewDelegate>,
@@ -248,7 +247,7 @@ mod live {
     impl fmt::Debug for ServoEngine {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("ServoEngine")
-                .field("isolation", &self.config.isolation)
+                .field("isolation", &self.isolation_mode())
                 .field("live_views", &self.views.len())
                 .field("active_tab", &self.active_tab)
                 .field("scale_factor", &self.scale_factor)
@@ -260,7 +259,7 @@ mod live {
         /// Construct a live [`ServoEngine`] wired to an offscreen GPU context and host waker.
         #[must_use]
         pub fn new(
-            config: EngineConfig,
+            config: &EngineConfig,
             rendering_context: Rc<OffscreenRenderingContext>,
             waker: Box<dyn EventLoopWaker>,
             scale_factor: f32,
@@ -270,7 +269,7 @@ mod live {
             let _ = rendering_context.make_current();
 
             let opts = build_low_ram_opts();
-            let preferences = build_low_ram_preferences(&config);
+            let preferences = build_low_ram_preferences(config);
             let servo = ServoBuilder::default()
                 .opts(opts)
                 .preferences(preferences)
@@ -284,7 +283,6 @@ mod live {
             });
 
             Self {
-                config,
                 servo,
                 rendering_context,
                 delegate,
@@ -436,19 +434,8 @@ mod live {
         }
 
         fn isolation_mode(&self) -> IsolationMode {
-            // Single-process Constellation mode on platforms where Servo's gaol sandbox panics
-            // (macOS arm64 / Windows) to avoid crashes and cut baseline per-tab RAM.
-            if self.config.isolation == IsolationMode::MultiProcessSandboxed
-                && cfg!(all(
-                    not(target_os = "windows"),
-                    not(target_arch = "aarch64"),
-                    not(target_arch = "arm")
-                ))
-            {
-                IsolationMode::MultiProcessSandboxed
-            } else {
-                IsolationMode::SingleProcess
-            }
+            // Whatever the settings ask for, `build_low_ram_opts` turns both off.
+            IsolationMode::SingleProcess
         }
 
         fn create_webview(
@@ -604,10 +591,37 @@ mod live {
             self.shared.animating_views.borrow_mut().shrink_to_fit();
         }
 
+        fn release_idle_memory(&mut self) {
+            if !self.views.is_empty() {
+                paint::request_memory_release();
+                // The painter answers on its next turn.
+                self.servo.spin_event_loop();
+            }
+            return_unused_heap();
+        }
+
         fn live_view_count(&self) -> usize {
             self.views.len()
         }
     }
+
+    /// Give freed memory back to the system. macOS keeps it for the process, where it still counts
+    /// as memory in use.
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)] // The system has no safe way to ask for this.
+    fn return_unused_heap() {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: a null zone means every zone, and a goal of zero means as much as possible.
+        // Only unused memory is touched.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    const fn return_unused_heap() {}
 
     impl ServoEngine {
         fn sync_visibility(&self) {
@@ -628,9 +642,9 @@ mod live {
     }
 
     fn build_low_ram_opts() -> Opts {
-        // Keep single-process mode by default: avoids gaol panic on macOS arm64 / Windows
-        // and saves ~40-60 MiB of per-process SpiderMonkey runtime duplication while keeping
-        // full Constellation isolation and immediate WebView drop on tab hibernation.
+        // Web pages run in Blitz's own process, without a sandbox. Servo 0.9 starts page processes
+        // unsandboxed on Apple Silicon and Windows, and panics there if asked for a sandbox, so
+        // `enable_multiprocess` and `enable_sandbox` can't be honored yet.
         Opts {
             multiprocess: false,
             sandbox: false,
