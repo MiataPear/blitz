@@ -19,6 +19,15 @@ servo_test() {
   esac
 }
 
+skips_servo() {
+  [ "${BLITZ_SKIP_SERVO_TESTS:-}" = "1" ]
+}
+
+warn_skipped() {
+  echo "!!! SKIPPED: the Servo tests on real pages (BLITZ_SKIP_SERVO_TESTS=1). Nothing here has"
+  echo "!!! checked that agents work, or are kept from harm, on real pages."
+}
+
 if command -v cargo >/dev/null 2>&1; then
   echo "==> Running local native checks ($(rustc --version))"
   echo "--> cargo fmt --all -- --check"
@@ -29,12 +38,21 @@ if command -v cargo >/dev/null 2>&1; then
   cargo clippy -p blitz-app --no-default-features --all-targets -- -D warnings
   echo "--> cargo test --workspace --all-features"
   cargo test --workspace --all-features
-  echo "--> Servo tests on real pages (a few minutes)"
-  servo_test cargo test -p blitz-engine --features servo-backend --test servo_page -- --ignored
-  servo_test cargo test -p blitz-app -- --ignored
+  if skips_servo; then
+    warn_skipped
+  else
+    echo "--> Servo tests on real pages (a few minutes)"
+    servo_test cargo test -p blitz-engine --features servo-backend --test servo_page -- --ignored
+    servo_test cargo test -p blitz-app -- --ignored
+  fi
   echo "--> cargo run -p blitz-runtime -- --smoke"
   cargo run -p blitz-runtime -- --smoke
-  echo "==> All local checks passed!"
+  if skips_servo; then
+    warn_skipped
+    echo "==> All other local checks passed"
+  else
+    echo "==> All local checks passed!"
+  fi
 elif command -v docker >/dev/null 2>&1; then
   echo "==> Local cargo not found; falling back to Docker checks"
   docker compose run --rm lint

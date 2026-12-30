@@ -30,6 +30,8 @@ enum Event {
     Done,
     /// The stream ended.
     End,
+    /// The connection broke, or nothing came for too long.
+    Broken(Problem),
 }
 
 fn next_event(from: &mut impl BufRead, key: Option<&str>) -> Result<Event, Problem> {
@@ -40,9 +42,9 @@ fn next_event(from: &mut impl BufRead, key: Option<&str>) -> Result<Event, Probl
             Ok(0) => return Ok(Event::End),
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
-                return Err(Problem::TimedOut);
+                return Ok(Event::Broken(Problem::TimedOut));
             }
-            Err(_) => return Err(Problem::CutOff),
+            Err(_) => return Ok(Event::Broken(Problem::CutOff)),
         }
         let text = String::from_utf8_lossy(&line);
         let Some(data) = text.trim().strip_prefix("data:").map(str::trim) else {
@@ -69,6 +71,7 @@ pub(crate) fn first_event(mut from: impl BufRead, key: Option<&str>) -> Result<(
             Event::Chunk(value) if value.get("choices").is_some() => return Ok(()),
             Event::Chunk(_) => {}
             Event::Done | Event::End => return Err(Problem::WrongAddress),
+            Event::Broken(problem) => return Err(problem),
         }
     }
 }
@@ -87,8 +90,9 @@ pub(crate) fn read_events(
         let value = match next_event(&mut from, key)? {
             Event::Chunk(value) => value,
             Event::Done => return reply.finish(cut, key, on_text),
-            Event::End if finished => return reply.finish(cut, key, on_text),
+            Event::End | Event::Broken(_) if finished => return reply.finish(cut, key, on_text),
             Event::End => return Err(Problem::CutOff),
+            Event::Broken(problem) => return Err(problem),
         };
         let choice = &value["choices"][0];
         if let Some(text) = choice["delta"]["content"].as_str() {
@@ -97,7 +101,9 @@ pub(crate) fn read_events(
         if tools {
             reply.calls.add(&choice["delta"]["tool_calls"], false)?;
         }
-        finished |= choice["finish_reason"].is_string();
+        // Some servers send an empty reason with every piece.
+        let reason = choice["finish_reason"].as_str();
+        finished |= reason.is_some_and(|reason| !reason.is_empty());
         cut |= choice["finish_reason"] == "length";
     }
     // Too long to go on reading.
@@ -438,6 +444,55 @@ mod tests {
                 call("call_3", "find", "{}"),
             ])
         );
+    }
+
+    /// A connection that breaks after `events`.
+    fn read_until_it_breaks(
+        events: &str,
+        kind: std::io::ErrorKind,
+    ) -> Result<Vec<ToolCall>, Problem> {
+        struct Broken(std::io::ErrorKind);
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        let from = std::io::BufReader::new(events.as_bytes().chain(Broken(kind)));
+        read_events(from, None, true, &mut |_| {})
+    }
+
+    #[test]
+    fn a_finished_reply_counts_even_if_the_connection_breaks_afterwards() {
+        use std::io::ErrorKind::{ConnectionReset, TimedOut};
+        let look = calls(&json!([{"index": 0, "id": "a", "function": {"name": "look"}}]));
+        let ends = |reason: &Value| {
+            let chunk = json!({"choices": [{"delta": {}, "finish_reason": reason}]});
+            format!("{look}data: {chunk}\n\n")
+        };
+        let kinds = [
+            (ConnectionReset, Problem::CutOff),
+            (TimedOut, Problem::TimedOut),
+        ];
+        for (kind, problem) in kinds {
+            assert_eq!(
+                read_until_it_breaks(&ends(&json!("tool_calls")), kind),
+                Ok(vec![call("a", "look", "{}")])
+            );
+            // Too long, so the call can be only half here.
+            assert_eq!(
+                read_until_it_breaks(&ends(&json!("length")), kind),
+                Err(Problem::CutOff)
+            );
+            // Some servers send an empty reason all along.
+            for reason in [json!(""), Value::Null] {
+                let result = read_until_it_breaks(&ends(&reason), kind);
+                assert_eq!(result, Err(problem.clone()), "{reason}");
+            }
+        }
+        assert_eq!(read_with_tools(&ends(&json!(""))).1, Err(Problem::CutOff));
+        // What the server itself says went wrong still does.
+        let failed = ends(&json!("stop")) + "data: {\"error\":{\"message\":\"broken\"}}\n\n";
+        assert!(read_with_tools(&failed).1.is_err());
     }
 
     #[test]

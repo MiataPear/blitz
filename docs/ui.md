@@ -157,16 +157,21 @@ as `Input`. `Bolt` there borrows all it needs from the app, so tests can run it 
   script.
 - They only see tabs you share and tabs they opened, and only `http` and `https`.
 - Buying, sending, deleting, submitting and going to a new site need your OK. The rules are in
-  `blitz-agent/src/rules.rs`, not in what the model is told, so no page and no model can talk them
-  away. Any redirect asks once more, because Servo doesn't say where it leads.
+  `blitz-agent/src/rules.rs`, not in what the model is told, so nothing that a page or a model says
+  turns them off. They go by what an item is, its words, and where it leads. A page can lie about
+  that: a button that says "Show more" and whose script then sends something with `fetch` gets no
+  card. Any redirect asks once more, because Servo doesn't say where it leads.
 - Clicking or typing on the page yourself pauses the agents. Scrolling it doesn't.
+- They go on working while the window is minimized. Cards still wait for your OK. Closing the panel
+  pauses the task.
 - The tabs they have worked in don't go to sleep before the task ends, even if there are more than
   `max_live_tabs`.
 
 ### What reaches the endpoint
 
-- What you write, and the titles and addresses of the tabs agents can use, without anything after
-  `?` or `#`.
+- What you write, also in the middle of a task, and the titles and addresses of the tabs agents can
+  use, without anything after `?` or `#`.
+- The job that Bolt gave each agent, and what the model itself replied and called before.
 - Of a page that an agent reads: its text and its items with their names, choices and field values,
   at most 24,000 characters at a time. No pictures, cookies or page source.
 - What came of each action, and your answers to agents' questions.
@@ -253,7 +258,8 @@ cargo test -p blitz-app -- --ignored
 
 The first tries the page script on local pages, and takes about four minutes. The second runs the
 words above and pages that try to trick agents, through all of the app but its window.
-`./scripts/check.sh` runs both.
+`./scripts/check.sh` runs both. `BLITZ_SKIP_SERVO_TESTS=1` leaves
+the real pages out, and the script says so at the end.
 
 - They start a real Servo, which opens a window of its own. On Windows, `check.sh` sends them to a
   desktop that nobody sees, with `scripts/hidden-desktop.ps1`. Run by hand they can take the keyboard

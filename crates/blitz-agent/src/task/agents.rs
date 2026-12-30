@@ -401,10 +401,10 @@ impl Task {
             return;
         };
         let name = agent.name.clone();
-        agent.state = State::AskingUser;
+        let said = format!("{name} asks: {cleaned}");
+        agent.state = State::AskingUser(cleaned);
         self.show_activity(index, "Waiting for your answer");
-        self.out
-            .push(Output::Show(Shown::Said(format!("{name} asks: {cleaned}"))));
+        self.out.push(Output::Show(Shown::Said(said)));
     }
 
     /// Give an agent the outcome of its running call. `about` is the tab that `text` tells of.

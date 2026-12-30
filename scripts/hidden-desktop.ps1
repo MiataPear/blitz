@@ -31,7 +31,7 @@ public static class HiddenDesktop {
         uint flags, IntPtr environment, string directory, ref Startup startup, out Started started);
     [DllImport("kernel32.dll")]
     static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
-    [DllImport("kernel32.dll")]
+    [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetExitCodeProcess(IntPtr process, out int code);
     [DllImport("kernel32.dll")]
     static extern bool CloseHandle(IntPtr handle);
@@ -53,9 +53,11 @@ public static class HiddenDesktop {
             processId = started.processId;
             uint waited = WaitForSingleObject(started.process, (uint)minutes * 60000);
             int code;
-            GetExitCodeProcess(started.process, out code);
+            // Without this, a run that nobody knows the end of would pass for a good one.
+            var failure = GetExitCodeProcess(started.process, out code) ? null : new Win32Exception();
             CloseHandle(started.thread);
             CloseHandle(started.process);
+            if (failure != null) throw failure;
             return waited == 0 ? code : (int?)null;
         } finally { CloseDesktop(desktop); }
     }

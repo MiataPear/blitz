@@ -4890,6 +4890,13 @@ fn your_next_message_answers_open_questions() {
             joined.contains("Medium, black"),
             "agent {agent} should receive the answer: {joined}"
         );
+        // Each hears what it had asked itself, so that it can tell which part is for it.
+        let last = msgs.last().expect("one").to_string();
+        let questions = ["Which size?", "Which colour?"];
+        assert!(last.contains("Medium, black"), "{last}");
+        assert!(last.contains(questions[agent]), "{last}");
+        assert!(!last.contains(questions[1 - agent]), "{last}");
+        assert!(last.contains("can be for them"), "{last}");
     }
 }
 

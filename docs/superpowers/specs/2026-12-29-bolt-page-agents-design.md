@@ -58,7 +58,7 @@ needs one, Bolt asks you to share it.
 **Taking over.** Clicking or typing on the page pauses every agent before your input reaches it.
 Scrolling doesn't. Resume makes them read the page again first. Pause and Stop take effect before the
 next action. Closing the panel pauses the task, so nothing happens on a page while you can't see who
-is doing it.
+is doing it. Minimizing the window doesn't pause them (decided by the user on 2026-12-30).
 
 **Switching tabs.** Agents can keep reading and thinking, but wait to act until their tab is showing
 again. The panel says "Waiting for you to return to <tab>". An agent can switch tabs itself with

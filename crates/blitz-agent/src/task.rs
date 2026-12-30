@@ -254,8 +254,8 @@ enum State {
     },
     /// Its action is in the queue, or happening.
     Acting,
-    /// It asked the user a question and waits for their next message.
-    AskingUser,
+    /// It asked the user this question and waits for their next message.
+    AskingUser(String),
     /// It has used up its replies.
     Spent,
     Ended,
@@ -1086,20 +1086,23 @@ impl Task {
     fn steer(&mut self, text: &str) {
         let mut answered = Vec::new();
         for (index, agent) in self.agents.iter_mut().enumerate() {
-            if matches!(agent.state, State::AskingUser) {
-                answered.push(index);
+            if let State::AskingUser(question) = &mut agent.state {
+                answered.push((index, std::mem::take(question)));
             } else if !matches!(agent.state, State::Ended) {
                 agent.talk.steer(text);
             }
         }
-        if !answered.is_empty() {
+        let others = if answered.len() > 1 {
+            "\nOther agents had asked something too, so part of the answer can be for them."
+        } else {
+            ""
+        };
+        let answer = plain_words(text, MAX_STEER);
+        for (index, question) in answered {
             let reply = Text::ours(format!(
-                "The user answered: {}",
-                plain_words(text, MAX_STEER)
+                "The user answered: {answer}\nYou had asked: “{question}”{others}"
             ));
-            for index in answered {
-                self.answer(index, Went::Read, &reply, None);
-            }
+            self.answer(index, Went::Read, &reply, None);
         }
     }
 
