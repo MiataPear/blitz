@@ -526,7 +526,7 @@ impl Painter<'_> {
             if item.icon == Icon::Folder {
                 self.icon(
                     Icon::Folder,
-                    rect.child(bar(8.0), bar(6.0), bar(18.0), bar(18.0)),
+                    rect.child(bar(9.125), bar(9.15), bar(15.75), bar(11.7)),
                     None,
                 );
                 self.text(

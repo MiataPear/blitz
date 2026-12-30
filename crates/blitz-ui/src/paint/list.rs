@@ -4,9 +4,7 @@
 //! Comparing two lists takes a few microseconds, and tells which parts of the window have to be
 //! drawn again.
 
-use femtovg::{
-    Canvas, Color, ImageId, LineCap, LineJoin, Paint, Path, Renderer, Transform2D, Verb,
-};
+use femtovg::{Canvas, Color, LineCap, LineJoin, Paint, Path, Renderer, Transform2D, Verb};
 
 use crate::geometry::{Corner, Rect, line_reach, path_bounds, rounded_rect_corners};
 use crate::icons::{Icon, IconSet};
@@ -228,7 +226,6 @@ enum Draw {
     Letters(Vec<Letter>, Color),
     Icon(Icon, Rect, Option<Color>),
     SolidIcon(Icon, Rect, Color),
-    Image(ImageId, Rect),
 }
 
 /// Something to draw, with all that decides what it looks like.
@@ -435,10 +432,6 @@ impl DrawList {
         self.add(reach, 1.0, Draw::SolidIcon(icon, rect, color));
     }
 
-    pub(crate) fn image(&mut self, image: ImageId, rect: Rect) {
-        self.add(rect, 1.0, Draw::Image(image, rect));
-    }
-
     // --- Drawing -------------------------------------------------------------------------------
 
     /// Every part of the window that looks different from `before`.
@@ -609,11 +602,6 @@ impl Draw {
             }
             Self::Icon(icon, rect, tint) => icons.draw(canvas, *icon, *rect, *tint),
             Self::SolidIcon(icon, rect, color) => icons.draw_solid(canvas, *icon, *rect, *color),
-            Self::Image(image, Rect { x, y, w, h }) => {
-                path.rect(*x, *y, *w, *h);
-                let paint = Paint::image(*image, *x, *y, *w, *h, 0.0, 1.0);
-                canvas.fill_path(&path, &paint.with_anti_alias(false));
-            }
         }
     }
 }

@@ -478,6 +478,7 @@ impl App {
                     }
                 }
                 UiCommand::ShowBookmarksBar(show) => self.backend.show_bookmarks_bar(show),
+                UiCommand::SetShortcuts(shortcuts) => self.backend.set_shortcuts(shortcuts),
                 UiCommand::SetSearchEngine(engine) => self.backend.set_search_engine(engine),
                 UiCommand::CancelDownload(id) => {
                     eprintln!("blitz: cancel download {id} (not connected yet)");

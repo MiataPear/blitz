@@ -151,10 +151,13 @@ impl GlyphSheet {
             Rect::new(rect.x - x, rect.y - y, rect.w, rect.h)
         };
         let mut quiet = vec![on_page(start.clock)];
-        if let (Some(first), Some(last)) = (start.shortcuts.first(), start.shortcuts.last()) {
-            let width = last.right() - first.x;
-            quiet.push(on_page(Rect::new(first.x, first.y, width, first.h)));
-        }
+        let tiles = start.shortcuts.iter().map(|tile| tile.rect);
+        let all = tiles.reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            let (right, bottom) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
+            Rect::new(x, y, right - x, bottom - y)
+        });
+        quiet.extend(all.map(on_page));
         let wanted = Arrangement {
             moment: flock.moment(),
             page,

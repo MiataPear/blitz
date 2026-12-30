@@ -15,7 +15,7 @@ mod wallpaper;
 
 use std::time::Instant;
 
-use femtovg::{Canvas, Color, ImageFlags, ImageId, PixelFormat, RenderTarget, Renderer};
+use femtovg::{Canvas, Color, RenderTarget, Renderer};
 
 use crate::geometry::{Corner, Rect};
 use crate::icons::{Icon, IconSet};
@@ -31,20 +31,11 @@ use crate::theme::{self, with_alpha};
 /// IBM Plex Mono advances 0.6 em per character, and Figma sets the art at 1.04 line height.
 pub(crate) const CELL: (f32, f32) = (0.6, 1.04);
 
-/// Cached ASCII clock texture rendered once per minute at the active display scale.
-#[derive(Debug)]
-pub(crate) struct ClockImage {
-    pub(crate) time: String,
-    pub(crate) scale: f32,
-    pub(crate) image: ImageId,
-}
-
 /// GPU resources that belong to one canvas: icons, pre-rendered start page art and the last frame.
 #[derive(Debug, Default)]
 pub struct Artwork {
     pub(crate) icons: IconSet,
     pub(crate) glyphs: Option<GlyphSheet>,
-    pub(crate) clock: Option<ClockImage>,
     kept: Kept,
 }
 
@@ -56,19 +47,6 @@ impl Artwork {
         }
     }
 
-    /// Free the cached Start Page clock texture.
-    pub fn release_clock<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
-        if let Some(clock) = self.clock.take() {
-            canvas.delete_image(clock.image);
-        }
-    }
-
-    /// Free all Start Page textures when navigating to live web pages or occluding the window.
-    pub fn release_start_page<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
-        self.release_wallpaper(canvas);
-        self.release_clock(canvas);
-    }
-
     /// Draw all of the next frame, because what was painted before may be gone.
     pub const fn repaint(&mut self) {
         self.kept.forget();
@@ -76,7 +54,7 @@ impl Artwork {
 
     /// Free every image that can be drawn again, for as long as the window can't be seen.
     pub fn release<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
-        self.release_start_page(canvas);
+        self.release_wallpaper(canvas);
         self.kept.release(canvas);
     }
 
@@ -94,72 +72,6 @@ impl Artwork {
             let page = ui.scene.page;
             ui.flock.resize((page.w, page.h), glyphs.cell());
         }
-    }
-
-    /// Render the ASCII clock once per minute to a texture (avoiding ~600 glyph draws per frame).
-    fn prepare_clock<R: Renderer>(
-        &mut self,
-        canvas: &mut Canvas<R>,
-        ui: &mut Ui,
-        time: &str,
-        rect: Rect,
-        scale: f32,
-    ) {
-        let art_scale = rect.w / crate::clock::width(time).max(1.0);
-        let tex_scale = (scale * art_scale).max(0.5);
-        if self
-            .clock
-            .as_ref()
-            .is_some_and(|c| c.time == time && c.scale.to_bits() == tex_scale.to_bits())
-        {
-            return;
-        }
-        self.release_clock(canvas);
-        let base_w = crate::clock::width(time);
-        if base_w <= 0.0 {
-            return;
-        }
-        let width = ((base_w + 4.0) * tex_scale).ceil() as usize;
-        let height = (crate::clock::HEIGHT * tex_scale).ceil() as usize;
-        if width == 0 || height == 0 {
-            return;
-        }
-        let flags = ImageFlags::FLIP_Y | ImageFlags::PREMULTIPLIED;
-        let Ok(image) = canvas.create_image_empty(width, height, PixelFormat::Rgba8, flags) else {
-            return;
-        };
-        canvas.save();
-        canvas.reset();
-        canvas.set_render_target(RenderTarget::Image(image));
-        canvas.clear_rect(
-            0,
-            0,
-            width as u32,
-            height as u32,
-            Color::rgbaf(0.0, 0.0, 0.0, 0.0),
-        );
-        canvas.scale(tex_scale, tex_scale);
-        let style = crate::clock::DIGIT_TEXT;
-        let lift = (crate::clock::ROW_HEIGHT - style.line_height().round()) / 2.0;
-        let mut x = 0.0;
-        for digit in crate::clock::digits(time) {
-            for (row, letters) in digit.rows.iter().enumerate() {
-                if !letters.is_empty() {
-                    let top = digit.top + row as f32 * crate::clock::ROW_HEIGHT + lift;
-                    let left = x + digit.left;
-                    ui.text
-                        .draw(canvas, letters, style, theme::TEXT_CLOCK, left, top);
-                }
-            }
-            x += digit.width;
-        }
-        canvas.set_render_target(RenderTarget::Screen);
-        canvas.restore();
-        self.clock = Some(ClockImage {
-            time: time.to_string(),
-            scale: tex_scale,
-            image,
-        });
     }
 }
 
@@ -219,9 +131,8 @@ impl Ui {
             if let Some(glyphs) = &mut artwork.glyphs {
                 moved = glyphs.arrange(&mut self.flock, self.scene.page, &start);
             }
-            artwork.prepare_clock(canvas, self, &model.clock, start.clock, scale);
         } else {
-            artwork.release_start_page(canvas);
+            artwork.release_wallpaper(canvas);
         }
 
         let list = self.record(artwork, model, size, scale, now);
@@ -733,7 +644,18 @@ impl Painter<'_> {
         top: f32,
         caret_h: f32,
     ) {
-        let (left, room, style) = self.scene.field_text(target);
+        let place = self.scene.field_text(target);
+        self.field_line(target, placeholder, place, (top, caret_h));
+    }
+
+    /// The same, for text with this left edge, width and style.
+    pub(crate) fn field_line(
+        &mut self,
+        target: Target,
+        placeholder: &str,
+        (left, room, style): (f32, f32, TextStyle),
+        (top, caret_h): (f32, f32),
+    ) {
         let field = self.ui.shown_field(target);
         let focused = self.ui.editing() == Some(target);
         let shown = field.display();

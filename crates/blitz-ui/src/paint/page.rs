@@ -2,18 +2,26 @@
 
 use femtovg::Path;
 
-use crate::clock;
 use crate::geometry::{Corner, Rect};
 use crate::icons::Icon;
-use crate::model::{SHORTCUTS, host};
+use crate::model::host;
+use crate::motion;
 use crate::paint::Painter;
 use crate::paint::list::Ink;
-use crate::scene::{HEADING_TEXT, LABEL, READING_TEXT, SEARCH_TEXT, StartPage, Target};
-use crate::text::TextStyle;
+use crate::scene::{
+    BODY_TEXT, CLOCK_TEXT, HEADING_TEXT, LABEL, READING_TEXT, SEARCH_TEXT, ShortcutTile, StartPage,
+    TILE, Target,
+};
+use crate::state::ShownTile;
+use crate::text::{Face, TextStyle};
 use crate::theme;
 
 /// Height and width of the butterfly on pages that can't be shown.
 const BUTTERFLY: f32 = 88.0;
+/// The first letter of a shortcut without an icon.
+const LETTER_TEXT: TextStyle = TextStyle::new(Face::Medium, 20.0);
+/// Height of its capitals: 0.727 of the font size in Inter.
+const LETTER_HEIGHT: f32 = 14.5;
 
 impl Painter<'_> {
     pub(crate) fn page(&mut self) {
@@ -72,7 +80,13 @@ impl Painter<'_> {
     }
 
     fn start_page(&mut self, start: &StartPage) {
-        self.clock(start.clock);
+        let (offset, tiles) = self.ui.shown_shortcuts(start, self.now);
+        self.list.save();
+        self.list.translate(0.0, offset);
+        // Digits have no room above them in `start.clock`, but the font does.
+        let top = start.clock.bottom() - CLOCK_TEXT.baseline();
+        let time = self.model.clock.as_str();
+        self.text(time, CLOCK_TEXT, theme::TEXT_CLOCK, start.clock.x, top);
 
         let search = start.search;
         let focused = self.ui.editing() == Some(Target::Search);
@@ -93,13 +107,13 @@ impl Painter<'_> {
         if focused {
             self.icon(
                 Icon::SearchSmall,
-                search.child(21.0, 15.0, 18.0, 18.0),
+                search.child(22.0, 16.0, 20.0, 20.0),
                 Some(theme::TEXT_SECONDARY),
             );
         } else {
             self.icon(
                 Icon::Search,
-                search.child(21.0, 15.0, 18.0, 18.0),
+                search.child(22.0, 16.0, 20.0, 20.0),
                 Some(theme::TEXT_SECONDARY),
             );
         }
@@ -110,65 +124,53 @@ impl Painter<'_> {
             SEARCH_TEXT.line_height(),
         );
 
-        let minimal = self.ui.state.minimal_shortcuts;
-        for (index, (rect, shortcut)) in start.shortcuts.iter().zip(SHORTCUTS).enumerate() {
-            let target = Target::Shortcut(index);
-            let tile = rect.child(10.0, 0.0, 44.0, 44.0);
-            let hovered = self.hovered(target);
-            let scale = self.press_scale(target);
-            self.scaled(tile.center(), scale, |p| {
-                if !minimal {
-                    let (fill, stroke) = if hovered {
-                        (theme::SURFACE_CONTROL, theme::STROKE_SEARCH)
-                    } else {
-                        (theme::SURFACE_SEARCH, theme::SURFACE_CONTROL)
-                    };
-                    p.shape(tile, theme::RADIUS_SHORTCUT, Corner::Round, fill);
-                    p.border(tile, theme::RADIUS_SHORTCUT, Corner::Round, stroke, 1.0);
-                }
-                p.icon(shortcut.icon, tile.child(12.0, 12.0, 20.0, 20.0), None);
-            });
-            let top = rect.y + if minimal { 40.0 } else { 52.0 };
-            let color = if minimal && hovered {
-                theme::TEXT_PRIMARY
-            } else {
-                theme::TEXT_SHORTCUT
-            };
-            self.text_centered(shortcut.label, LABEL, color, rect.center().0, top);
+        self.list.restore();
+        for shown in &tiles {
+            self.shortcut(shown);
         }
         self.wallpaper_controls(start.controls);
     }
 
-    /// Figma component: `Blitz / Clock digit` (rendered from the cached per-minute texture).
-    fn clock(&mut self, rect: Rect) {
-        if let Some(cached) = &self.art.clock {
-            let base_w = clock::width(&cached.time).max(1.0);
-            let scale = rect.w / base_w;
-            let w = (base_w + 4.0) * scale;
-            let h = clock::HEIGHT * scale;
-            self.list
-                .image(cached.image, Rect::new(rect.x, rect.y, w, h));
-            return;
-        }
-        let time = self.model.clock.as_str();
-        let scale = rect.w / clock::width(time).max(1.0);
-        let style = TextStyle {
-            size: clock::DIGIT_TEXT.size * scale,
-            ..clock::DIGIT_TEXT
-        };
-        // Rows sit closer together than the font's own line height, so centre each in its row.
-        let lift = (clock::ROW_HEIGHT * scale - style.line_height().round()) / 2.0;
-        let mut x = rect.x;
-        for digit in clock::digits(time) {
-            for (row, letters) in digit.rows.iter().enumerate() {
-                if !letters.is_empty() {
-                    let top = (digit.top + row as f32 * clock::ROW_HEIGHT) * scale + lift;
-                    let left = x + digit.left * scale;
-                    self.text(letters, style, theme::TEXT_CLOCK, left, rect.y + top);
-                }
+    fn shortcut(&mut self, shown: &ShownTile) {
+        let minimal = self.ui.state.minimal_shortcuts;
+        let ShortcutTile {
+            target, rect, icon, ..
+        } = shown.tile;
+        let label = shown.tile.label.as_str();
+        let tile = rect.child((rect.w - TILE) / 2.0, 0.0, TILE, TILE);
+        let hovered = self.hovered(target);
+        let appear = motion::ENTER_SCALE + (1.0 - motion::ENTER_SCALE) * shown.amount;
+        let scale = self.press_scale(target) * appear;
+        self.list.save();
+        self.list.set_alpha(shown.amount);
+        self.scaled(tile.center(), scale, |p| {
+            if !minimal {
+                let (fill, stroke) = if hovered {
+                    (theme::SURFACE_CONTROL, theme::STROKE_SEARCH)
+                } else {
+                    (theme::SURFACE_SEARCH, theme::SURFACE_CONTROL)
+                };
+                p.shape(tile, theme::RADIUS_SHORTCUT, Corner::Round, fill);
+                p.border(tile, theme::RADIUS_SHORTCUT, Corner::Round, stroke, 1.0);
             }
-            x += digit.width * scale;
-        }
+            if let Some(icon) = icon {
+                p.icon(icon, tile.child(13.0, 13.0, 22.0, 22.0), None);
+            } else {
+                let letter = label.chars().find(|c| c.is_alphanumeric()).unwrap_or('?');
+                let letter: String = letter.to_uppercase().collect();
+                let (cx, cy) = tile.center();
+                let top = cy + LETTER_HEIGHT / 2.0 - LETTER_TEXT.baseline();
+                p.text_centered(&letter, LETTER_TEXT, theme::TEXT_PRIMARY, cx, top);
+            }
+        });
+        let top = rect.y + if minimal { 43.0 } else { 56.0 };
+        let color = if minimal && hovered {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SHORTCUT
+        };
+        self.text_centered(label, BODY_TEXT, color, rect.center().0, top);
+        self.list.restore();
     }
 
     fn wallpaper_controls(&mut self, rect: Rect) {

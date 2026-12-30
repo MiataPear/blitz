@@ -217,6 +217,16 @@ pub struct UiConfig {
     pub window_height: u32,
     pub dark_mode: bool,
     pub show_bookmarks_bar: bool,
+    /// The sites on the new tab page. Missing until people change the ones Blitz starts with.
+    pub shortcuts: Option<Vec<Shortcut>>,
+}
+
+/// A site on the new tab page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shortcut {
+    pub name: String,
+    pub url: String,
 }
 
 impl Default for UiConfig {
@@ -226,6 +236,7 @@ impl Default for UiConfig {
             window_height: 800,
             dark_mode: true,
             show_bookmarks_bar: false,
+            shortcuts: None,
         }
     }
 }

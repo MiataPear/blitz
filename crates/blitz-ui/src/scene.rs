@@ -8,6 +8,7 @@ mod chats;
 mod connect;
 mod context;
 mod expenses;
+mod shortcuts;
 
 use accesskit::Role;
 use blitz_runtime::BrowserCommand;
@@ -16,13 +17,12 @@ use blitz_runtime::blitz_core::TabId;
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use taffy::prelude::*;
 
-use crate::clock;
 use crate::expenses::EXPENSES_URL;
 use crate::geometry::Rect;
 use crate::icons::Icon;
 use crate::model::{
-    DownloadState, NEW_TAB_URL, PageError, SHORTCUTS, UiModel, WindowControlsStyle, display_url,
-    host, site_icon, tab_title,
+    DownloadState, NEW_TAB_URL, PageError, UiModel, WindowControlsStyle, display_url, host,
+    site_icon, tab_title,
 };
 use crate::state::{PopoverKind, UiState};
 use crate::text::{Face, TextEngine, TextStyle};
@@ -34,16 +34,20 @@ pub use ai::{
 };
 pub(crate) use chats::can_list_chats;
 pub use chats::{ChatList, ChatRow};
-pub use connect::{ConnectField, ConnectView};
+pub use connect::{ConnectView, FormField};
 pub use context::{ContextMenu, FieldAction};
 pub use expenses::ExpensesView;
+pub(crate) use shortcuts::TILE;
+pub use shortcuts::{ShortcutFormView, ShortcutTile};
 
 pub const LABEL: TextStyle = TextStyle::new(Face::Medium, 13.0);
 /// The names of tabs and bookmarks.
 pub(crate) const BAR_LABEL: TextStyle = TextStyle::new(Face::Medium, bar(13.0));
 pub(crate) const BAR_ADDRESS: TextStyle = TextStyle::new(Face::Regular, bar(14.0));
 pub const ADDRESS_TEXT: TextStyle = TextStyle::new(Face::Regular, 14.0);
-pub const SEARCH_TEXT: TextStyle = TextStyle::new(Face::Regular, 16.0);
+/// The clock on the start page.
+pub(crate) const CLOCK_TEXT: TextStyle = TextStyle::new(Face::Medium, 90.0).tracked(-4.3);
+pub const SEARCH_TEXT: TextStyle = TextStyle::new(Face::Regular, 17.0);
 pub const READING_TEXT: TextStyle = TextStyle::new(Face::Regular, 14.0);
 pub const BODY_TEXT: TextStyle = TextStyle::new(Face::Medium, 14.0);
 pub const CAPTION_TEXT: TextStyle = TextStyle::new(Face::Regular, 13.0);
@@ -73,10 +77,10 @@ const DRAG_STRIP: f32 = 44.0;
 /// The buttons in the toolbar are this high.
 const BAR_CONTROL: f32 = bar(38.0);
 /// How tall the search field of the start page is.
-const SEARCH_HEIGHT: f32 = 48.0;
-const SEARCH_WIDTH: f32 = 520.0;
-/// The size of the clock on the start page, compared with how it is drawn in `clock.rs`.
-const CLOCK_SCALE: f32 = 0.75;
+const SEARCH_HEIGHT: f32 = 52.0;
+const SEARCH_WIDTH: f32 = 560.0;
+/// Height of the clock's digits: 0.727 of the font size in Inter.
+const CLOCK_HEIGHT: f32 = 65.0;
 const ROW_HEIGHT: f32 = 44.0;
 const DOWNLOAD_ROW_HEIGHT: f32 = 64.0;
 const MAX_LIST_ROWS: usize = 10;
@@ -106,6 +110,13 @@ pub enum Target {
     MoreBookmarks,
     Search,
     Shortcut(usize),
+    AddShortcut,
+    ShortcutName,
+    ShortcutAddress,
+    /// Keep what the shortcut form says.
+    SaveShortcut,
+    /// Remove the shortcut being edited.
+    RemoveShortcut,
     ToggleMotion,
     EditStartPage,
     RetryPage,
@@ -158,7 +169,15 @@ impl Target {
     /// Text fields take typed input and show a white outline while focused.
     #[must_use]
     pub const fn is_field(self) -> bool {
-        matches!(self, Self::Address | Self::Search | Self::Prompt) || self.is_connect_field()
+        matches!(self, Self::Address | Self::Search | Self::Prompt)
+            || self.is_connect_field()
+            || self.is_shortcut_field()
+    }
+
+    /// Fields of the form for shortcuts.
+    #[must_use]
+    pub const fn is_shortcut_field(self) -> bool {
+        matches!(self, Self::ShortcutName | Self::ShortcutAddress)
     }
 
     /// Fields of the form that connects a model.
@@ -202,6 +221,9 @@ pub enum RowAction {
     Edit(Target, FieldAction),
     EditStartPage,
     ToggleMotion,
+    /// Open the form for the shortcut at this place, or for a new one.
+    EditShortcut(Option<usize>),
+    RemoveShortcut(usize),
 }
 
 /// One row of a list popover or section header/separator.
@@ -328,7 +350,7 @@ pub struct BarItem {
 pub struct StartPage {
     pub clock: Rect,
     pub search: Rect,
-    pub shortcuts: Vec<Rect>,
+    pub shortcuts: Vec<ShortcutTile>,
     pub controls: Rect,
 }
 
@@ -397,6 +419,8 @@ pub struct PopoverView {
     pub rows: Vec<Row>,
     pub downloads: Vec<DownloadRowView>,
     pub empty: &'static str,
+    /// The fields and buttons for a shortcut.
+    pub form: Option<ShortcutFormView>,
 }
 
 /// Floating tooltip for toolbar buttons and icon-only docked AI tabs.
@@ -484,7 +508,7 @@ impl Scene {
         scene.place_toolbar(model, state);
         scene.place_bookmarks(model, text);
         if model.on_new_tab_page() {
-            scene.place_start_page(model, state);
+            scene.place_start_page(model, state, text);
         } else if let Some(err) = &model.page_error {
             scene.page_error = Some(err.clone());
             let (cx, cy) = scene.page.center();
@@ -548,12 +572,16 @@ impl Scene {
             let form = self.ai.as_ref().and_then(|ai| ai.connect.as_ref());
             let field = form.and_then(|form| form.fields.iter().find(|f| f.target == target));
             let rect = field.map(|field| field.rect).unwrap_or_default();
-            let x = rect.x + connect::LABEL_WIDTH;
-            return (x, rect.right() - 14.0 - x, READING_TEXT);
+            return form_text(rect);
+        }
+        if target.is_shortcut_field() {
+            let form = self.popover.as_ref().and_then(|p| p.form.as_ref());
+            let field = form.and_then(|form| form.fields.iter().find(|f| f.target == target));
+            return form_text(field.map(|field| field.rect).unwrap_or_default());
         }
         if target == Target::Search {
             let search = self.start.as_ref().map(|s| s.search).unwrap_or_default();
-            (search.x + 50.0, search.w - 74.0, SEARCH_TEXT)
+            (search.x + 54.0, search.w - 80.0, SEARCH_TEXT)
         } else {
             (
                 self.address.x + bar(46.0),
@@ -993,31 +1021,27 @@ impl Scene {
         }
     }
 
-    fn place_start_page(&mut self, model: &UiModel, state: &UiState) {
+    fn place_start_page(&mut self, model: &UiModel, state: &UiState, text: &mut TextEngine) {
         let page = self.page;
         // Room to breathe above and below the search field, on pages tall enough for it.
         let air = ((page.h - 600.0) * 0.12).clamp(0.0, 20.0);
         let cx = page.center().0;
-        // The clock only shrinks on pages too narrow for it.
-        let clock_w = clock::width(&model.clock);
-        let scale = ((page.w - 48.0) / clock_w.max(1.0)).clamp(0.0, CLOCK_SCALE);
-        let (clock_w, clock_h) = (clock_w * scale, clock::HEIGHT * scale);
+        let clock_w = text.width(&model.clock, CLOCK_TEXT);
 
-        // The clock and the search field stand in the middle of the page together. Short pages
-        // move them up, so the shortcuts don't run into the controls at the bottom.
+        // The clock, the search field and the shortcuts stand in the middle of the page together.
+        // Short pages move them up, so the shortcuts don't run into the controls at the bottom.
         let controls = Rect::new(page.right() - 250.0, page.bottom() - 66.0, 230.0, 46.0);
-        let shortcut_h = if state.minimal_shortcuts { 58.0 } else { 70.0 };
-        let (above, below) = (30.0 + air, 30.0 + air);
-        let block = clock_h + above + SEARCH_HEIGHT;
-        let lowest = controls.y - 12.0 - shortcut_h - below - block;
+        let shortcut_h = shortcuts::height(model, state);
+        let (above, below) = (32.0 + air, 32.0 + air);
+        let block = CLOCK_HEIGHT + above + SEARCH_HEIGHT + below + shortcut_h;
         let top = (page.center().1 - block / 2.0)
-            .min(lowest)
+            .min(controls.y - 12.0 - block)
             .max(page.y + 12.0);
-        // On whole device pixels, so the clock and the outline of the field are sharp.
+        // On whole device pixels, so the outline of the field is sharp.
         let sharp = |at: f32| (at * state.scale).round() / state.scale;
-        let search_y = sharp(top + clock_h + above);
-        let clock_y = sharp(search_y - above - clock_h);
-        let clock = Rect::new(sharp(cx - clock_w / 2.0), clock_y, clock_w, clock_h);
+        let search_y = sharp(top + CLOCK_HEIGHT + above);
+        let clock_y = search_y - above - CLOCK_HEIGHT;
+        let clock = Rect::new(cx - clock_w / 2.0, clock_y, clock_w, CLOCK_HEIGHT);
         let search_w = (page.w - 48.0).min(SEARCH_WIDTH);
         let search = Rect::new(cx - search_w / 2.0, search_y, search_w, SEARCH_HEIGHT);
         self.add(
@@ -1027,15 +1051,7 @@ impl Scene {
             "Search or enter address",
         );
 
-        // The outer two end where the search field does.
-        let pitch = (search_w - 44.0) / 4.0;
-        let mut shortcuts = Vec::new();
-        for (index, shortcut) in SHORTCUTS.iter().enumerate() {
-            let center = cx + (index as f32 - 2.0) * pitch;
-            let rect = Rect::new(center - 32.0, search.bottom() + below, 64.0, shortcut_h);
-            shortcuts.push(rect);
-            self.add(Target::Shortcut(index), rect, Role::Link, shortcut.label);
-        }
+        let shortcuts = self.place_shortcuts((search, search.bottom() + below), model, state, text);
 
         let motion = if state.motion_paused {
             "Play motion"
@@ -1251,6 +1267,11 @@ impl Scene {
                 .map_or((width / 2.0, below_toolbar), |r| r.rect.center())
         };
 
+        if let PopoverKind::Shortcut(editing) = kind {
+            self.place_shortcut_form(editing, state, text);
+            return;
+        }
+
         // Ad blocker panel (special card layout with header & toggle switch).
         if kind == PopoverKind::Shield {
             let w = 364.0;
@@ -1274,6 +1295,7 @@ impl Scene {
                 rows: Vec::new(),
                 downloads: Vec::new(),
                 empty: "",
+                form: None,
             };
             self.add_popover_surface(&view);
             let label = if state.blocking_paused {
@@ -1318,6 +1340,7 @@ impl Scene {
                 rows: Vec::new(),
                 downloads: Vec::new(),
                 empty: "Files you save will show up here.",
+                form: None,
             };
             self.add_popover_surface(&view);
             for (index, item) in items.iter().enumerate() {
@@ -1392,6 +1415,7 @@ impl Scene {
             PopoverKind::Assistant => self.region(Target::AiMenu).map(|r| r.rect),
             PopoverKind::Shield => self.region(Target::Shield).map(|r| r.rect),
             PopoverKind::Context(_) => Some(state.menu_anchor),
+            PopoverKind::Shortcut(_) => None,
         }
         .or_else(|| self.region(Target::Menu).map(|r| r.rect))
         .unwrap_or_default();
@@ -1456,6 +1480,7 @@ impl Scene {
             rows: Vec::new(),
             downloads: Vec::new(),
             empty: spec.empty,
+            form: None,
         };
         self.add_popover_surface(&view);
 
@@ -1521,6 +1546,12 @@ impl Scene {
     }
 }
 
+/// Left edge, width, and style of the text in a field that starts with a label.
+pub(crate) fn form_text(field: Rect) -> (f32, f32, TextStyle) {
+    let x = field.x + connect::LABEL_WIDTH;
+    (x, field.right() - 14.0 - x, READING_TEXT)
+}
+
 struct PopoverSpec {
     has_header: bool,
     title: String,
@@ -1559,7 +1590,7 @@ fn popover_spec(
         )
     };
     match kind {
-        PopoverKind::Shield | PopoverKind::Downloads => PopoverSpec {
+        PopoverKind::Shield | PopoverKind::Downloads | PopoverKind::Shortcut(_) => PopoverSpec {
             has_header: true,
             title: String::new(),
             subtitle: "",
@@ -2025,7 +2056,7 @@ fn try_place_bands(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{NEW_TAB_URL, UiModel};
+    use crate::model::{MAX_SHORTCUTS, NEW_TAB_URL, UiModel, default_shortcuts};
     use blitz_runtime::TabSnapshot;
     use blitz_runtime::blitz_core::TabState;
 
@@ -2044,6 +2075,7 @@ mod tests {
                 .collect(),
             active_tab: Some(TabId(1)),
             show_bookmarks_bar: true,
+            shortcuts: default_shortcuts(),
             ..UiModel::default()
         }
     }
@@ -2118,7 +2150,7 @@ mod tests {
         let scene = build(1440.0, 900.0, &model(6), &state);
         assert_eq!(scene.page, Rect::new(0.0, 127.0, 1440.0, 773.0));
         let start = scene.start.expect("start page");
-        assert_eq!(start.search.x.to_bits(), 460.0_f32.to_bits());
+        assert_eq!(start.search.x.to_bits(), 440.0_f32.to_bits());
         assert_eq!(start.controls, Rect::new(1190.0, 834.0, 230.0, 46.0));
 
         state.ai_open = true;
@@ -2130,21 +2162,33 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_and_the_search_field_are_in_the_middle() {
-        // Tall pages: as much room above the clock as below the search field.
+    fn the_start_page_is_in_the_middle() {
+        // Tall pages: as much room above the clock as below the shortcuts.
         for (width, height) in [(1440.0, 900.0), (1536.0, 816.0), (1920.0, 1040.0)] {
             let scene = build(width, height, &model(2), &UiState::default());
             let (page, start) = (scene.page, scene.start.expect("start page"));
             let above = start.clock.y - page.y;
-            let below = page.bottom() - start.search.bottom();
+            let below = page.bottom() - start.shortcuts[0].rect.bottom();
             assert!((above - below).abs() <= 1.0, "{above} and {below}");
         }
         // The smallest window: nothing runs into anything else, or out of the page.
         let mut state = UiState::default();
-        let scene = build(MIN_WINDOW.0, MIN_WINDOW.1, &model(2), &state);
-        let start = scene.start.expect("start page");
-        assert!(start.clock.y >= scene.page.y + 12.0);
-        assert!(start.shortcuts[4].bottom() < start.controls.y);
+        let mut full = model(2);
+        while full.shortcuts.len() < MAX_SHORTCUTS {
+            full.shortcuts.push(full.shortcuts[0].clone());
+            let scene = build(MIN_WINDOW.0, MIN_WINDOW.1, &full, &state);
+            let start = scene.start.expect("start page");
+            assert!(start.clock.y >= scene.page.y + 12.0);
+            let tiles = &start.shortcuts;
+            let add = tiles.last().expect("a tile").target == Target::AddShortcut;
+            assert_eq!(add, full.shortcuts.len() < MAX_SHORTCUTS);
+            for (index, tile) in tiles.iter().enumerate() {
+                assert!(tile.rect.bottom() < start.controls.y);
+                let (cx, cy) = tile.rect.center();
+                let over = |other: &ShortcutTile| other.rect.contains(cx, cy);
+                assert!(!tiles[index + 1..].iter().any(over));
+            }
+        }
         // Suggestions end above the bottom of the window, however many match.
         state.search.set("e");
         state.search_active = true;

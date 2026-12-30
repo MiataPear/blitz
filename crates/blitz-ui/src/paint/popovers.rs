@@ -7,7 +7,7 @@ use crate::motion;
 use crate::paint::Painter;
 use crate::scene::{
     ADDRESS_TEXT, BODY_TEXT, CAPTION_TEXT, LABEL, PANEL_TITLE, PopoverEntry, PopoverView,
-    READING_TEXT, SECTION_TEXT, STATUS_TEXT, SuggestionsView, Target,
+    READING_TEXT, SECTION_TEXT, STATUS_TEXT, ShortcutFormView, SuggestionsView, Target,
 };
 use crate::state::PopoverKind;
 use crate::theme;
@@ -120,10 +120,29 @@ impl Painter<'_> {
             match view.kind {
                 PopoverKind::Shield => p.shield_panel(rect),
                 PopoverKind::Downloads => p.downloads_panel(view),
+                PopoverKind::Shortcut(_) => {
+                    if let Some(form) = &view.form {
+                        p.shortcut_form(form);
+                    }
+                }
                 _ => p.entries_list(view),
             }
         });
         self.list.restore();
+    }
+
+    fn shortcut_form(&mut self, form: &ShortcutFormView) {
+        for field in &form.fields {
+            self.form_field(field, true);
+        }
+        self.primary_button(Target::SaveShortcut, form.save, form.save_label);
+        if let Some(problem) = form.problem {
+            let (x, top) = (form.save.right() + 12.0, form.save.y + 14.0);
+            self.text(problem, CAPTION_TEXT, theme::TEXT_PRIMARY, x, top);
+        }
+        if let Some(remove) = form.remove {
+            self.quiet_button(Target::RemoveShortcut, remove, "Remove");
+        }
     }
 
     fn shield_panel(&mut self, rect: Rect) {

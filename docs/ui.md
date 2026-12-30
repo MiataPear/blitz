@@ -36,7 +36,7 @@ monochrome dark palette and driven by `blitz-runtime`.
 - `paint/` — modular FemtoVG painters:
   - `mod.rs` — `Artwork`, `Ui::paint`, shared `Painter` primitives, checkbox, switch, buttons, tooltip, drop shadow, and single-line fields.
   - `chrome.rs` — tabs (including loading/sleeping/narrow/AI-shared states), toolbar, address bar, bookmarks bar, and `More bookmarks`.
-  - `page.rs` — start page (the clock from `clock.rs` drawn with the butterflies' characters, 48 px search bar, shortcuts, wallpaper controls), error page, and placeholder page.
+  - `page.rs` — start page (clock, 52 px search bar, shortcuts, wallpaper controls), error page, and placeholder page.
   - `popovers.rs` — suggestions dropdown, menus/panels, ad blocker monochrome card with rolling digits, and downloads empty/active rows.
   - `ai.rs` — Bolt side panel, disconnected state, inline tab checklist, staggered contextual chips, conversation (bubbles, quote cards, actions, notices), docked angled tabs, and tab flight arc.
   - `wallpaper.rs` — paints the butterflies from `flock.rs`.
@@ -188,8 +188,9 @@ wants them; browser shortcuts and right-click menus stay with Blitz.
 - At startup the driver compiles only the shaders FemtoVG uses here, all at once
   (`blitz-app/src/shaders.rs`), and the butterflies' shape is worked out on another thread.
 - The wallpaper's characters are rendered to one small texture. Each frame draws them as one batch of quads per brightness, at most 32, however many characters there are.
-- The clock and the search field stand in the middle of the page together, with smaller shortcuts (44 px)
-  below. Short pages move them up to keep the shortcuts clear of the controls.
+- The clock, the search field and the shortcuts (48 px) stand in the middle of the page together. Short pages move them up to keep the shortcuts clear of the controls.
+- People can add shortcuts with the last button, and change or remove one from its right-click menu. There is room for 10: up to 6 tiles in one row, more in two. The form asks for an address and refuses anything that can't be one. Without a name it uses the site's. Sites without an icon show their first letter.
+- Shortcuts are kept in `config.toml` under `ui.shortcuts`, which is missing until people change the first five. The others slide over when one comes or goes.
 - Butterflies dim behind the clock and shortcuts, and scatter from a click on the empty page.
 - The wallpaper runs at 20 fps and stops when the window loses focus, when motion is paused, and
   with "Reduce motion" on.

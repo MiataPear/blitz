@@ -16,7 +16,7 @@ use blitz_runtime::blitz_engine::{
 };
 use blitz_runtime::blitz_storage::{ChatMessage, Storage, StorageError};
 use blitz_runtime::{BrowserCommand, BrowserController, EngineSync, RuntimeError};
-use blitz_ui::{NEW_TAB_URL, UiModel, WindowControlsStyle};
+use blitz_ui::{NEW_TAB_URL, Shortcut, UiModel, WindowControlsStyle, default_shortcuts};
 
 const HISTORY_LIMIT: usize = 50;
 
@@ -77,6 +77,11 @@ impl Backend {
         let mut backend = Self {
             model: UiModel {
                 show_bookmarks_bar: config.ui.show_bookmarks_bar,
+                shortcuts: config
+                    .ui
+                    .shortcuts
+                    .clone()
+                    .unwrap_or_else(default_shortcuts),
                 search_engine: config.general.search_engine(),
                 window_controls: if cfg!(target_os = "macos") {
                     WindowControlsStyle::MacOs
@@ -348,6 +353,13 @@ impl Backend {
         self.save_config();
     }
 
+    /// Change the sites on the new tab page, and remember them.
+    pub fn set_shortcuts(&mut self, shortcuts: Vec<Shortcut>) {
+        self.config.ui.shortcuts = Some(shortcuts.clone());
+        self.model.shortcuts = shortcuts;
+        self.save_config();
+    }
+
     /// Switch the active search engine (Google or `DuckDuckGo`) and persist to `config.toml`.
     pub fn set_search_engine(&mut self, engine: SearchEngine) {
         self.config.general.set_search_engine(engine);
@@ -616,6 +628,23 @@ mod tests {
         assert_eq!(backend.assistant(), Some(details));
         backend.save_assistant(None);
         assert_eq!(backend.assistant(), None);
+    }
+
+    #[test]
+    fn shortcuts_are_remembered_even_when_all_are_gone() {
+        let mut backend = Backend::with(first_run_config(), in_memory(), None);
+        assert_eq!(backend.model.shortcuts.len(), 5);
+        let servo = Shortcut {
+            name: "Servo".to_string(),
+            url: "https://servo.org".to_string(),
+        };
+        for shortcuts in [vec![servo], Vec::new()] {
+            backend.set_shortcuts(shortcuts.clone());
+            let saved = backend.config.to_toml_string().expect("settings");
+            let config = BlitzConfig::from_toml_str(&saved).expect("settings");
+            let next = Backend::with(config, in_memory(), None);
+            assert_eq!(next.model.shortcuts, shortcuts);
+        }
     }
 
     #[test]

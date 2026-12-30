@@ -209,6 +209,10 @@ impl Capture {
                 ui.state.minimal_shortcuts = true;
                 ui.open_popover(PopoverKind::EditStartPage, past);
             }
+            "shortcut-add" => {
+                ui.activate(Target::AddShortcut, model, past);
+            }
+            "shortcuts" | "shortcut-edit" => stage_shortcuts(ui, model, past, &self.scene),
             "shield" => ui.open_popover(PopoverKind::Shield, past),
             "shield-paused" => {
                 ui.activate(Target::ToggleBlocking, model, past);
@@ -293,6 +297,7 @@ fn stage_right_click(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, 
     };
     let (x, y) = match scene {
         "right-tab" => middle(ui, Target::Tab(model.tabs[1].id)),
+        "right-shortcut" => middle(ui, Target::Shortcut(1)),
         "right-bookmark" => middle(ui, Target::Bookmark(0)),
         "right-field" => {
             ui.focus_on(Target::Address, false, model, past);
@@ -305,6 +310,25 @@ fn stage_right_click(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, 
     };
     ui.pointer_moved(x, y, past);
     ui.right_click(model, past);
+}
+
+/// More shortcuts than fit in a row, and one being changed to something that is not an address.
+fn stage_shortcuts(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &str) {
+    for (name, url) in [
+        ("Servo", "https://servo.org"),
+        ("Rust", "https://www.rust-lang.org"),
+        ("A name that is too long", "https://long.example"),
+    ] {
+        let (name, url) = (name.to_string(), url.to_string());
+        model.shortcuts.push(blitz_ui::Shortcut { name, url });
+    }
+    ui.layout(ui.scene().size.0, ui.scene().size.1, model);
+    if scene == "shortcut-edit" {
+        ui.open_popover(PopoverKind::Shortcut(Some(5)), past);
+        ui.state.shortcut.name.set("Servo");
+        ui.state.shortcut.address.set("servo");
+        ui.activate(Target::SaveShortcut, model, past);
+    }
 }
 
 fn stage_history(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant) {

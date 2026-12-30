@@ -106,7 +106,7 @@ impl TextStyle {
 
     /// Distance from the top of the text box to the baseline. Figma rounds the automatic line
     /// height to whole pixels and centres the font's natural height in it.
-    fn baseline(&self) -> f32 {
+    pub(crate) fn baseline(&self) -> f32 {
         let (ascent, _) = self.face.vertical_metrics();
         let natural = self.line_height();
         (natural.round() - natural) / 2.0 + ascent * self.size
@@ -745,8 +745,7 @@ mod tests {
         // "New tab" is 56 px wide in the address bar (node 35:878).
         let width = engine.width("New tab", TextStyle::new(Face::Regular, 14.0));
         assert!((width - 56.0).abs() < 1.0, "{width}");
-        // The plain clock the drawn one is traced from is 207 px wide with -4 px tracking
-        // (node 39:108).
+        // The clock is 207 px wide with -4 px tracking (node 39:108).
         let clock = engine.width("21:08", TextStyle::new(Face::Medium, 84.0).tracked(-4.0));
         assert!((clock - 207.0).abs() < 2.0, "{clock}");
     }

@@ -11,7 +11,7 @@ use blitz_ui::{
     ChatEvent, ConnectRequest, ConnectStatus, ContextMenu, CursorStyle, EXPENSES_URL, ExpensesPage,
     Key, MIN_WINDOW, Message, ModelInfo, Modifiers, NEW_TAB_URL, PopoverKind, StepState, Target,
     TaskFile, TaskStatus, Ui, UiCommand, UiModel, VoiceCommand, WindowCommand, access_tree,
-    target_for_node,
+    default_shortcuts, target_for_node,
 };
 use femtovg::Canvas;
 use femtovg::renderer::Void;
@@ -57,6 +57,7 @@ impl Harness {
                 tabs,
                 active_tab: Some(TabId(1)),
                 show_bookmarks_bar: true,
+                shortcuts: default_shortcuts(),
                 ..UiModel::default()
             },
             now: Instant::now(),
@@ -574,7 +575,7 @@ fn the_clock_is_centred_and_reads_as_plain_text() {
     let clock = app.ui.scene().start.as_ref().expect("start page").clock;
     assert!((clock.center().0 - 720.0).abs() <= 0.5, "{clock:?}");
     let search = app.ui.scene().region(Target::Search).expect("search").rect;
-    assert!((search.y - clock.bottom() - 50.0).abs() <= 0.5, "{clock:?}");
+    assert!((search.y - clock.bottom() - 52.0).abs() <= 0.5, "{clock:?}");
     let update = access_tree(&app.ui, &app.model, 1.0);
     let read = update.nodes.iter().any(|(_, n)| n.value() == Some("21:08"));
     assert!(read, "the time is read as text");
@@ -663,6 +664,8 @@ fn every_state_paints_without_a_gpu() {
         PopoverKind::Folder(0),
         PopoverKind::MoreBookmarks,
         PopoverKind::EditStartPage,
+        PopoverKind::Shortcut(None),
+        PopoverKind::Shortcut(Some(0)),
         PopoverKind::TabPicker,
         PopoverKind::Assistant,
         PopoverKind::Context(ContextMenu::Tab(TabId(1))),
@@ -1918,7 +1921,63 @@ fn bookmark_and_shortcut_menus() {
         }])
     );
     app.right_click(Target::Shortcut(0));
-    assert_eq!(app.rows(), ["Open", "Open in new tab", "Copy address"]);
+    assert_eq!(
+        app.rows(),
+        [
+            "Open",
+            "Open in new tab",
+            "Copy address",
+            "Edit shortcut",
+            "Remove shortcut"
+        ]
+    );
+}
+
+#[test]
+fn shortcuts_are_added_changed_and_removed() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    let set = |app: &mut Harness, commands: Vec<UiCommand>| {
+        let [UiCommand::SetShortcuts(shortcuts)] = commands.as_slice() else {
+            panic!("{commands:?}");
+        };
+        app.model.shortcuts.clone_from(shortcuts);
+        app.layout();
+        let last = shortcuts.last().expect("a shortcut");
+        (shortcuts.len(), last.name.clone(), last.url.clone())
+    };
+    app.click(Target::AddShortcut);
+    assert_eq!(app.ui.focused(), Some(Target::ShortcutName));
+    app.key(Key::Tab, PLAIN);
+    assert_eq!(app.ui.focused(), Some(Target::ShortcutAddress));
+    for wrong in ["servo", "github.com/"] {
+        app.typing(wrong);
+        assert!(app.key(Key::Enter, PLAIN).is_empty(), "{wrong}");
+    }
+    // What was wrong is selected, so typing replaces it. Without a name, the site gives one.
+    app.typing("www.servo.org");
+    let added = app.click(Target::SaveShortcut);
+    let servo = |name: &str, url: &str| (6, name.to_string(), url.to_string());
+    let expected = servo("servo.org", "https://www.servo.org");
+    assert_eq!(set(&mut app, added), expected);
+    assert!(app.ui.state.open_popover().is_none());
+
+    app.right_click(Target::Shortcut(5));
+    assert!(app.choose("Edit shortcut").is_empty());
+    app.typing("Servo");
+    let changed = app.key(Key::Enter, PLAIN);
+    let expected = servo("Servo", "https://www.servo.org");
+    assert_eq!(set(&mut app, changed), expected);
+
+    app.right_click(Target::Shortcut(5));
+    let removed = app.choose("Remove shortcut");
+    assert_eq!(set(&mut app, removed).0, 5);
+
+    app.click(Target::AddShortcut);
+    app.click(Target::AddShortcut);
+    assert!(
+        app.ui.state.open_popover().is_none(),
+        "its button closes it"
+    );
 }
 
 #[test]
@@ -1980,7 +2039,12 @@ fn the_new_tab_page_menu() {
     app.right_click_at(x, y);
     assert_eq!(
         app.rows(),
-        ["Edit new tab page", "Pause motion", "Bookmarks bar"]
+        [
+            "Add shortcut",
+            "Edit new tab page",
+            "Pause motion",
+            "Bookmarks bar"
+        ]
     );
     assert_eq!(
         app.choose("Bookmarks bar"),
@@ -1990,7 +2054,7 @@ fn the_new_tab_page_menu() {
     app.choose("Pause motion");
     assert!(app.ui.state.motion_paused);
     app.right_click_at(x, y);
-    assert_eq!(app.rows()[1], "Play motion");
+    assert_eq!(app.rows()[2], "Play motion");
     app.choose("Edit new tab page");
     assert_eq!(
         app.ui.state.open_popover(),

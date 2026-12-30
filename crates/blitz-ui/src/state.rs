@@ -2,13 +2,16 @@
 
 mod chat;
 mod context;
+mod shortcuts;
 mod tabs;
+pub use shortcuts::ShortcutForm;
+pub(crate) use shortcuts::ShownTile;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use blitz_runtime::BrowserCommand;
-use blitz_runtime::blitz_config::SearchEngine;
+use blitz_runtime::blitz_config::{SearchEngine, Shortcut};
 use blitz_runtime::blitz_core::TabId;
 
 use crate::agent::{AgentCommand, AgentEvent, StepState, Task, TaskStatus};
@@ -18,7 +21,7 @@ use crate::cursor::PageCursor;
 use crate::field::{Motion, TextField};
 use crate::flock::Flock;
 use crate::geometry::Rect;
-use crate::model::{BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, SHORTCUTS, UiModel, site_icon, tab_title};
+use crate::model::{BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, UiModel, site_icon, tab_title};
 use crate::motion::{self, Easing, RollingCounter, TabFlight, Transition};
 use crate::scene::{ContextMenu, PROMPT_TEXT, RowAction, Scene, Target, ai_chips, can_list_chats};
 use crate::text::TextEngine;
@@ -43,6 +46,8 @@ pub enum PopoverKind {
     Folder(usize),
     MoreBookmarks,
     EditStartPage,
+    /// The form for the shortcut at this place, or for a new one.
+    Shortcut(Option<usize>),
     TabPicker,
     /// The model menu on Bolt's name.
     Assistant,
@@ -71,6 +76,8 @@ pub enum UiCommand {
     },
     ShowBookmarksBar(bool),
     SetSearchEngine(SearchEngine),
+    /// Replace the shortcuts on the new tab page, and remember them.
+    SetShortcuts(Vec<Shortcut>),
     CancelDownload(u64),
     OpenDownload(u64),
     RetryDownload(u64),
@@ -223,6 +230,7 @@ pub struct UiState {
     pub search: TextField,
     pub prompt: TextField,
     pub connect: ConnectForm,
+    pub shortcut: ShortcutForm,
     pub selected_suggestion: usize,
     pub suggestions_dismissed: bool,
     pub(crate) address_active: bool,
@@ -266,6 +274,7 @@ impl Default for UiState {
             search: TextField::default(),
             prompt: TextField::default(),
             connect: ConnectForm::default(),
+            shortcut: ShortcutForm::default(),
             selected_suggestion: 0,
             suggestions_dismissed: false,
             address_active: false,
@@ -287,6 +296,8 @@ impl UiState {
             Target::ConnectAddress => &self.connect.address,
             Target::ConnectKey => &self.connect.key,
             Target::ConnectModel => &self.connect.model,
+            Target::ShortcutName => &self.shortcut.name,
+            Target::ShortcutAddress => &self.shortcut.address,
             _ => &self.prompt,
         }
     }
@@ -433,6 +444,7 @@ pub struct Ui {
     pub(crate) switch_motion: Transition,
     pub(crate) reload_motion: Transition,
     pub(crate) tab_slide: Option<tabs::TabSlide>,
+    pub(crate) shortcut_slide: Option<shortcuts::ShortcutSlide>,
     pub(crate) tab_hover: Vec<tabs::HoverFade>,
     /// The page the star belongs to, and whether it is bookmarked.
     star: Option<(String, bool)>,
@@ -492,6 +504,7 @@ impl Ui {
             switch_motion: Transition::at(1.0),
             reload_motion: Transition::at(0.0),
             tab_slide: None,
+            shortcut_slide: None,
             tab_hover: Vec::new(),
             star: None,
             star_motion: Transition::at(0.0),
@@ -608,6 +621,7 @@ impl Ui {
         let before = std::mem::replace(&mut self.scene, scene);
         self.state.tab_scroll = self.scene.tab_scroll;
         self.slide_tabs(&before, let_go);
+        self.slide_shortcuts(&before, now);
         self.fill_star(model, now);
         if let Some(ContextMenu::Field(field)) = self.context_menu()
             && self
@@ -848,6 +862,10 @@ impl Ui {
             || self.trackers_counter.is_active(now)
             || self.tab_flight.as_ref().is_some_and(|f| f.is_active(now))
             || self.tab_slide.is_some()
+            || self
+                .shortcut_slide
+                .as_ref()
+                .is_some_and(|s| s.is_active(now))
             || self.tab_hover.iter().any(|fade| fade.is_active(now))
             || self
                 .ai_suggestion_stagger
@@ -1071,7 +1089,7 @@ impl Ui {
                 self.hold_tabs(id);
                 Some(BrowserCommand::CloseTab(id))
             }
-            Some(Target::Shortcut(i)) => SHORTCUTS.get(i).map(|s| open(s.url)),
+            Some(Target::Shortcut(i)) => model.shortcuts.get(i).map(|s| open(&s.url)),
             Some(Target::Bookmark(i)) => model.bar_bookmarks().nth(i).map(|b| open(&b.url)),
             Some(Target::Row(i)) => match self.row_action(i) {
                 Some(RowAction::Open(url)) => Some(open(&url)),
@@ -1106,6 +1124,8 @@ impl Ui {
             Target::ConnectAddress => &mut self.state.connect.address,
             Target::ConnectKey => &mut self.state.connect.key,
             Target::ConnectModel => &mut self.state.connect.model,
+            Target::ShortcutName => &mut self.state.shortcut.name,
+            Target::ShortcutAddress => &mut self.state.shortcut.address,
             _ => &mut self.state.prompt,
         }
     }
@@ -1218,6 +1238,9 @@ impl Ui {
         let field = self.field_mut(target);
         if field.text().len() + text.len() <= MAX_PROMPT_BYTES {
             field.insert(text);
+        }
+        if target == Target::ShortcutAddress {
+            self.state.shortcut.problem = None;
         }
         if matches!(target, Target::Address | Target::Search) {
             self.state.suggestions_dismissed = false;
@@ -1505,6 +1528,7 @@ impl Ui {
                 }
             }
             Key::Enter if target.is_connect_field() => commands = self.connect(model),
+            Key::Enter if target.is_shortcut_field() => commands = self.save_shortcut(model, now),
             Key::Enter if target == Target::Prompt => {
                 commands = self.send_prompt(model);
             }
@@ -1596,7 +1620,9 @@ impl Ui {
             | Target::Prompt
             | Target::ConnectAddress
             | Target::ConnectKey
-            | Target::ConnectModel => {
+            | Target::ConnectModel
+            | Target::ShortcutName
+            | Target::ShortcutAddress => {
                 self.focus_on(target, false, model, now);
                 Vec::new()
             }
@@ -1722,9 +1748,15 @@ impl Ui {
                 Some(bookmark) => self.navigate(bookmark.url.clone(), model),
                 None => Vec::new(),
             },
-            Target::Shortcut(index) => match SHORTCUTS.get(index) {
-                Some(shortcut) => self.navigate(shortcut.url.to_string(), model),
+            Target::Shortcut(index) => match model.shortcuts.get(index) {
+                Some(shortcut) => self.navigate(shortcut.url.clone(), model),
                 None => Vec::new(),
+            },
+            Target::AddShortcut => self.open_shortcut_form(None, model, now),
+            Target::SaveShortcut => self.save_shortcut(model, now),
+            Target::RemoveShortcut => match self.state.popover {
+                Some(PopoverKind::Shortcut(Some(index))) => self.remove_shortcut(index, model, now),
+                _ => Vec::new(),
             },
             Target::SuggestionRow(index) => {
                 let action = self
@@ -1937,6 +1969,8 @@ impl Ui {
             }
             RowAction::EditStartPage => return self.activate(Target::EditStartPage, model, now),
             RowAction::ToggleMotion => return self.activate(Target::ToggleMotion, model, now),
+            RowAction::EditShortcut(index) => return self.open_shortcut_form(index, model, now),
+            RowAction::RemoveShortcut(index) => return self.remove_shortcut(index, model, now),
         }
         Vec::new()
     }
@@ -2375,6 +2409,7 @@ const fn opens_popover(target: Target) -> bool {
             | Target::Folder(_)
             | Target::MoreBookmarks
             | Target::EditStartPage
+            | Target::AddShortcut
             | Target::AddTab
             | Target::AiMenu
     )
@@ -2383,7 +2418,14 @@ const fn opens_popover(target: Target) -> bool {
 const fn in_popover(target: Target) -> bool {
     matches!(
         target,
-        Target::ClosePopover | Target::ToggleBlocking | Target::Row(_) | Target::DownloadAction(_)
+        Target::ClosePopover
+            | Target::ToggleBlocking
+            | Target::Row(_)
+            | Target::DownloadAction(_)
+            | Target::ShortcutName
+            | Target::ShortcutAddress
+            | Target::SaveShortcut
+            | Target::RemoveShortcut
     )
 }
 

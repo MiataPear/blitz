@@ -76,8 +76,8 @@ pub const RADIUS_BUBBLE: f32 = 16.0;
 pub const RADIUS_COMPOSER: f32 = 18.0;
 pub const RADIUS_POPOVER: f32 = 20.0;
 pub const RADIUS_WALLPAPER_CONTROLS: f32 = 21.0;
-pub const RADIUS_SEARCH: f32 = 22.0;
-pub const RADIUS_SHORTCUT: f32 = 22.0;
+pub const RADIUS_SEARCH: f32 = 24.0;
+pub const RADIUS_SHORTCUT: f32 = 24.0;
 
 // Band dimensions & breakpoints.
 /// The size of everything in the bars at the top of the window, compared with the design.
