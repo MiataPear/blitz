@@ -194,9 +194,9 @@ impl Default for PerformanceConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
-    /// Prefer Servo multiprocess content isolation when supported.
+    /// Run web pages in their own processes. Has no effect yet: Servo 0.9 can't sandbox them.
     pub enable_multiprocess: bool,
-    /// Enable OS sandboxing for web content processes.
+    /// Put those processes in the operating system's sandbox. Has no effect yet either.
     pub enable_sandbox: bool,
     /// Upgrade insecure HTTP navigations to HTTPS where possible.
     pub https_first: bool,
