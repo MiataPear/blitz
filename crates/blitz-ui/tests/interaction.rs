@@ -3898,46 +3898,85 @@ fn every_control_of_the_panel_is_found_by_where_it_is() {
 }
 
 #[test]
-fn a_pop_up_gets_the_keyboard_after_an_answer_but_not_the_key() {
-    let kinds = [
-        (DialogKind::Confirm, Target::DialogOk),
-        (prompt("Ada"), Target::DialogField),
-    ];
-    for (kind, first) in kinds {
-        for key in [Key::Enter, Key::Space] {
-            for before in [false, true] {
+fn a_pop_up_never_takes_a_key_meant_for_a_card() {
+    type Leave = fn(&mut Harness);
+    let declined: Leave = |app| {
+        app.focus(Target::AiDecline(4));
+        assert_eq!(
+            app.press(Key::Enter, false),
+            Went::ToBlitz(vec![agents(AgentCommand::Decline(4))])
+        );
+        assert!(app.ui.key_released(Key::Enter));
+    };
+    let replaced: Leave = |app| {
+        app.focus(Target::AiApprove(4));
+        app.event(card(5, "Let it click “B”?", ""));
+    };
+    for (way, leave) in [("declined", declined), ("replaced", replaced)] {
+        for kind in [DialogKind::Confirm, prompt("Ada")] {
+            for (before, stays) in [(true, true), (true, false), (false, true), (false, false)] {
+                let at = format!("{way}, there before: {before}, stays: {stays}");
                 let mut app = real_task();
-                app.event(card(4, "Let it click “A”?", ""));
+                app.event(card(4, "Let it answer OK on servo.org?", ""));
                 app.focus(Target::AiApprove(4));
                 if before {
                     app.raise(3, kind.clone(), "Sure?");
-                    assert_eq!(app.ui.focused(), Some(Target::AiApprove(4)));
                 }
-                assert!(matches!(app.press(key, false), Went::ToBlitz(c) if c.len() == 1));
+                leave(&mut app);
                 if !before {
-                    assert_eq!(app.ui.focused(), Some(Target::AiPanel));
                     app.raise(3, kind.clone(), "Sure?");
                 }
-                assert_eq!(app.ui.focused(), Some(first));
-
-                // However long the key stays down.
+                assert_eq!(app.ui.focused(), Some(Target::AiPanel), "{at}");
+                let status = app.status();
+                if !stays {
+                    app.model.dialog = None;
+                    app.layout();
+                }
                 app.look();
-                assert_eq!(app.press(key, true), Went::Nowhere);
-                assert!(app.dialog_is_open());
-                assert!(app.ui.key_released(key));
-                let answer = (first == Target::DialogField).then(|| "Ada".to_string());
-                assert_eq!(
-                    app.press(Key::Enter, false),
-                    Went::ToBlitz(answered(DialogAnswer::Ok(answer)))
-                );
+                for key in [Key::Enter, Key::Space] {
+                    assert_eq!(app.press(key, false), nothing(), "{at}");
+                }
+                assert_eq!(app.ui.focused(), Some(Target::AiPanel), "{at}");
+                assert_eq!(app.status(), status, "{at}");
+                assert_eq!(app.dialog_is_open(), stays, "{at}");
             }
         }
     }
+}
 
-    // A menu is still in front of it.
-    let mut app = real_task();
-    app.focus(Target::AiPanel);
-    app.click(Target::AiMenu);
-    app.raise(3, DialogKind::Confirm, "Sure?");
-    assert_eq!(app.ui.focused(), Some(Target::AiPanel));
+#[test]
+fn a_pop_up_can_be_reached_from_the_panel() {
+    let beside_a_pop_up = || {
+        let mut app = real_task();
+        app.event(card(4, "Let it answer OK on servo.org?", ""));
+        app.focus(Target::AiDecline(4));
+        app.raise(3, DialogKind::Confirm, "Sure?");
+        app.press(Key::Enter, false);
+        assert_eq!(app.ui.focused(), Some(Target::AiPanel));
+        app.look();
+        app
+    };
+    let ok = || answered(DialogAnswer::Ok(None));
+
+    // Escape leaves the panel for it.
+    let mut app = beside_a_pop_up();
+    app.key(Key::Escape, PLAIN);
+    assert_eq!(app.ui.focused(), Some(Target::DialogOk));
+    app.look();
+    assert_eq!(app.press(Key::Enter, false), Went::ToBlitz(ok()));
+
+    // Tab gets there in its turn.
+    let mut app = beside_a_pop_up();
+    let stops = app.ui.scene().regions.len();
+    let reached = (0..stops).any(|_| {
+        app.key(Key::Tab, PLAIN);
+        app.ui.focused() == Some(Target::DialogOk)
+    });
+    assert!(reached);
+    app.look();
+    assert_eq!(app.press(Key::Enter, false), Went::ToBlitz(ok()));
+
+    // And the mouse.
+    let mut app = beside_a_pop_up();
+    assert_eq!(app.click(Target::DialogOk), ok());
 }

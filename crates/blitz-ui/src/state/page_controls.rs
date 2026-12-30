@@ -304,11 +304,10 @@ impl Ui {
         }
     }
 
-    /// Give the pop-up the keyboard, unless something of Blitz's own has it. Bolt's panel itself only
-    /// keeps it from the page.
+    /// Give the pop-up the keyboard, unless something of Blitz's own has it. That goes for Bolt's
+    /// panel too: a key that comes after a card was meant for the card.
     pub(super) fn focus_dialog(&mut self) {
-        let is_taken = self.focus.is_some_and(|target| target != Target::AiPanel);
-        if is_taken || self.state.popover.is_some() {
+        if self.focus.is_some() || self.state.popover.is_some() {
             return;
         }
         let Some(dialog) = &mut self.state.dialog else {
