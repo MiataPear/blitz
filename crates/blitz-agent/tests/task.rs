@@ -5123,3 +5123,139 @@ fn page_opened_only_owns_tab_if_present_in_tabs() {
         "must not own opened tab that is not in tabs yet"
     );
 }
+
+/// Tabs that acts reached, in order.
+fn acted_in(out: &[Output]) -> Vec<TabId> {
+    out.iter()
+        .filter_map(|one| match one {
+            Output::Page {
+                tab,
+                what: PageRequest::Act { .. },
+                ..
+            } => Some(*tab),
+            _ => None,
+        })
+        .collect()
+}
+
+fn switched(out: &[Output]) -> Vec<TabId> {
+    out.iter()
+        .filter_map(|one| match one {
+            Output::Browse(Browse::Switch(tab)) => Some(*tab),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Agent 0 has opened tab 2, which shows now. Both agents have read tab 1.
+fn two_with_an_opened_tab() -> Play {
+    let mut play = Play::starting(two_agents());
+    play.read_all(2);
+    play.call_as(0, "open_tab", &json!({"address": "https://shop.com/other"}));
+    play.wait(ms(500));
+    play.tabs.push(tab(2, "https://shop.com/other"));
+    play.active = Some(TabId(2));
+    play.tabs_changed();
+    play.wait(ms(2_000));
+    play
+}
+
+#[test]
+fn an_agents_new_tab_does_not_stop_the_others() {
+    let mut play = two_with_an_opened_tab();
+    let out = play.call_as(1, "click", &json!({"item": 1}));
+    assert_eq!(switched(&out), [TAB], "it brings its own tab back");
+    assert!(acted_in(&out).is_empty(), "not before the tab shows");
+    play.active = Some(TAB);
+    play.tabs_changed();
+    let out = play.wait(ms(3_000));
+    assert_eq!(acted_in(&out), [TAB]);
+    assert!(switched(&out).is_empty());
+    // And the agent that opened the tab gets it back for its own action.
+    let out = play.call_as(0, "scroll", &json!({"down": 1.0}));
+    assert_eq!(switched(&out), [TabId(2)], "{out:?}");
+}
+
+#[test]
+fn bringing_a_tab_back_waits_for_your_typing() {
+    let mut play = two_with_an_opened_tab();
+    play.put(Input::Typing(true));
+    let mut out = play.call_as(1, "click", &json!({"item": 1}));
+    out.extend(play.wait(ms(30_000)));
+    assert!(switched(&out).is_empty());
+    assert_eq!(
+        activities_of(&out, 1).last().map(String::as_str),
+        Some("Waiting for you to finish typing")
+    );
+    assert_eq!(switched(&play.put(Input::Typing(false))), [TAB]);
+}
+
+#[test]
+fn a_tab_is_not_brought_back_if_you_went_elsewhere() {
+    let mut play = two_with_an_opened_tab();
+    play.tabs.push(tab(3, "https://shop.com/mine"));
+    play.active = Some(TabId(3));
+    play.tabs_changed();
+    let mut out = play.call_as(1, "click", &json!({"item": 1}));
+    out.extend(play.wait(ms(30_000)));
+    assert!(switched(&out).is_empty());
+    assert!(acted_in(&out).is_empty());
+    // Also not after Resume: it is still you who chose this tab.
+    play.put(Input::Pause);
+    play.put(Input::Resume);
+    play.wait(ms(1_000));
+    play.call_as(1, "read_page", &json!({}));
+    let mut out = play.call_as(1, "click", &json!({"item": 1}));
+    out.extend(play.wait(ms(30_000)));
+    assert!(switched(&out).is_empty());
+    assert!(acted_in(&out).is_empty());
+}
+
+#[test]
+fn a_tab_that_can_not_be_brought_back_ends_the_action() {
+    let mut play = two_with_an_opened_tab();
+    let mut out = play.call_as(1, "click", &json!({"item": 1}));
+    // The browser didn't switch.
+    out.extend(play.tabs_changed());
+    out.extend(play.wait(ms(20_000)));
+    assert_eq!(switched(&out), [TAB], "asked for once");
+    assert!(acted_in(&out).is_empty());
+    assert!(play.told_to(1).contains("wasn't showing"));
+}
+
+#[test]
+fn a_waiting_action_lets_the_tab_you_look_at_go_first() {
+    let mut play = Play::starting(two_agents());
+    play.tabs.push(tab(2, "https://shop.com/other"));
+    play.tabs_changed();
+    play.read_all(2);
+    play.call_as(0, "switch_tab", &json!({"tab": 2}));
+    play.active = Some(TabId(2));
+    play.tabs_changed();
+    play.wait(ms(2_000));
+    // You go back and forth yourself, and end up in tab 2 again by way of Resume.
+    play.active = Some(TAB);
+    play.tabs_changed();
+    play.put(Input::Resume);
+    play.active = Some(TabId(2));
+    play.tabs_changed();
+    let out = play.call_as(1, "click", &json!({"item": 1}));
+    assert!(switched(&out).is_empty());
+    let mut out = play.call_as(0, "scroll", &json!({"down": 1.0}));
+    out.extend(play.wait(ms(3_000)));
+    assert!(
+        out.iter().any(|one| matches!(
+            one,
+            Output::Page {
+                tab: TabId(2),
+                what: PageRequest::ScrollPage { .. },
+                ..
+            }
+        )),
+        "{out:?}"
+    );
+    assert!(acted_in(&out).is_empty(), "the other still waits for you");
+    play.active = Some(TAB);
+    play.tabs_changed();
+    assert_eq!(acted_in(&play.wait(ms(3_000))), [TAB]);
+}

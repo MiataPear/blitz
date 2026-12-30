@@ -407,6 +407,8 @@ pub struct Task {
     pub(crate) expected_active: Option<TabId>,
     /// Whether the person switched to another tab themselves.
     pub(crate) user_moved_away: bool,
+    /// An agent opened or switched to the tab that shows, so agents may also bring back another.
+    pub(crate) agents_moved: bool,
     pub(crate) is_paused: bool,
     /// No agent does anything any more. What is left is to turn the guards off.
     is_over: bool,
@@ -476,6 +478,7 @@ impl Task {
             is_typing: false,
             expected_active: active,
             user_moved_away: false,
+            agents_moved: false,
             is_paused: false,
             is_over: false,
             is_done: false,
@@ -718,6 +721,7 @@ impl Task {
                 }
                 self.expected_active = active;
                 self.user_moved_away = false;
+                self.agents_moved = true;
                 self.finish_opening_tab(new_id, now);
             } else {
                 self.fail_opening_tab();
@@ -726,6 +730,7 @@ impl Task {
             if active == Some(target) {
                 self.expected_active = Some(target);
                 self.user_moved_away = false;
+                self.agents_moved = true;
             }
             // If the switch didn't take effect (e.g. target was unshared/closed), don't treat
             // staying on the old tab as the user moving away.
@@ -1041,6 +1046,8 @@ impl Task {
     }
 
     fn resume(&mut self) {
+        // If the person chose the tab that shows, it stays.
+        self.agents_moved &= !self.user_moved_away;
         self.user_moved_away = false;
         self.expected_active = self.active;
         if !self.is_paused || self.is_over {

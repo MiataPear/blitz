@@ -1887,3 +1887,27 @@ fn switch_tab_switches_active_tab_and_typing_waits() {
     });
     assert_eq!(play.rig.tab(), play.tab);
 }
+
+#[test]
+fn an_agents_new_tab_does_not_stop_the_others() {
+    let mut play = Play::new();
+    play.rig.say("Look at the shop");
+    let agents = json!([{ "name": "Buyer", "work": "Look" }, { "name": "Reader", "work": "Read" }]);
+    let answer = json!({ "agents": agents, "steps": ["Look around"] });
+    play.reply("start_task", &answer);
+    let first = play.tab;
+    for _ in 0..2 {
+        play.reply("read_page", &json!({}));
+    }
+    play.until("both to be asked", |play| play.waiting.len() == 2);
+
+    // Whoever is first opens a tab, and the other still has something to do in the first one.
+    let url = "https://shop.example/cart";
+    play.reply("open_tab", &json!({ "address": url }));
+    play.until("the new tab", |play| play.rig.tab() != first);
+    let second = play.rig.tab();
+    play.click(1);
+    play.until("the click", |play| play.acts() == 1);
+    assert_eq!(play.rig.tab(), first, "its tab came back for it");
+    assert_ne!(first, second);
+}

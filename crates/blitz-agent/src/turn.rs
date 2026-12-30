@@ -163,6 +163,7 @@ enum Phase {
 
 /// The action that is happening, or one that waits in the queue.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Turn {
     pub agent: usize,
     pub tab: TabId,
@@ -173,6 +174,8 @@ pub(crate) struct Turn {
     pub covers_until: Option<Instant>,
     /// The person paused after its act, so nothing more is done.
     pub is_stopped: bool,
+    /// Its tab was asked for once already.
+    has_switched: bool,
     kind: Kind,
     /// The deed at hand.
     at: usize,
@@ -213,6 +216,7 @@ impl Turn {
             act_by: None,
             covers_until: None,
             is_stopped: false,
+            has_switched: false,
             kind,
             at: 0,
             is_judged: false,
@@ -383,17 +387,22 @@ impl Task {
         if is_start && is_tab_tool {
             return self.move_tab_turn(now);
         }
-        let waiting_for_tab = if is_start {
-            self.hidden_title(tab)
-        } else {
-            None
-        };
-        if let Some(title) = waiting_for_tab {
-            if let Some(turn) = &mut self.turn {
-                turn.act_by = None;
+        let has_switched = turn.has_switched;
+        if is_start && let Some(title) = self.hidden_title(tab) {
+            if self.user_moved_away || !self.agents_moved {
+                if self.let_showing_tab_go_first() {
+                    return true;
+                }
+                if let Some(turn) = &mut self.turn {
+                    turn.act_by = None;
+                }
+                self.show_activity(agent, &format!("Waiting for you to return to {title}"));
+                return false;
             }
-            self.show_activity(agent, &format!("Waiting for you to return to {title}"));
-            return false;
+            if !has_switched {
+                return self.bring_tab_back(agent, tab, now);
+            }
+            // It didn't come, so the time of the act runs out.
         }
         let can_act = self.can_act(tab);
         let Some(turn) = &mut self.turn else {
@@ -455,6 +464,49 @@ impl Task {
             }
             _ => false,
         }
+    }
+
+    /// Show the tab of the turn again, after agents have worked in another.
+    fn bring_tab_back(&mut self, agent: usize, tab: TabId, now: Instant) -> bool {
+        let Some(turn) = &mut self.turn else {
+            return false;
+        };
+        if self.is_typing {
+            turn.act_by = None;
+            self.show_activity(agent, "Waiting for you to finish typing");
+            return false;
+        }
+        turn.has_switched = true;
+        turn.act_by = Some(now + PAGE_PATIENCE);
+        self.switching_to = Some(tab);
+        self.show_activity(agent, "Switching tab");
+        self.out.push(Output::Browse(Browse::Switch(tab)));
+        true
+    }
+
+    /// Put a turn whose tab is hidden behind one for the tab that shows, if nothing of it is done.
+    fn let_showing_tab_go_first(&mut self) -> bool {
+        let is_new = self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.done == 0 && turn.deed().is_none_or(|deed| deed.ok.is_none()));
+        if !is_new || self.is_paused {
+            return false;
+        }
+        let active = self.active;
+        let Some(next) = self.queue.iter().position(|turn| {
+            // These would only wait for the person too.
+            let waits = matches!(turn.kind, Kind::OpenTab(_) | Kind::SwitchTab(_));
+            Some(turn.tab) == active && !waits
+        }) else {
+            return false;
+        };
+        let next = self.queue.remove(next);
+        let waiting = std::mem::replace(&mut self.turn, next);
+        if let Some(waiting) = waiting {
+            self.queue.push_front(waiting);
+        }
+        true
     }
 
     fn move_tab_turn(&mut self, now: Instant) -> bool {
