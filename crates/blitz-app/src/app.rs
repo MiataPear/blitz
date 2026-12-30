@@ -672,6 +672,9 @@ impl App {
         });
         let shift = self.modifiers.shift_key();
         let commands = self.ui.pointer_down(count, shift, &self.backend.model, now);
+        if self.ui.focused_field().is_none() {
+            self.bolt().stop_typing();
+        }
         self.run(commands, event_loop);
         self.backend.set_page_focused(self.page_owns_keyboard());
     }
@@ -789,6 +792,7 @@ impl App {
                 if is_modifier(event) {
                     self.backend.send_page_input(ev);
                 } else {
+                    self.bolt().note_typing();
                     self.act_on_page(ev);
                 }
                 self.sync_engine();
@@ -800,11 +804,13 @@ impl App {
 
         if shortcut && key == Some(UiKey::Char('v')) {
             if let Some(text) = self.clipboard_text() {
+                self.bolt().note_typing();
                 self.ui.text_input(&text, &self.backend.model, now);
             }
             self.refresh();
             return;
         }
+        let in_field = self.ui.focused_field().is_some();
         let commands = key.map_or_else(Vec::new, |key| {
             self.ui.key(key, mods, &self.backend.model, now)
         });
@@ -814,10 +820,56 @@ impl App {
             && types_text
             && let Some(text) = &event.text
         {
+            self.bolt().note_typing();
             self.ui.text_input(text, &self.backend.model, now);
+        } else if in_field && matches!(key, Some(UiKey::Enter | UiKey::Escape)) {
+            self.bolt().stop_typing();
+        } else if in_field && matches!(key, Some(UiKey::Backspace | UiKey::Delete)) {
+            self.bolt().note_typing();
         }
         self.run(commands, event_loop);
         self.backend.set_page_focused(self.page_owns_keyboard());
+    }
+
+    fn ime_event(&mut self, event: Ime, now: Instant) {
+        match event {
+            Ime::Preedit(text, _) => {
+                if text.is_empty() {
+                    self.bolt().stop_typing();
+                } else {
+                    self.bolt().note_typing();
+                }
+                if self.page_owns_keyboard() {
+                    #[cfg(feature = "servo-backend")]
+                    {
+                        let ev = input::ime_preedit(&text);
+                        if text.is_empty() {
+                            self.backend.send_page_input(ev);
+                        } else {
+                            self.act_on_page(ev);
+                        }
+                        self.sync_engine();
+                    }
+                } else {
+                    self.ui.preedit(&text, now);
+                    self.refresh();
+                }
+            }
+            Ime::Commit(text) => {
+                self.bolt().note_typing();
+                if self.page_owns_keyboard() {
+                    #[cfg(feature = "servo-backend")]
+                    {
+                        self.act_on_page(input::ime_commit(&text));
+                        self.sync_engine();
+                    }
+                } else {
+                    self.ui.text_input(&text, &self.backend.model, now);
+                    self.refresh();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn access_action(&mut self, request: &ActionRequest, event_loop: &ActiveEventLoop) {
@@ -1196,6 +1248,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => self.paint(event_loop),
             WindowEvent::Focused(focused) => {
+                if !focused {
+                    self.bolt().stop_typing();
+                }
                 self.ui.window_focus(focused, now);
                 self.page_drag = false;
                 self.backend
@@ -1238,35 +1293,7 @@ impl ApplicationHandler<UserEvent> for App {
                 is_synthetic: false,
                 ..
             } => self.key_event(&event, event_loop),
-            WindowEvent::Ime(Ime::Preedit(text, _)) => {
-                if self.page_owns_keyboard() {
-                    #[cfg(feature = "servo-backend")]
-                    {
-                        let ev = input::ime_preedit(&text);
-                        if text.is_empty() {
-                            self.backend.send_page_input(ev);
-                        } else {
-                            self.act_on_page(ev);
-                        }
-                        self.sync_engine();
-                    }
-                } else {
-                    self.ui.preedit(&text, now);
-                    self.refresh();
-                }
-            }
-            WindowEvent::Ime(Ime::Commit(text)) => {
-                if self.page_owns_keyboard() {
-                    #[cfg(feature = "servo-backend")]
-                    {
-                        self.act_on_page(input::ime_commit(&text));
-                        self.sync_engine();
-                    }
-                } else {
-                    self.ui.text_input(&text, &self.backend.model, now);
-                    self.refresh();
-                }
-            }
+            WindowEvent::Ime(ime) => self.ime_event(ime, now),
             _ => {}
         }
     }

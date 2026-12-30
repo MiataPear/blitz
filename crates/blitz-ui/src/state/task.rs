@@ -72,6 +72,14 @@ impl Ui {
         }
     }
 
+    /// Share a tab with Bolt’s agents, if it isn’t shared already. Used for tabs Bolt opens or
+    /// that open from its guarded clicks.
+    pub fn share_tab(&mut self, tab: blitz_runtime::blitz_core::TabId) {
+        if !self.state.shared_tabs.contains(&tab) {
+            self.state.shared_tabs.push(tab);
+        }
+    }
+
     /// Take the question away without an answer, if there is one. For whenever the agents no longer
     /// ask, such as when the page took back what they asked about.
     pub fn clear_approval(&mut self) {

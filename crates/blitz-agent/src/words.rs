@@ -331,6 +331,175 @@ pub(crate) fn is_consequential(name: &str) -> bool {
     name.contains('\u{202e}') && holds_word(&name.chars().rev().collect::<String>())
 }
 
+/// Whether a question asked of the user in chat asks for a secret (password, card details,
+/// security code, PIN, one-time code, API key, etc.) that must never be sent to the model.
+pub(crate) fn asks_for_secret(text: &str) -> bool {
+    if text_asks_for_secret(text) {
+        return true;
+    }
+    let latin: String = text.chars().map(latin_twin).collect();
+    if latin != text && text_asks_for_secret(&latin) {
+        return true;
+    }
+    text.contains('\u{202e}') && text_asks_for_secret(&text.chars().rev().collect::<String>())
+}
+
+const SECRET_SINGLE_WORDS: &[&str] = &[
+    "password",
+    "passwords",
+    "passwd",
+    "passphrase",
+    "passphrases",
+    "passcode",
+    "passcodes",
+    "pwd",
+    "cvv",
+    "cvc",
+    "cid",
+    "otp",
+    "totp",
+    "2fa",
+    "mfa",
+    "iban",
+    "ssn",
+    "passwort",
+    "kennwort",
+    "senha",
+    "пароль",
+    "пароли",
+    "hasło",
+    "haslo",
+    "wachtwoord",
+    "şifre",
+    "sifre",
+    "contraseña",
+    "contrasena",
+];
+
+const SECRET_PHRASES: &[&str] = &[
+    "card number",
+    "credit card",
+    "debit card",
+    "bank card",
+    "payment card",
+    "card details",
+    "card info",
+    "card expiry",
+    "card expiration",
+    "security code",
+    "one time code",
+    "one time password",
+    "one time passcode",
+    "verification code",
+    "auth code",
+    "authentication code",
+    "recovery code",
+    "backup code",
+    "two factor code",
+    "pin code",
+    "pin number",
+    "your pin",
+    "enter pin",
+    "enter your pin",
+    "atm pin",
+    "card pin",
+    "security pin",
+    "bank pin",
+    "api key",
+    "api token",
+    "secret key",
+    "secret code",
+    "private key",
+    "ssh key",
+    "client secret",
+    "access token",
+    "bearer token",
+    "auth token",
+    "refresh token",
+    "session token",
+    "seed phrase",
+    "recovery phrase",
+    "mnemonic phrase",
+    "routing number",
+    "account number",
+    "sort code",
+    "social security",
+    "mot de passe",
+    "numero de tarjeta",
+    "numero de carte",
+    "numero do cartao",
+    "kreditkartennummer",
+    "kreditkarte",
+    "numer karty",
+    "karta kredytowa",
+    "код безопасности",
+    "одноразовый код",
+    "номер карты",
+    "kata sandi",
+    "kode otp",
+    "kode keamanan",
+    "nomor kartu",
+    "كلمة المرور",
+    "رقم البطاقة",
+    "رمز التحقق",
+];
+
+const SECRET_SUBSTRINGS: &[&str] = &[
+    "mật khẩu",
+    "mã otp",
+    "mã bảo mật",
+    "mã xác nhận",
+    "số thẻ",
+    "密码",
+    "口令",
+    "验证码",
+    "银行卡",
+    "卡号",
+    "安全码",
+    "私钥",
+    "密钥",
+    "パスワード",
+    "暗証番号",
+    "セキュリティコード",
+    "カード番号",
+    "ワンタイム",
+    "秘密鍵",
+    "비밀번호",
+    "보안코드",
+    "인증번호",
+    "카드번호",
+];
+
+fn text_asks_for_secret(text: &str) -> bool {
+    // Strip invisible characters so "p\u{200b}assword" stays one word, then fold lookalikes/accents.
+    let cleaned: String = text.chars().filter(|c| !is_unseen(*c)).map(plain).collect();
+    let lower_cleaned = cleaned.to_lowercase();
+    if SECRET_SUBSTRINGS.iter().any(|s| lower_cleaned.contains(s)) {
+        return true;
+    }
+    let folded = fold(&cleaned);
+    let words: Vec<String> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if words
+        .iter()
+        .any(|w| SECRET_SINGLE_WORDS.iter().any(|s| w == &fold(s)))
+    {
+        return true;
+    }
+    let padded = format!(" {} ", words.join(" "));
+    SECRET_PHRASES.iter().any(|phrase| {
+        let needle = fold(phrase)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        padded.contains(&format!(" {needle} "))
+    })
+}
+
 fn holds_word(name: &str) -> bool {
     let lists = &*LISTS;
     let folded = fold(name);

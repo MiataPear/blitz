@@ -887,11 +887,18 @@ fn a_window_that_an_agents_click_opened_stays_empty_and_behind() {
     let mut play = Play::working();
     let window = with_a_new_window(&mut play);
     play.turn();
-    let refused = MockCall::AnswerHeld(HeldId(5), false);
-    assert!(play.engine.contains(&refused), "{:?}", play.engine);
+    assert!(play.rig.ui.state.shared_tabs.contains(&window));
+    assert!(!play.engine.contains(&MockCall::AnswerHeld(HeldId(5), true)));
     assert!(!play.engine.contains(&MockCall::Guard(window, false)));
     // The person sees the same tab as before.
     assert_eq!(play.rig.tab(), play.tab);
+    // Declining the held new-site load refuses it explicitly.
+    let card = play.until_card();
+    assert!(play.rig.card().expect("card").1.contains("ads.example"));
+    play.rig.press(Target::AiDecline(card));
+    play.turn();
+    let refused = MockCall::AnswerHeld(HeldId(5), false);
+    assert!(play.engine.contains(&refused), "{:?}", play.engine);
 }
 
 #[test]
@@ -1716,4 +1723,156 @@ mod demo {
         assert_eq!(rig.task().status(), TaskStatus::NeedsApproval);
         allow(&mut rig, card);
     }
+}
+
+// --- Task 15: Tabs and questions in the app ----------------------------------------------------
+
+#[test]
+fn tabs_are_told_before_page_opened_and_window_is_shared() {
+    let mut play = Play::working();
+    play.click(1);
+    play.until("the click", |play| play.acts() == 1);
+    play.engine.clear();
+    play.rig.runner.log.clear();
+
+    let window = open_window(&mut play);
+    play.turn();
+
+    // Tabs must be told containing the new window BEFORE Page(Opened).
+    let tabs_at = play.rig.place("tabs containing window", |step| match step {
+        Step::Told(Input::Tabs { tabs, .. }) => tabs.iter().any(|tab| tab.id == window),
+        _ => false,
+    });
+    let opened_at = play.rig.place("page opened", |step| {
+        matches!(step, Step::Told(Input::Page(PageNews::Opened { tab, .. })) if *tab == window)
+    });
+    assert!(tabs_at < opened_at, "Tabs must come before Page(Opened)");
+
+    // Window is shared, guarded, stays behind user's tab, and new site is NOT allowed without OK.
+    assert!(
+        play.rig.ui.state.shared_tabs.contains(&window),
+        "opened window should be shared: {:?}",
+        play.rig.ui.state.shared_tabs
+    );
+    assert!(
+        !play.engine.contains(&MockCall::Guard(window, false)),
+        "opened window must stay guarded"
+    );
+    assert!(
+        !play.engine.contains(&MockCall::AnswerHeld(HeldId(5), true)),
+        "new site on opened window must not load without OK"
+    );
+    assert_eq!(play.rig.tab(), play.tab, "user's tab must stay showing");
+}
+
+#[test]
+fn open_tab_guards_before_loading_and_shares_tab() {
+    let mut play = Play::working();
+    let before: Vec<TabId> = play
+        .rig
+        .backend
+        .model
+        .tabs
+        .iter()
+        .map(|tab| tab.id)
+        .collect();
+    play.engine.clear();
+    play.rig.runner.log.clear();
+
+    let url = "https://shop.example/cart";
+    play.reply("open_tab", &json!({ "address": url }));
+    play.until("new tab", |play| {
+        play.rig.backend.model.tabs.len() > before.len()
+    });
+    play.turn();
+
+    let new_tab = play
+        .rig
+        .backend
+        .model
+        .tabs
+        .iter()
+        .map(|tab| tab.id)
+        .find(|id| !before.contains(id))
+        .expect("new tab id");
+    assert!(
+        play.rig.ui.state.shared_tabs.contains(&new_tab),
+        "opened tab must be shared"
+    );
+    let guard_at = play
+        .engine
+        .iter()
+        .position(|call| *call == MockCall::Guard(new_tab, true))
+        .expect("guard on new tab");
+    let nav_at = play
+        .engine
+        .iter()
+        .position(|call| matches!(call, MockCall::Navigate(tab, _) if *tab == new_tab));
+    if let Some(nav_at) = nav_at {
+        assert!(
+            guard_at < nav_at,
+            "guard must be enabled before navigating/loading: {:?}",
+            play.engine
+        );
+    }
+    let browse_at = play.rig.place("browse new tab", |step| {
+        matches!(step, Step::Asked(Output::Browse(Browse::NewTab(_))))
+    });
+    let tabs_after = play.rig.runner.log[browse_at..]
+        .iter()
+        .find_map(|(_, step)| match step {
+            Step::Told(Input::Tabs { tabs, .. }) => Some(tabs),
+            _ => None,
+        });
+    assert!(
+        tabs_after.is_some_and(|tabs| tabs.iter().any(|tab| tab.id == new_tab)),
+        "Tabs must be told right after Browse::NewTab"
+    );
+}
+
+#[test]
+fn switch_tab_switches_active_tab_and_typing_waits() {
+    let mut play = Play::working();
+    let open = BrowserCommand::OpenTab {
+        url: "https://shop.example/other".to_string(),
+        title: None,
+        activate: false,
+    };
+    play.rig.run(UiCommand::Browser(open));
+    let other = play
+        .rig
+        .backend
+        .model
+        .tabs
+        .iter()
+        .map(|tab| tab.id)
+        .find(|id| *id != play.tab)
+        .expect("other tab");
+    play.rig.press(Target::AiTabCheck(other));
+    play.turn();
+
+    play.rig.bolt().agent_input(Input::Typing(true));
+    play.reply("switch_tab", &json!({ "tab": other.0 }));
+    play.quiet();
+    assert_eq!(play.rig.tab(), play.tab, "tab must not change while typing");
+
+    play.rig.bolt().agent_input(Input::Typing(false));
+    play.until("switched to other tab", |play| play.rig.tab() == other);
+    assert_eq!(play.rig.tab(), other);
+
+    // Idle timer automatically clears note_typing so agents never stay stuck waiting.
+    play.rig.bolt().note_typing();
+    play.reply("switch_tab", &json!({ "tab": play.tab.0 }));
+    play.rig.later(Duration::from_secs(1));
+    play.turn();
+    assert_eq!(
+        play.rig.tab(),
+        other,
+        "tab must not change before typing idle expires"
+    );
+    play.rig.later(Duration::from_secs(2));
+    play.until("switched back after typing idle", |play| {
+        play.rig.tab() == play.tab
+    });
+    assert_eq!(play.rig.tab(), play.tab);
 }

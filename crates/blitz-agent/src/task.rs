@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use blitz_core::page::{
     ControlId, DialogAnswer, HeldId, HeldWhat, ItemRef, PageAction, PageAnswer, PageFailure,
-    PageNews, PageReading, PageRect, PageRequest, RequestId, Seen,
+    PageNews, PageReading, PageRect, PageRequest, RequestId, Seen, plain_words,
 };
 use blitz_core::{AddressState, TabId};
 use serde_json::Value;
@@ -25,7 +25,7 @@ use crate::card::{called_first, quoted};
 use crate::names::agent_names;
 use crate::rules::{Reason, shown};
 use crate::sites::{Site, named_in, site};
-use crate::talk::{Talk, Text, found};
+use crate::talk::{MAX_STEER, Talk, Text, found};
 use crate::tools::{Plan, StepMark, Travel};
 use crate::turn::Turn;
 
@@ -52,7 +52,7 @@ const MAX_CALLS: usize = 16;
 /// Loads and pop-ups that wait for the person.
 const MAX_QUESTIONS: usize = 16;
 /// Guarded tabs. Windows that a page opens past this are closed.
-const MAX_GUARDS: usize = 32;
+pub(crate) const MAX_GUARDS: usize = 32;
 const MAX_STEPS: usize = 8;
 const MAX_SAID: usize = 1_000;
 const MAX_WHY: usize = 300;
@@ -254,6 +254,8 @@ enum State {
     },
     /// Its action is in the queue, or happening.
     Acting,
+    /// It asked the user a question and waits for their next message.
+    AskingUser,
     /// It has used up its replies.
     Spent,
     Ended,
@@ -312,7 +314,7 @@ pub(crate) struct Agent {
 
 /// A tab whose loads are held, since an agent was the last to act there.
 #[derive(Debug)]
-struct Guarded {
+pub(crate) struct Guarded {
     agent: usize,
     /// The act that the page hasn't answered yet, and how long to wait for that.
     act: Option<(RequestId, Instant)>,
@@ -374,11 +376,12 @@ struct Card {
 
 /// Agents at work on what the person asked for.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // Independent task-lifecycle and user-activity flags.
 pub struct Task {
     pub(crate) agents: Vec<Agent>,
     steps: Vec<(String, Option<StepMark>)>,
     pub(crate) tabs: Vec<TabInfo>,
-    active: Option<TabId>,
+    pub(crate) active: Option<TabId>,
     /// Sites that agents may go to.
     pub(crate) known: Vec<Site>,
     /// The newest reading of the start of each tab's page.
@@ -388,9 +391,20 @@ pub struct Task {
     pub(crate) turn: Option<Turn>,
     questions: VecDeque<Question>,
     card: Option<Card>,
-    guards: HashMap<TabId, Guarded>,
+    pub(crate) guards: HashMap<TabId, Guarded>,
     /// New windows that were closed at the limit, and when. Others can still come from them.
     turned_away: HashMap<TabId, Instant>,
+    /// Tabs opened by an agent (via `open_tab` or a page opened from a guarded click).
+    /// These are the only tabs agents may close.
+    pub(crate) owned_tabs: HashSet<TabId>,
+    /// Set while waiting for `Input::Tabs` to report the new tab created by `Browse::NewTab`.
+    pub(crate) opening_tab: Option<(usize, HashSet<TabId>)>,
+    /// Whether the person is currently typing somewhere in Blitz.
+    pub(crate) is_typing: bool,
+    /// The tab that should be active unless the person moved away themselves.
+    pub(crate) expected_active: Option<TabId>,
+    /// Whether the person switched to another tab themselves.
+    pub(crate) user_moved_away: bool,
     pub(crate) is_paused: bool,
     /// No agent does anything any more. What is left is to turn the guards off.
     is_over: bool,
@@ -454,6 +468,11 @@ impl Task {
             card: None,
             guards: HashMap::new(),
             turned_away: HashMap::new(),
+            owned_tabs: HashSet::new(),
+            opening_tab: None,
+            is_typing: false,
+            expected_active: active,
+            user_moved_away: false,
             is_paused: false,
             is_over: false,
             is_done: false,
@@ -480,15 +499,26 @@ impl Task {
         } else {
             plan.agents.into_iter().take(3).collect()
         };
+        task.spawn_agents(&request, jobs, tab);
+        task.out.push(Output::Show(Shown::Planned {
+            agents: task.agents.iter().map(|one| one.name.clone()).collect(),
+            steps: task.steps.iter().map(|(step, _)| step.clone()).collect(),
+        }));
+        task.go_on(now);
+        let out = std::mem::take(&mut task.out);
+        (task, out)
+    }
+
+    fn spawn_agents(&mut self, request: &str, jobs: Vec<crate::tools::Job>, tab: TabId) {
         let names = agent_names(jobs.iter().map(|job| job.name.as_str()));
         for (job, name) in jobs.into_iter().zip(names) {
             let work = if job.work.trim().is_empty() {
-                request.clone()
+                request.to_string()
             } else {
                 job.work
             };
-            task.agents.push(Agent {
-                talk: Talk::new(&name, &request, &work, tab),
+            self.agents.push(Agent {
+                talk: Talk::new(&name, request, &work, tab),
                 name,
                 state: State::Ready,
                 calls: VecDeque::new(),
@@ -506,13 +536,6 @@ impl Task {
                 result: (String::new(), false),
             });
         }
-        task.out.push(Output::Show(Shown::Planned {
-            agents: task.agents.iter().map(|one| one.name.clone()).collect(),
-            steps: task.steps.iter().map(|(step, _)| step.clone()).collect(),
-        }));
-        task.go_on(now);
-        let out = std::mem::take(&mut task.out);
-        (task, out)
     }
 
     /// Take in what happened. The outputs are to be carried out in their order.
@@ -529,15 +552,11 @@ impl Task {
             Input::ReplyFailed { agent, why, again } => self.reply_failed(agent, &why, again, now),
             Input::Page(news) => self.on_page(news, now),
             Input::Tabs { tabs, active } => self.on_tabs(tabs, active, now),
-            // It matters only to tools that switch tabs, which agents don't have yet.
-            Input::Typing(_) | Input::Tick => {}
+            Input::Typing(typing) => self.is_typing = typing,
+            Input::Tick => {}
             Input::PersonActed(tab) => self.person_acted(tab, now),
             Input::LoadRefused { tab, what } => self.on_load_refused(tab, &what),
-            Input::Steer(text) => {
-                for agent in &mut self.agents {
-                    agent.talk.steer(&text);
-                }
-            }
+            Input::Steer(text) => self.steer(&text),
             Input::Pause => self.pause(now),
             Input::Resume => self.resume(),
             Input::Approve(id) => self.approve(id, now),
@@ -590,6 +609,12 @@ impl Task {
         self.guards.contains_key(&tab)
     }
 
+    /// Whether an agent of this task opened `tab` (directly or via a guarded click).
+    #[must_use]
+    pub fn owns(&self, tab: TabId) -> bool {
+        self.owned_tabs.contains(&tab)
+    }
+
     /// The `result` and `record` that [`Output::Done`] will have, once no agent does anything any
     /// more. After [`Input::Stop`] that is at once.
     #[must_use]
@@ -631,7 +656,7 @@ impl Task {
         self.tabs.iter().find(|one| one.id == tab)
     }
 
-    fn is_shared(&self, tab: TabId) -> bool {
+    pub(crate) fn is_shared(&self, tab: TabId) -> bool {
         self.info(tab).is_some_and(|tab| tab.shared)
     }
 
@@ -673,13 +698,49 @@ impl Task {
     fn on_tabs(&mut self, tabs: Vec<TabInfo>, active: Option<TabId>, now: Instant) {
         let before = std::mem::replace(&mut self.tabs, tabs);
         self.active = active;
+        if let Some((agent, before_ids)) = self.opening_tab.take() {
+            let new_tab = self
+                .tabs
+                .iter()
+                .find(|one| !before_ids.contains(&one.id))
+                .map(|one| one.id);
+            if let Some(new_id) = new_tab {
+                self.owned_tabs.insert(new_id);
+                self.guard(agent, new_id, None, now);
+                if let Some(a) = self.agents.get_mut(agent) {
+                    a.tab = new_id;
+                }
+                self.expected_active = active;
+                self.user_moved_away = false;
+                self.finish_opening_tab(new_id, now);
+            } else {
+                self.fail_opening_tab();
+            }
+        } else if active != self.expected_active {
+            let expected_still_open = self
+                .expected_active
+                .is_some_and(|exp| self.tabs.iter().any(|one| one.id == exp));
+            if expected_still_open {
+                self.user_moved_away = true;
+            } else {
+                self.expected_active = active;
+                self.user_moved_away = false;
+            }
+        } else if self.user_moved_away {
+            self.user_moved_away = false;
+        }
         for old in &before {
             let new = self.info(old.id);
+            let is_gone = new.is_none();
             let is_lost = old.shared && !new.is_some_and(|new| new.shared);
             // Its held loads end when it goes elsewhere, and nobody says so.
             let has_moved =
                 new.is_none_or(|new| (&new.url, new.address) != (&old.url, old.address));
+            if is_gone {
+                self.owned_tabs.remove(&old.id);
+            }
             if is_lost {
+                self.owned_tabs.remove(&old.id);
                 self.lose(old.id, now);
             } else if has_moved {
                 self.drop_loads(old.id, now);
@@ -715,14 +776,19 @@ impl Task {
         }
     }
 
-    /// Cut the agents off from a tab that is closed or not shared any more.
-    fn lose(&mut self, tab: TabId, now: Instant) {
+    /// Drop a tab's cached reading and references from every agent.
+    pub(crate) fn forget_tab_data(&mut self, tab: TabId) {
         self.pages.remove(&tab);
         for agent in &mut self.agents {
             agent.talk.forget(tab);
             agent.read.take_if(|(read, _)| *read == tab);
             agent.read_tabs.remove(&tab);
         }
+    }
+
+    /// Cut the agents off from a tab that is closed or not shared any more.
+    fn lose(&mut self, tab: TabId, now: Instant) {
+        self.forget_tab_data(tab);
         self.refuse_about(tab, now);
         if let Some(guard) = self.guards.get_mut(&tab) {
             guard.is_ending = true;
@@ -777,26 +843,32 @@ impl Task {
                 if self.guards.len() >= MAX_GUARDS {
                     return self.turn_away(tab, now);
                 }
-                // The engine guards the new window itself. Until agents can work with tabs, nothing
-                // opens in it. One from a tab whose guard ends doesn't put off that end.
                 let (act, last) = if guard.is_ending {
                     (guard.act, guard.last)
                 } else {
                     (None, now)
                 };
+                let is_ending = guard.is_ending || self.is_over;
                 let guard = Guarded {
                     agent,
                     act,
                     last,
-                    is_ending: guard.is_ending,
+                    is_ending,
                     is_open: self.info(tab).is_some(),
                 };
                 self.guards.insert(tab, guard);
-                self.tell(
-                    agent,
-                    opener,
-                    &Text::ours("The page tried to open a new tab, which you can't use."),
-                );
+                if !is_ending {
+                    self.owned_tabs.insert(tab);
+                    self.tell(
+                        agent,
+                        opener,
+                        &Text::ours(format!(
+                            "The page opened tab {}, which is shared with you. You can use \
+                             switch_tab or close_tab on it.",
+                            tab.0
+                        )),
+                    );
+                }
             }
         }
     }
@@ -934,7 +1006,29 @@ impl Task {
         self.out.push(Output::Show(Shown::Paused));
     }
 
+    fn steer(&mut self, text: &str) {
+        let mut answered = Vec::new();
+        for (index, agent) in self.agents.iter_mut().enumerate() {
+            if matches!(agent.state, State::AskingUser) {
+                answered.push(index);
+            } else if !matches!(agent.state, State::Ended) {
+                agent.talk.steer(text);
+            }
+        }
+        if !answered.is_empty() {
+            let reply = Text::ours(format!(
+                "The user answered: {}",
+                plain_words(text, MAX_STEER)
+            ));
+            for index in answered {
+                self.answer(index, Went::Read, &reply, None);
+            }
+        }
+    }
+
     fn resume(&mut self) {
+        self.user_moved_away = false;
+        self.expected_active = self.active;
         if !self.is_paused || self.is_over {
             return;
         }
@@ -1037,7 +1131,7 @@ fn late() -> Text {
     Text::ours("The page wasn't ready after 15 seconds.")
 }
 
-fn out_of_reach(tab: TabId) -> Text {
+pub(crate) fn out_of_reach(tab: TabId) -> Text {
     Text::ours(format!(
         "Tab {} is closed or not shared with you. Use list_tabs to see those you may use.",
         tab.0

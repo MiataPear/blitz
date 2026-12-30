@@ -576,7 +576,7 @@ impl Task {
     }
 
     /// Answer with no all that a tab waits for.
-    pub(super) fn refuse_about(&mut self, tab: TabId, now: Instant) {
+    pub(crate) fn refuse_about(&mut self, tab: TabId, now: Instant) {
         self.refuse_all(now, |question| {
             matches!(question, Question::Load { tab: at, .. } | Question::Dialog { tab: at, .. }
                 if *at == tab)

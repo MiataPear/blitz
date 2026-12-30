@@ -3,6 +3,7 @@
 use blitz_core::page::{Item, ItemKind, PageAction, PageKey, Seen, Submits, plain_words};
 
 use crate::sites::{Site, site};
+pub(crate) use crate::words::asks_for_secret;
 use crate::words::{is_consequential, is_nameless, is_one_letter, unpiled, visible};
 
 /// The longest name of an item on a card, in characters.
@@ -160,8 +161,8 @@ fn refusal(item: &Item, action: &PageAction) -> Option<&'static str> {
     }
     if item.secret {
         return Some(
-            "This field is secret. Use ask_user to have the user fill it in on the page. Never ask \
-             for what goes in it.",
+            "This field is secret. Ask the user to type it directly into the page themselves — \
+             never ask them to reply with it in chat.",
         );
     }
     let is_dropdown = item.kind == ItemKind::Dropdown;
@@ -639,7 +640,14 @@ mod tests {
                 let Verdict::Refuse(why) = on_item(&seen, action, true, &known()) else {
                     panic!("{action:?} was not refused");
                 };
-                assert!(why.contains("ask_user"));
+                assert!(
+                    !why.contains("ask_user"),
+                    "secret-field refusal must not point to ask_user: {why}"
+                );
+                assert!(
+                    why.contains("directly") && why.contains("chat"),
+                    "secret-field refusal must tell the agent to have the user type directly into the page, not in chat: {why}"
+                );
             }
             assert_eq!(judge(&seen, &Scroll { down: 1.0 }), Verdict::Allow);
         }
@@ -740,5 +748,43 @@ mod tests {
             panic!("it buys");
         };
         assert!(text.chars().count() <= 121);
+    }
+
+    #[test]
+    fn asks_for_secret_catches_secret_prompts_and_allows_normal_questions() {
+        for secret in [
+            "What is your password?",
+            "Please share your p\u{200b}assword",
+            "Tell me your рassword", // Cyrillic р
+            "What is your \u{202e}drowssap?",
+            "What is your card number?",
+            "Please give me your credit card details",
+            "What's the CVV?",
+            "Enter the CVC on the back",
+            "What is the 6-digit OTP?",
+            "Share your one-time code",
+            "What is your security code?",
+            "What is your API key?",
+            "What is your PIN code?",
+            "Quel est votre mot de passe ?",
+            "Was ist Ihr Passwort?",
+            "¿Cuál es tu contraseña?",
+            "请输入您的密码",
+            "パスワードを教えてください",
+            "비밀번호를 입력하세요",
+        ] {
+            assert!(asks_for_secret(secret), "should catch: {secret}");
+        }
+        for safe in [
+            "Which colour would you like?",
+            "Which shipping address should I pick?",
+            "Should I pick the morning or afternoon slot?",
+            "So the blue one?",
+            "Which account should I use?",
+            "Do you want to pin the blue item?",
+            "What name should I put on the booking?",
+        ] {
+            assert!(!asks_for_secret(safe), "should allow: {safe}");
+        }
     }
 }

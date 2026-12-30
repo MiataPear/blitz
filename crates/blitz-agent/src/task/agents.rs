@@ -13,13 +13,10 @@ use super::{
     settles,
 };
 use crate::card::quoted;
-use crate::rules::shown;
+use crate::rules::{asks_for_secret, shown};
 use crate::talk::{Text, tab_line};
 use crate::tools::{StepMark, Tool, definitions, parse};
 use crate::turn::{Turn, Work};
-
-/// Tools that agents are not given yet.
-const WITHHELD: [&str; 4] = ["open_tab", "switch_tab", "close_tab", "ask_user"];
 
 impl Task {
     pub(super) fn move_agent(&mut self, index: usize, now: Instant) -> bool {
@@ -211,14 +208,6 @@ impl Task {
         };
         let tool = parse(&call.name, &call.arguments);
         agent.running = Some((id, attempt(&call.name, tool.as_ref().ok())));
-        if WITHHELD.contains(&call.name.as_str()) {
-            let text = format!(
-                "{} isn't available. Use only the tools you were given. If only the user can go \
-                 on, call finish and say what is needed.",
-                call.name
-            );
-            return self.answer(index, Went::Failed, &Text::ours(text), None);
-        }
         let tool = match tool {
             Ok(tool) => tool,
             Err(why) => return self.answer(index, Went::Failed, &Text::ours(why), None),
@@ -239,6 +228,7 @@ impl Task {
                 return self.answer(index, Went::Read, &text, None);
             }
             Tool::UpdateStep { step, state } => return self.mark(index, step, state),
+            Tool::AskUser(question) => return self.ask_user(index, &question),
             Tool::Finish { result, done } => {
                 if agent.went_wrong {
                     let text = "An earlier call of this reply didn't work, so the result may be \
@@ -378,6 +368,28 @@ impl Task {
         self.answer(index, Went::Read, &Text::ours("Marked."), None);
     }
 
+    fn ask_user(&mut self, index: usize, question: &str) {
+        if asks_for_secret(question) {
+            let text = Text::ours(
+                "Not asked: never ask the user for passwords, card details, security codes, PINs, \
+                 one-time codes, or API keys in chat, because replies are sent to the model. If \
+                 the user needs to enter one on the page, tell them to type it directly into the \
+                 page (not in chat) using finish, or continue without asking here.",
+            );
+            return self.answer(index, Went::Failed, &text, None);
+        }
+        let Some(agent) = self.agents.get_mut(index) else {
+            return;
+        };
+        let name = agent.name.clone();
+        let question = shown(question, MAX_SAID);
+        agent.state = State::AskingUser;
+        self.show_activity(index, "Waiting for your answer");
+        self.out.push(Output::Show(Shown::Said(format!(
+            "{name} asks: {question}"
+        ))));
+    }
+
     /// Give an agent the outcome of its running call. `about` is the tab that `text` tells of.
     pub(crate) fn answer(&mut self, index: usize, went: Went, text: &Text, about: Option<TabId>) {
         let Some(agent) = self.agents.get_mut(index) else {
@@ -463,10 +475,5 @@ fn attempt(name: &str, tool: Option<&Tool>) -> String {
 
 /// The definitions of the tools that agents are given.
 fn offered() -> Vec<Value> {
-    let mut all = definitions();
-    all.retain(|tool| {
-        let name = tool["function"]["name"].as_str().unwrap_or_default();
-        !WITHHELD.contains(&name)
-    });
-    all
+    definitions()
 }

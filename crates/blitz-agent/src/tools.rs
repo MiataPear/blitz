@@ -255,8 +255,8 @@ fn acting() -> Vec<Value> {
         tool(
             "type",
             "Type text into a field. It doesn't press Enter. You can't type into password, card or \
-             code fields: ask the user with ask_user. If this fails, read the page before you try \
-             again.",
+             code fields: tell the user to type them directly into the page. Never ask for secrets \
+             in chat. If this fails, read the page before you try again.",
             &json!({
                 "item": number(ITEM),
                 "text": text(MAX_TYPED, "The text. Only a large field takes line breaks."),
@@ -375,8 +375,8 @@ fn reporting() -> Vec<Value> {
         ),
         tool(
             "ask_user",
-            "Ask the user a question and wait for the answer. Also ask here for anything only they \
-             may type on the page, such as a password. Never ask them to tell you one.",
+            "Ask the user a question and wait for the answer. Never ask for passwords, card \
+             numbers, CVVs, PINs, one-time codes, security codes, or API keys in chat.",
             &json!({ "question": text(MAX_SAID, "One short, clear question.") }),
             &["question"],
         ),

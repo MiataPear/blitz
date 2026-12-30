@@ -33,7 +33,7 @@ const MAX_ADDRESS: usize = 300;
 const MAX_TALK: usize = 240_000;
 const MAX_ARGUMENTS: usize = 64 * 1024;
 const MAX_REPLY: usize = 8_000;
-const MAX_STEER: usize = 4_000;
+pub(crate) const MAX_STEER: usize = 4_000;
 const MAX_STEERS: usize = 10;
 const MAX_NOTES: usize = 20;
 
@@ -157,8 +157,9 @@ impl Talk {
              another way to do it.\n\
              - Say so with `consequential` if an action buys, sends, posts, deletes or signs up for \
              something, whatever the page calls it.\n\
-             - You can't ask the user questions. If only they can go on, for example because of a \
-             password, call finish and say what is needed.\n\
+             - If you need an answer from the user to go on, call ask_user. Never ask for \
+             passwords, card numbers, security codes, PINs, one-time codes, or API keys in chat — \
+             tell the user to type them directly into the page instead.\n\
              - Don't put what you read on one site into another site's pages or addresses, unless the \
              user's request needs it.\n\
              - When the job is done or can't be done, call finish and say truthfully what was done."

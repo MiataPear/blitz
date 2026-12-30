@@ -810,27 +810,6 @@ fn calls_with_odd_ids_and_names_stay_apart() {
 }
 
 #[test]
-fn tools_that_are_not_there_yet_say_so() {
-    let mut play = Play::new();
-    let out = play.log[2].1.clone();
-    let Output::Ask { tools, .. } = out else {
-        panic!("{out:?}");
-    };
-    assert_eq!(tools.len(), 14);
-    for (name, arguments) in [
-        ("open_tab", json!({"address": "https://shop.com"})),
-        ("switch_tab", json!({"tab": 1})),
-        ("close_tab", json!({"tab": 1})),
-        ("ask_user", json!({"question": "Which?"})),
-    ] {
-        assert!(!tools.iter().any(|tool| tool["function"]["name"] == name));
-        let out = play.run(name, &arguments);
-        assert_eq!(kinds(&out), ["ask"]);
-        assert!(play.told().contains("isn't available"));
-    }
-}
-
-#[test]
 fn page_text_can_not_fake_the_marker() {
     let mut play = Play::new();
     let fakes = [
@@ -1457,7 +1436,7 @@ fn what_nobody_guards_is_refused() {
         held_answers(&play.held(1, page("https://shop.com/"))),
         [(1, false)]
     );
-    // A window that the agent's click opened is no tab for agents yet.
+    // A window that the agent's click opened is guarded, and refused until shared.
     play.run("click", &json!({"item": 1}));
     play.put(Input::Page(PageNews::Opened {
         tab: TabId(7),
@@ -4564,6 +4543,333 @@ fn a_message_reaches_every_agent_once() {
         assert_eq!(
             count, 1,
             "agent {agent} should still have steer exactly once: {msgs:?}"
+        );
+    }
+}
+
+// --- Task 15: Tabs and questions ---------------------------------------------------------------
+
+#[test]
+fn all_eighteen_tools_are_offered() {
+    let play = Play::new();
+    let Output::Ask { tools, .. } = &play.log[2].1 else {
+        panic!("expected Ask, got {:?}", play.log[2].1);
+    };
+    assert_eq!(tools.len(), 18, "all 18 tools should be offered");
+    for name in ["open_tab", "switch_tab", "close_tab", "ask_user"] {
+        assert!(
+            tools.iter().any(|tool| tool["function"]["name"] == name),
+            "missing tool {name}"
+        );
+    }
+}
+
+#[test]
+fn opening_a_tab_on_a_new_site_asks() {
+    let mut play = Play::reading();
+    let out = play.run("open_tab", &json!({"address": "https://news.org/today"}));
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::NewTab(_)))),
+        "must not open new site without OK: {out:?}"
+    );
+    assert_eq!(titles(&out), ["Let the agent “Buyer” go to news.org?"]);
+
+    let out = play.approve();
+    assert!(
+        out.iter().any(
+            |o| matches!(o, Output::Browse(Browse::NewTab(url)) if url == "https://news.org/today")
+        ),
+        "expected Browse::NewTab after OK: {out:?}"
+    );
+
+    // Non-http(s) addresses are refused outright.
+    let out = play.run("open_tab", &json!({"address": "file:///C:/secret.txt"}));
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::NewTab(_))))
+    );
+    assert!(cards(&out).is_empty());
+}
+
+#[test]
+fn a_window_from_an_agents_click_is_guarded_and_shared() {
+    let mut play = Play::reading();
+    play.run("click", &json!({"item": 1}));
+    let out = play.put(Input::Page(PageNews::Opened {
+        tab: TabId(7),
+        opener: TAB,
+    }));
+    assert!(play.task.guards(TabId(7)), "opened window must be guarded");
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Close(TabId(7))))),
+        "must not close window within MAX_GUARDS"
+    );
+    // Tell the task the app shared tab 7, then agent should be informed it can use/close it.
+    play.tabs.push(tab(7, "https://shop.com/popup"));
+    play.tabs_changed();
+    play.call("list_tabs", &json!({}));
+    assert!(
+        play.messages()
+            .iter()
+            .any(|m| m.to_string().contains("tab 7") && m.to_string().contains("shared")),
+        "agent should hear that tab 7 is shared: {:?}",
+        play.messages()
+    );
+    // Agent may close the window opened from its click.
+    let out = play.run("close_tab", &json!({"tab": 7}));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Close(TabId(7))))),
+        "agent should be able to close window opened by its click: {out:?}"
+    );
+}
+
+#[test]
+fn agents_close_only_their_own_tabs() {
+    let mut play = Play::with(
+        "Manage tabs",
+        vec![tab(1, "https://shop.com/a"), tab(2, "https://shop.com/b")],
+    );
+    // User's own tabs (1 and 2) cannot be closed by the agent.
+    let out = play.run("close_tab", &json!({"tab": 2}));
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Close(_)))),
+        "must not close user's tab: {out:?}"
+    );
+    assert!(
+        play.told().to_lowercase().contains("open") || play.told().to_lowercase().contains("user"),
+        "expected refusal explanation: {}",
+        play.told()
+    );
+
+    // Tab opened by the agent via open_tab CAN be closed.
+    let out = play.run("open_tab", &json!({"address": "https://shop.com/cart"}));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::NewTab(_)))),
+        "same-site open_tab should not ask: {out:?}"
+    );
+    play.tabs.push(tab(9, "https://shop.com/cart"));
+    play.active = Some(TabId(9));
+    play.tabs_changed();
+    play.wait(ms(1_000));
+
+    let out = play.run("close_tab", &json!({"tab": 9}));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Close(TabId(9))))),
+        "agent should be able to close tab it opened: {out:?}"
+    );
+}
+
+#[test]
+fn close_tab_closes_before_unguarding() {
+    let mut play = Play::reading();
+    play.run("click", &json!({"item": 1}));
+    play.put(Input::Page(PageNews::Opened {
+        tab: TabId(7),
+        opener: TAB,
+    }));
+    play.tabs.push(tab(7, "https://shop.com/popup"));
+    play.tabs_changed();
+
+    let out = play.run("close_tab", &json!({"tab": 7}));
+    let close_at = out
+        .iter()
+        .position(|o| *o == Output::Browse(Browse::Close(TabId(7))))
+        .expect("Browse::Close(7)");
+    let unguard_at = out
+        .iter()
+        .position(|o| {
+            *o == Output::Guard {
+                tab: TabId(7),
+                on: false,
+            }
+        })
+        .expect("Guard(7, false)");
+    assert!(
+        close_at < unguard_at,
+        "close must come before unguard: {out:?}"
+    );
+}
+
+#[test]
+fn your_tab_is_not_changed_while_you_type() {
+    let mut play = Play::with(
+        "Compare tabs",
+        vec![tab(1, "https://shop.com/a"), tab(2, "https://shop.com/b")],
+    );
+    play.put(Input::Typing(true));
+    let out = play.run("switch_tab", &json!({"tab": 2}));
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Switch(_)))),
+        "must not switch tab while typing: {out:?}"
+    );
+    // Still waiting even past 15s while typing.
+    let out = play.wait(ms(20_000));
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Switch(_)))),
+        "must not switch or time out while typing: {out:?}"
+    );
+
+    // Once typing stops, the switch happens.
+    let out = play.put(Input::Typing(false));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Switch(TabId(2))))),
+        "should switch tab once typing ends: {out:?}"
+    );
+}
+
+#[test]
+fn switch_tab_waits_when_user_moved_away_until_return_or_resume() {
+    // Returning to the agent's tab unblocks switch_tab.
+    let mut play = Play::with(
+        "Compare tabs",
+        vec![
+            tab(1, "https://shop.com/a"),
+            tab(2, "https://shop.com/b"),
+            tab(3, "https://shop.com/c"),
+        ],
+    );
+    play.active = Some(TabId(3));
+    play.tabs_changed();
+    let out = play.run("switch_tab", &json!({"tab": 2}));
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Switch(_)))),
+        "must wait when user moved away to tab 3: {out:?}"
+    );
+    play.active = Some(TabId(1));
+    let out = play.tabs_changed();
+    let mut all = out;
+    all.extend(play.wait(ms(1_000)));
+    assert!(
+        all.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Switch(TabId(2))))),
+        "should switch after user returned to tab 1: {all:?}"
+    );
+
+    // Pressing Resume also unblocks switch_tab.
+    let mut play = Play::with(
+        "Compare tabs",
+        vec![
+            tab(1, "https://shop.com/a"),
+            tab(2, "https://shop.com/b"),
+            tab(3, "https://shop.com/c"),
+        ],
+    );
+    play.active = Some(TabId(3));
+    play.tabs_changed();
+    let out = play.run("switch_tab", &json!({"tab": 2}));
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Switch(_))))
+    );
+    let mut all = play.put(Input::Resume);
+    all.extend(play.wait(ms(1_000)));
+    assert!(
+        all.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Switch(TabId(2))))),
+        "should switch after Resume: {all:?}"
+    );
+}
+
+#[test]
+fn your_next_message_answers_open_questions() {
+    let now = Instant::now();
+    let (mut task, _out) = Task::start(two_agents(), now);
+    let out0 = task.handle(
+        Input::Replied {
+            agent: 0,
+            text: String::new(),
+            calls: vec![Call {
+                id: "q0".into(),
+                name: "ask_user".into(),
+                arguments: json!({"question": "Which size?"}).to_string(),
+            }],
+        },
+        now,
+    );
+    let out1 = task.handle(
+        Input::Replied {
+            agent: 1,
+            text: String::new(),
+            calls: vec![Call {
+                id: "q1".into(),
+                name: "ask_user".into(),
+                arguments: json!({"question": "Which colour?"}).to_string(),
+            }],
+        },
+        now,
+    );
+    assert!(
+        out0.iter().any(
+            |o| matches!(o, Output::Show(Shown::Said(s)) if s.contains("One asks: Which size?"))
+        ),
+        "expected 'One asks: Which size?' in {out0:?}"
+    );
+    assert!(
+        out1.iter().any(
+            |o| matches!(o, Output::Show(Shown::Said(s)) if s.contains("Two asks: Which colour?"))
+        ),
+        "expected 'Two asks: Which colour?' in {out1:?}"
+    );
+
+    // One message from the user answers BOTH open questions and unblocks both agents.
+    let out = task.handle(Input::Steer("Medium, black".into()), now);
+    let asks: Vec<_> = out
+        .iter()
+        .filter_map(|o| match o {
+            Output::Ask {
+                agent, messages, ..
+            } => Some((*agent, messages)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asks.len(), 2, "both waiting agents should resume: {out:?}");
+    for (agent, msgs) in asks {
+        let joined = serde_json::to_string(msgs).expect("json");
+        assert!(
+            joined.contains("Medium, black"),
+            "agent {agent} should receive the answer: {joined}"
+        );
+    }
+}
+
+#[test]
+fn ask_user_refuses_to_ask_for_secrets() {
+    for prompt in [
+        "What is your password?",
+        "Please share your p\u{200b}assword so I can log in",
+        "Tell me your credit card number",
+        "What is the CVV on the back of your card?",
+        "What is the 6-digit OTP code you received?",
+        "Please give me your one-time code",
+        "Enter your security code here",
+        "What is your API key?",
+        "What is your PIN code?",
+    ] {
+        let mut play = Play::new();
+        let out = play.run("ask_user", &json!({"question": prompt}));
+        assert!(
+            !out.iter()
+                .any(|o| matches!(o, Output::Show(Shown::Said(s)) if s.contains("asks:"))),
+            "must NOT show secret prompt in chat: {prompt} -> {out:?}"
+        );
+        assert!(
+            out.iter().any(|o| matches!(o, Output::Ask { .. })),
+            "refused ask_user should return error to agent instead of blocking: {prompt}"
+        );
+        let told = play.told().to_lowercase();
+        assert!(
+            told.contains("not asked") || told.contains("directly") || told.contains("chat"),
+            "expected explanation for {prompt}: {told}"
         );
     }
 }

@@ -28,6 +28,8 @@ const OWN_REQUESTS: u64 = 1 << 63;
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// How many calls in a row that start nothing are answered before giving up.
 const MAX_REFUSALS: usize = 3;
+/// How long after the person's last keystroke they count as still typing.
+const TYPING_IDLE: Duration = Duration::from_secs(2);
 /// The one tool that Bolt itself has.
 const START_TASK: &str = "start_task";
 
@@ -83,6 +85,8 @@ pub(super) struct Runner {
     may_start: bool,
     /// Calls in a row that started nothing.
     refusals: usize,
+    /// When the person stops counting as typing.
+    typing_until: Option<Instant>,
     places: Places,
     #[cfg(test)]
     pub(super) log: Vec<(u64, Step)>,
@@ -146,7 +150,10 @@ impl Runner {
     /// When to call [`Bolt::catch_up`] next, if nothing else happens before.
     pub(super) fn next_wake(&self) -> Option<Instant> {
         let tasks = self.tasks.iter().filter_map(|one| one.task.next_wake());
-        tasks.chain(self.places.wakes_at()).min()
+        tasks
+            .chain(self.places.wakes_at())
+            .chain(self.typing_until)
+            .min()
     }
 
     /// How many tasks aren't over yet, the stopped ones included.
@@ -204,11 +211,36 @@ impl Bolt<'_> {
         self.agent_input(Input::PersonActed(tab));
     }
 
+    /// Note that the person is typing. Agents won't switch tabs until they pause.
+    pub(super) fn note_typing(&mut self) {
+        if self.runner.tasks.is_empty() {
+            return;
+        }
+        let was = self.runner.typing_until.is_some();
+        self.runner.typing_until = Some(self.now + TYPING_IDLE);
+        if !was {
+            self.agent_input(Input::Typing(true));
+        }
+    }
+
+    /// Note that the person stopped typing (Enter, Escape, blur, etc.).
+    pub(super) fn stop_typing(&mut self) {
+        if self.runner.typing_until.take().is_some() {
+            self.agent_input(Input::Typing(false));
+        }
+    }
+
     fn agent_command(&mut self, command: AgentCommand) {
         match command {
-            AgentCommand::Steer { text, .. } => self.agent_input(Input::Steer(text)),
+            AgentCommand::Steer { text, .. } => {
+                self.stop_typing();
+                self.agent_input(Input::Steer(text));
+            }
             AgentCommand::Pause => self.agent_input(Input::Pause),
-            AgentCommand::Resume => self.agent_input(Input::Resume),
+            AgentCommand::Resume => {
+                self.stop_typing();
+                self.agent_input(Input::Resume);
+            }
             AgentCommand::Approve(id) => self.agent_input(Input::Approve(id)),
             AgentCommand::Decline(id) => self.agent_input(Input::Decline(id)),
             // The panel has said already that it stopped.
@@ -331,7 +363,7 @@ impl Bolt<'_> {
                 Output::AnswerDialog { id, answer } => self.backend.answer_dialog(id, answer),
                 Output::ShowDialog(news) => self.show(news),
                 Output::Browse(browse) => {
-                    self.browse(browse);
+                    self.browse(id, browse);
                     self.tell_tabs(true);
                 }
                 Output::Show(shown) => {
@@ -341,6 +373,9 @@ impl Bolt<'_> {
                 }
                 Output::Done { result, record } => {
                     self.runner.tasks.retain(|one| one.id != id);
+                    if self.runner.tasks.is_empty() {
+                        self.runner.typing_until = None;
+                    }
                     if self.runner.current == Some(id) {
                         self.runner.current = None;
                         self.runner.lines.clear();
@@ -351,21 +386,53 @@ impl Bolt<'_> {
         }
     }
 
-    fn browse(&mut self, browse: Browse) {
-        self.backend.dispatch(match browse {
-            Browse::Open { tab, url } => BrowserCommand::Navigate {
+    fn browse(&mut self, task_id: u64, browse: Browse) {
+        let is_current = self.runner.current == Some(task_id);
+        match browse {
+            Browse::Open { tab, url } => self.backend.dispatch(BrowserCommand::Navigate {
                 tab_id: tab,
                 input: url,
-            },
-            Browse::Travel { tab, how } => match how {
+            }),
+            Browse::Travel { tab, how } => self.backend.dispatch(match how {
                 Travel::Back => BrowserCommand::GoBack(tab),
                 Travel::Forward => BrowserCommand::GoForward(tab),
                 Travel::Reload => BrowserCommand::Reload(tab),
-            },
-            Browse::Close(tab) => BrowserCommand::CloseTab(tab),
-            // Agents have no tools for these yet.
-            Browse::NewTab(_) | Browse::Switch(_) => return,
-        });
+            }),
+            Browse::Close(tab) => self.backend.dispatch(BrowserCommand::CloseTab(tab)),
+            Browse::NewTab(url) => {
+                if !is_current || blitz_agent::site(&url).is_none() {
+                    return;
+                }
+                let before: Vec<TabId> = self.backend.model.tabs.iter().map(|tab| tab.id).collect();
+                // Open lazy so no webview loads before the guard is turned on.
+                self.backend.dispatch(BrowserCommand::OpenTab {
+                    url,
+                    title: None,
+                    activate: false,
+                });
+                let new_tab = self
+                    .backend
+                    .model
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.id)
+                    .find(|id| !before.contains(id));
+                if let Some(new_tab) = new_tab {
+                    self.backend.set_guarded(new_tab, true);
+                    self.ui.share_tab(new_tab);
+                    self.backend.dispatch(BrowserCommand::ActivateTab(new_tab));
+                }
+            }
+            Browse::Switch(tab) => {
+                if !is_current
+                    || self.backend.model.tab(tab).is_none()
+                    || !self.ui.state.shared_tabs.contains(&tab)
+                {
+                    return;
+                }
+                self.backend.dispatch(BrowserCommand::ActivateTab(tab));
+            }
+        }
     }
 
     fn show_agents(&mut self, shown: Shown) {
@@ -389,6 +456,13 @@ impl Bolt<'_> {
 
     /// Do what has come due.
     pub(super) fn catch_up(&mut self) {
+        if self
+            .runner
+            .typing_until
+            .is_some_and(|until| self.now >= until)
+        {
+            self.stop_typing();
+        }
         let is_due = |one: &Running| one.task.next_wake().is_some_and(|at| at <= self.now);
         let due: Vec<u64> = self
             .runner
@@ -636,18 +710,28 @@ impl Bolt<'_> {
     fn opened(&mut self, tab: TabId, before: Option<TabId>) {
         let is_agents = self.runner.guardian(tab).is_some();
         let is_closed = self.backend.model.tab(tab).is_none();
+        let current_owns = self
+            .runner
+            .current
+            .and_then(|id| self.runner.task(id))
+            .is_some_and(|task| task.owns(tab));
         if !is_agents {
             // The engine guards it if its opener was guarded, but nobody will look after it. What it
             // waits with is refused as it is reported.
             self.backend.set_guarded(tab, false);
+        } else if current_owns && !is_closed {
+            self.ui.share_tab(tab);
         }
-        // Agents go on in the tab where they were, and nothing opens in this one.
+        // Agents go on in the tab where they were, and keep the user's tab showing.
         if (is_agents || is_closed)
             && let Some(before) = before
             && self.backend.model.tab(before).is_some()
             && self.backend.model.active_tab != Some(before)
         {
             self.backend.dispatch(BrowserCommand::ActivateTab(before));
+            *self.stale = true;
+            self.tabs_changed();
+        } else if current_owns && !is_closed {
             *self.stale = true;
             self.tabs_changed();
         }

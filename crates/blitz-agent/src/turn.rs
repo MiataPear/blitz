@@ -18,8 +18,8 @@ use crate::card::{self, Words};
 use crate::rules::{Reason, Verdict, on_address, on_item};
 use crate::talk::{Text, changed};
 use crate::task::{
-    ActQuestion, Browse, Output, PAGE_PATIENCE, QUIET, Question, Shown, Task, Went, failure,
-    new_request, settles,
+    ActQuestion, Browse, MAX_GUARDS, Output, PAGE_PATIENCE, QUIET, Question, Shown, Task, Went,
+    failure, new_request, out_of_reach, settles,
 };
 use crate::tools::{Tool, Travel};
 
@@ -38,6 +38,9 @@ pub(crate) enum Work {
     Scroll(f32),
     Open(String),
     Travel(Travel),
+    OpenTab(String),
+    SwitchTab(TabId),
+    CloseTab(TabId),
 }
 
 impl Work {
@@ -80,6 +83,9 @@ impl Work {
             Tool::Scroll { item: None, down } => Ok(Self::Scroll(down)),
             Tool::OpenAddress(url) => Ok(Self::Open(url)),
             Tool::History(how) => Ok(Self::Travel(how)),
+            Tool::OpenTab(url) => Ok(Self::OpenTab(url)),
+            Tool::SwitchTab(tab) => Ok(Self::SwitchTab(tab)),
+            Tool::CloseTab(tab) => Ok(Self::CloseTab(tab)),
             _ => Err("This tool isn't available.".to_string()),
         }
     }
@@ -116,6 +122,9 @@ enum Kind {
     Scroll(f32),
     Open(String),
     Travel(Travel),
+    OpenTab(String),
+    SwitchTab(TabId),
+    CloseTab(TabId),
 }
 
 #[derive(Debug)]
@@ -136,6 +145,8 @@ enum Phase {
         seen: Seen,
         at: Instant,
     },
+    /// Waiting for `Input::Tabs` to report the new tab created by `Browse::NewTab`.
+    OpeningTab,
     Acting {
         request: RequestId,
         until: Instant,
@@ -192,6 +203,9 @@ impl Turn {
             Work::Scroll(down) => Kind::Scroll(down),
             Work::Open(url) => Kind::Open(url),
             Work::Travel(how) => Kind::Travel(how),
+            Work::OpenTab(url) => Kind::OpenTab(url),
+            Work::SwitchTab(tab) => Kind::SwitchTab(tab),
+            Work::CloseTab(tab) => Kind::CloseTab(tab),
         };
         Self {
             agent,
@@ -240,7 +254,10 @@ impl Turn {
     pub const fn has_acted(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Acting { .. } | Phase::Settling { .. } | Phase::Rereading { .. }
+            Phase::OpeningTab
+                | Phase::Acting { .. }
+                | Phase::Settling { .. }
+                | Phase::Rereading { .. }
         )
     }
 
@@ -262,7 +279,7 @@ impl Turn {
     /// Whether its time is up. It isn't while the question of its own deed waits for the person.
     fn is_late(&self, now: Instant) -> bool {
         match self.phase {
-            Phase::Start | Phase::Locating { .. } | Phase::Pointing { .. } => {
+            Phase::Start | Phase::Locating { .. } | Phase::Pointing { .. } | Phase::OpeningTab => {
                 self.act_by.is_some_and(|until| now >= until)
             }
             Phase::Asking { .. } => false,
@@ -291,13 +308,14 @@ impl Turn {
             Phase::Start
             | Phase::Locating { .. }
             | Phase::Asking { .. }
-            | Phase::Pointing { .. } => {}
+            | Phase::Pointing { .. }
+            | Phase::OpeningTab => {}
         }
     }
 
     pub fn wakes_at(&self) -> Option<Instant> {
         match &self.phase {
-            Phase::Start | Phase::Locating { .. } => self.act_by,
+            Phase::Start | Phase::Locating { .. } | Phase::OpeningTab => self.act_by,
             Phase::Asking { .. } => None,
             Phase::Pointing { at, .. } => Some(*at),
             Phase::Settling { quiet, until } => {
@@ -358,6 +376,13 @@ impl Task {
         };
         let (tab, agent) = (turn.tab, turn.agent);
         let is_start = matches!(turn.phase, Phase::Start);
+        let is_tab_tool = matches!(
+            turn.kind,
+            Kind::OpenTab(_) | Kind::SwitchTab(_) | Kind::CloseTab(_)
+        );
+        if is_start && is_tab_tool {
+            return self.move_tab_turn(now);
+        }
         let waiting_for_tab = if is_start {
             self.hidden_title(tab)
         } else {
@@ -402,6 +427,11 @@ impl Task {
                 self.act_failed(&PageFailure::NotReady, now);
                 true
             }
+            Phase::OpeningTab if is_late => {
+                self.opening_tab = None;
+                self.fail(&Text::ours("Not done: the new tab didn't open."));
+                true
+            }
             Phase::Settling { quiet, .. } => {
                 let is_settled = settles(&self.tabs, tab, quiet, now);
                 if !is_settled && !is_late {
@@ -424,6 +454,180 @@ impl Task {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn move_tab_turn(&mut self, now: Instant) -> bool {
+        enum TabOp {
+            Open(String),
+            Switch(TabId),
+            Close(TabId),
+        }
+        let Some(turn) = self.turn.as_ref() else {
+            return false;
+        };
+        let (agent, turn_tab) = (turn.agent, turn.tab);
+        let op = match &turn.kind {
+            Kind::OpenTab(url) => TabOp::Open(url.clone()),
+            Kind::SwitchTab(target) => TabOp::Switch(*target),
+            Kind::CloseTab(target) => TabOp::Close(*target),
+            _ => return false,
+        };
+        match op {
+            TabOp::Close(target) => {
+                self.close_tab(target, now);
+                true
+            }
+            TabOp::Switch(target) => self.switch_tab_turn(agent, turn_tab, target, now),
+            TabOp::Open(url) => self.open_tab_turn(agent, turn_tab, url, now),
+        }
+    }
+
+    fn wait_for_user_tab(&mut self, agent: usize, turn_tab: TabId) -> bool {
+        if self.is_typing {
+            if let Some(turn) = &mut self.turn {
+                turn.act_by = None;
+            }
+            self.show_activity(agent, "Waiting for you to finish typing");
+            return true;
+        }
+        if self.user_moved_away {
+            if let Some(turn) = &mut self.turn {
+                turn.act_by = None;
+            }
+            let title = self
+                .hidden_title(turn_tab)
+                .unwrap_or_else(|| "your tab".to_string());
+            self.show_activity(agent, &format!("Waiting for you to return to {title}"));
+            return true;
+        }
+        false
+    }
+
+    fn switch_tab_turn(
+        &mut self,
+        agent: usize,
+        turn_tab: TabId,
+        target: TabId,
+        now: Instant,
+    ) -> bool {
+        if !self.is_shared(target) {
+            self.fail(&out_of_reach(target));
+            return true;
+        }
+        if self.active == Some(target) {
+            self.expected_active = Some(target);
+            self.user_moved_away = false;
+            if let Some(a) = self.agents.get_mut(agent) {
+                a.tab = target;
+            }
+            if let Some(turn) = self.turn.take() {
+                let text = Text::ours(format!("You are now working in tab {}.", target.0));
+                self.answer(turn.agent, Went::Acted, &text, None);
+            }
+            return true;
+        }
+        if self.wait_for_user_tab(agent, turn_tab) {
+            return false;
+        }
+        self.expected_active = Some(target);
+        self.active = Some(target);
+        if let Some(a) = self.agents.get_mut(agent) {
+            a.tab = target;
+        }
+        if let Some(turn) = &mut self.turn {
+            turn.tab = target;
+            turn.tell_first(&Text::ours(format!(
+                "Switched to tab {}. Read it before acting.",
+                target.0
+            )));
+            turn.settle(now);
+        }
+        self.show_activity(agent, "Switching tab");
+        self.out.push(Output::Browse(Browse::Switch(target)));
+        true
+    }
+
+    fn open_tab_turn(&mut self, agent: usize, turn_tab: TabId, url: String, now: Instant) -> bool {
+        match on_address(&url, &self.known) {
+            Verdict::Refuse(why) => {
+                self.fail(&Text::ours(why));
+                return true;
+            }
+            Verdict::Ask(reason) => {
+                self.ask_first(reason, None, false);
+                return true;
+            }
+            Verdict::Allow => {}
+        }
+        if self.guards.len() >= MAX_GUARDS {
+            self.fail(&Text::ours(
+                "Too many tabs are open. Close one with close_tab first.",
+            ));
+            return true;
+        }
+        if self.wait_for_user_tab(agent, turn_tab) {
+            return false;
+        }
+        let before_ids = self.tabs.iter().map(|t| t.id).collect();
+        self.opening_tab = Some((agent, before_ids));
+        if let Some(turn) = &mut self.turn {
+            turn.act_by = Some(now + PAGE_PATIENCE);
+            turn.phase = Phase::OpeningTab;
+        }
+        self.show_activity(agent, "Opening a new tab");
+        self.out.push(Output::Browse(Browse::NewTab(url)));
+        true
+    }
+
+    fn close_tab(&mut self, target: TabId, now: Instant) {
+        if !self.owned_tabs.contains(&target) {
+            let text = format!(
+                "You can't close tab {}: you can only close tabs that you opened. The user's own \
+                 tabs can't be closed.",
+                target.0
+            );
+            return self.fail(&Text::ours(text));
+        }
+        if self.info(target).is_none() {
+            return self.fail(&Text::ours(format!("Tab {} is already closed.", target.0)));
+        }
+        self.refuse_about(target, now);
+        self.owned_tabs.remove(&target);
+        self.forget_tab_data(target);
+        // Close the tab BEFORE turning its guard off, or a form on its way can still leave.
+        self.out.push(Output::Browse(Browse::Close(target)));
+        if self.guards.remove(&target).is_some() {
+            self.out.push(Output::Guard {
+                tab: target,
+                on: false,
+            });
+        }
+        if let Some(turn) = self.turn.take() {
+            let text = Text::ours(format!("Closed tab {}.", target.0));
+            self.answer(turn.agent, Went::Acted, &text, None);
+        }
+    }
+
+    pub(crate) fn finish_opening_tab(&mut self, new_id: TabId, now: Instant) {
+        if let Some(turn) = self
+            .turn
+            .as_mut()
+            .filter(|turn| matches!(turn.phase, Phase::OpeningTab))
+        {
+            turn.tab = new_id;
+            turn.tell_first(&Text::ours(format!("Opened tab {}.", new_id.0)));
+            turn.settle(now);
+        }
+    }
+
+    pub(crate) fn fail_opening_tab(&mut self) {
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| matches!(turn.phase, Phase::OpeningTab))
+        {
+            self.fail(&Text::ours("Not done: could not open a new tab."));
         }
     }
 
@@ -482,6 +686,7 @@ impl Task {
                 );
                 self.browse(Browse::Travel { tab, how }, now);
             }
+            Kind::OpenTab(_) | Kind::SwitchTab(_) | Kind::CloseTab(_) => {}
         }
     }
 
@@ -527,7 +732,7 @@ impl Task {
                 let site = self.site_name(turn.tab);
                 card::act(name, seen, &deed.action, reason, &site, *again)
             }
-            (Kind::Open(url), ..) => card::go(name, url, reason),
+            (Kind::Open(url) | Kind::OpenTab(url), ..) => card::go(name, url, reason),
             (Kind::Items(_) | Kind::Scroll(_), ..) => match reason {
                 Reason::NewSite(site) => card::site(name, site),
                 _ => return None,
