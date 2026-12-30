@@ -4439,7 +4439,20 @@ fn actions_wait_for_their_tab_but_reading_does_not() {
 
     // Meanwhile agent 1 can still read tab 1 even while agent 0's action waits.
     let r1_again = page_req(&call_tool(&mut task, 1, "r1-again", "read_page", "{}", now));
-    task.handle(read_ans(r1_again), now);
+    let r1_out = task.handle(read_ans(r1_again), now);
+    let r1_msgs = r1_out
+        .iter()
+        .find_map(|o| match o {
+            Output::Ask {
+                agent: 1, messages, ..
+            } => Some(messages),
+            _ => None,
+        })
+        .expect("agent 1 must be asked with its page reading while agent 0 waits");
+    assert!(
+        r1_msgs.iter().any(|m| m.to_string().contains("Buy now")),
+        "agent 1 reading missing from Ask messages: {r1_msgs:?}"
+    );
 
     // Even past 15 seconds while the person stays on tab 2, the action still waits (never fails).
     let later = now + ms(30_000);

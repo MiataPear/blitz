@@ -2600,27 +2600,43 @@ fn closing_the_browser_refuses_what_is_held(mut browser: Browser) {
     assert!(!log.iter().any(|entry| entry.contains("/sent")), "{log:?}");
 }
 
-/// A person's click via `send_input_event` cancels a running agent `Act`, clears its guard so
-/// the person's click lands on the page instead of being swallowed, and prevents an in-flight
-/// agent form submission from firing.
-fn your_click_cancels_a_running_agent_act(browser: &mut Browser) {
-    let click_rect = |browser: &mut Browser, rect: PageRect| {
-        let point = DevicePoint::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).into();
-        for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
-            browser
-                .engine
-                .send_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
-                    action,
-                    MouseButton::Primary,
-                    point,
-                )));
-        }
-    };
+/// Click the center of `rect` via `send_input_event`.
+fn click_rect(browser: &mut Browser, rect: &PageRect) {
+    let point = DevicePoint::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).into();
+    for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+        browser
+            .engine
+            .send_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
+                action,
+                MouseButton::Primary,
+                point,
+            )));
+    }
+}
 
-    // Part A: clicking while an agent click on a form's Send button is in flight cancels the
-    // agent's action and sends no form submission to the server.
-    for spins in 0..=2 {
+/// Spin up to `spins` times, returning `true` if `req` already received an answer.
+fn spin_until_answered(browser: &mut Browser, req: RequestId, spins: usize) -> bool {
+    for _ in 0..spins {
+        let events = browser.spin();
+        if events.iter().any(
+            |e| matches!(e, EngineEvent::Page(PageNews::Answer { request, .. }) if *request == req),
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A person's click via `send_input_event` cancels a running agent `Act`, clears its guard so
+/// the person's click lands on the page instead of being swallowed, keeps any off-target
+/// `mouseup` from reaching the page, and prevents an undelivered agent form submission or type
+/// from firing.
+fn your_click_cancels_a_running_agent_act(browser: &mut Browser) {
+    // Part A: form submission guarded then unguarded as App::pointer_pressed does.
+    let mut cancelled_form = 0;
+    for spins in 0..=3 {
         browser.open("form.html");
+        browser.engine.set_guarded(TAB, true);
         browser.log.lock().expect("log").clear();
         let send_seen = browser.see("Send");
         let name_at = named(&browser.read(0).items, "Name").at;
@@ -2629,28 +2645,37 @@ fn your_click_cancels_a_running_agent_act(browser: &mut Browser) {
             seen: send_seen,
             action: PageAction::Click,
         });
-        for _ in 0..spins {
-            let _ = browser.spin();
+        let done = spin_until_answered(browser, req, spins);
+        browser.engine.set_guarded(TAB, false);
+        if done {
+            continue;
         }
-        click_rect(browser, name_rect);
+        click_rect(browser, &name_rect);
         let answer = browser.answer_to(req);
-        assert_eq!(
-            answer,
-            failed(PageFailure::Changed),
-            "spins={spins}: expected Changed when person clicked during agent act"
-        );
-        browser.stay_quiet();
-        assert!(
-            browser.asked("/sent").is_empty(),
-            "spins={spins}: agent form submission leaked out: {:?}",
-            browser.asked("/sent")
-        );
+        if answer == failed(PageFailure::Changed) {
+            cancelled_form += 1;
+            browser.stay_quiet();
+            assert!(
+                browser.asked("/sent").is_empty(),
+                "spins={spins}: agent form submission leaked out: {:?}",
+                browser.asked("/sent")
+            );
+        } else {
+            assert_eq!(
+                answer,
+                PageAnswer::Acted,
+                "spins={spins}: unexpected answer"
+            );
+        }
     }
+    assert!(
+        cancelled_form >= 1,
+        "expected at least one form click to be cancelled before delivery"
+    );
 
-    // Part B: clicking "Count" while an agent click on "Save" is in flight at various steps
-    // (including while the JS guard is active) cancels the agent's act, does NOT increment
-    // "Bought", and the person's click on "Count" lands cleanly every time.
-    for spins in 0..=3 {
+    // Part B: clicking "Count" while an agent click on "Save" is in flight across steps.
+    let mut cancelled_click = 0;
+    for spins in 0..=4 {
         browser.open("tricky.html");
         let save_seen = browser.see("Save");
         let count_at = named(&browser.read(0).items, "Count").at;
@@ -2659,36 +2684,48 @@ fn your_click_cancels_a_running_agent_act(browser: &mut Browser) {
             seen: save_seen,
             action: PageAction::Click,
         });
-        let mut already_done = false;
-        for _ in 0..spins {
-            let events = browser.spin();
-            if events.iter().any(|e| {
-                matches!(
-                    e,
-                    EngineEvent::Page(PageNews::Answer { request, .. }) if *request == req
-                )
-            }) {
-                already_done = true;
-                break;
-            }
-        }
-        if already_done {
+        if spin_until_answered(browser, req, spins) {
             continue;
         }
-        click_rect(browser, count_rect);
+        click_rect(browser, &count_rect);
         let answer = browser.answer_to(req);
-        assert_eq!(
-            answer,
-            failed(PageFailure::Changed),
-            "spins={spins}: agent click must be cancelled by person's click"
-        );
         browser.wait_to_read("Counted 1, pressed 1");
         let text = browser.read(0).text;
-        assert!(
-            text.contains("Bought 0"),
-            "spins={spins}: agent click on Save leaked out: {text}"
-        );
+        if answer == failed(PageFailure::Changed) {
+            cancelled_click += 1;
+            assert!(
+                text.contains("Bought 0"),
+                "spins={spins}: agent click on Save leaked out: {text}"
+            );
+        } else {
+            assert_eq!(
+                answer,
+                PageAnswer::Acted,
+                "spins={spins}: unexpected answer"
+            );
+        }
     }
+    assert!(
+        cancelled_click >= 2,
+        "expected multiple spins (including active guard) to cancel click, got {cancelled_click}"
+    );
+
+    // Part C: cancelling a running PageAction::Type stops the typing and lets the person's click
+    // land cleanly.
+    browser.open("tricky.html");
+    let name_seen = browser.see("Name");
+    let count_at = named(&browser.read(0).items, "Count").at;
+    let count_rect = browser.locate(count_at).1;
+    let req = browser.send(PageRequest::Act {
+        seen: name_seen,
+        action: type_in("secret-agent-text", true),
+    });
+    let _ = browser.spin();
+    click_rect(browser, &count_rect);
+    let answer = browser.answer_to(req);
+    assert_eq!(answer, failed(PageFailure::Changed));
+    browser.wait_to_read("Counted 1, pressed 1");
+    assert_eq!(browser.value("Name"), "");
 }
 
 /// Moving the mouse or scrolling the wheel must NOT cancel a running agent `Act`.

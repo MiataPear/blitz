@@ -238,8 +238,11 @@ fn map_key(key: &Key) -> ServoKey {
             NamedKey::Shift => ServoNamedKey::Shift,
             NamedKey::Control => ServoNamedKey::Control,
             NamedKey::Alt => ServoNamedKey::Alt,
+            NamedKey::AltGraph => ServoNamedKey::AltGraph,
             NamedKey::Super => ServoNamedKey::Meta,
             NamedKey::CapsLock => ServoNamedKey::CapsLock,
+            NamedKey::NumLock => ServoNamedKey::NumLock,
+            NamedKey::Fn => ServoNamedKey::Fn,
             NamedKey::F1 => ServoNamedKey::F1,
             NamedKey::F2 => ServoNamedKey::F2,
             NamedKey::F3 => ServoNamedKey::F3,
@@ -333,5 +336,31 @@ const fn map_code(physical: PhysicalKey) -> Code {
         KeyCode::SuperLeft => Code::MetaLeft,
         KeyCode::SuperRight => Code::MetaRight,
         _ => Code::Unidentified,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_keys_map_to_named_servo_keys() {
+        let cases = [
+            (NamedKey::Shift, ServoNamedKey::Shift),
+            (NamedKey::Control, ServoNamedKey::Control),
+            (NamedKey::Alt, ServoNamedKey::Alt),
+            (NamedKey::AltGraph, ServoNamedKey::AltGraph),
+            (NamedKey::Super, ServoNamedKey::Meta),
+            (NamedKey::CapsLock, ServoNamedKey::CapsLock),
+            (NamedKey::NumLock, ServoNamedKey::NumLock),
+            (NamedKey::Fn, ServoNamedKey::Fn),
+        ];
+        for (winit_key, expected) in cases {
+            assert_eq!(
+                map_key(&Key::Named(winit_key)),
+                ServoKey::Named(expected),
+                "unexpected mapping for {winit_key:?}"
+            );
+        }
     }
 }

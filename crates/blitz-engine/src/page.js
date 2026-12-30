@@ -842,7 +842,16 @@
       .filter((root) => nodeType(root) === 1)
       .map((root) => defaultView(ownerDocument(root)));
     const last = types.at(-1);
-    const watch = { act, last, heard: new Set(), bad: false, value: null, end: null };
+    const watch = {
+      act,
+      last,
+      views,
+      heard: new Set(),
+      bad: false,
+      value: null,
+      dropped: false,
+      end: null,
+    };
     const hear = (event) => {
       if (!event.isTrusted) return;
       if (watch.heard.has(event.type)) return watch.end();
@@ -909,10 +918,39 @@
     if (bad || !heard.has(last)) stop("Changed");
     return {};
   };
-  // Ends the guard of an action whose input will never come. A later action may have its own by now.
-  const release = ({ act }) => {
+  // Ends the guard of an action whose input will never come, or swaps it to drop only one stray
+  // off-target pointerup/mouseup while letting a person's press or key pass straight through.
+  const release = ({ act, afterUp }) => {
     const state = window[KEY];
-    if (state && state.guard && state.guard.act === act) unguard(state);
+    const watch = state && state.guard;
+    if (!watch || watch.act !== act) return {};
+    if (watch.dropped) {
+      if (!afterUp) unguard(state);
+      return {};
+    }
+    unguard(state);
+    if (!afterUp) return {};
+    const UP = ["pointerup", "mouseup"];
+    const seen = new Set();
+    const drop = (event) => {
+      if (!event.isTrusted) return;
+      if (PRESS.includes(event.type)) return watch.end();
+      if (seen.has(event.type)) return watch.end();
+      seen.add(event.type);
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (event.type === "mouseup") watch.end();
+    };
+    const views = watch.views || [];
+    watch.dropped = true;
+    watch.end = () => {
+      for (const view of views) {
+        for (const type of [...PRESS, ...UP]) view.removeEventListener(type, drop, true);
+      }
+    };
+    for (const view of views) {
+      for (const type of [...PRESS, ...UP]) view.addEventListener(type, drop, true);
+    }
     return {};
   };
 

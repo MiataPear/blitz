@@ -202,6 +202,15 @@ mod live {
         sign: Instant,
     }
 
+    /// An input sent by a failing action whose guard must stay on until Servo handles it.
+    struct LettingGo {
+        input: InputEventId,
+        tab: TabId,
+        request: RequestId,
+        /// `true` if `input` is an off-target mouse release that must still be dropped.
+        holding: bool,
+    }
+
     struct SharedState {
         webview_to_tab: RefCell<HashMap<WebViewId, TabId>>,
         last_history_index: RefCell<HashMap<WebViewId, usize>>,
@@ -216,7 +225,7 @@ mod live {
         /// The input that the current [`Act`] waits for.
         awaited_input: Cell<Option<InputEventId>>,
         /// The last input of actions that failed. Their guards have to last until it is handled.
-        letting_go: RefCell<Vec<(InputEventId, TabId, RequestId)>>,
+        letting_go: RefCell<Vec<LettingGo>>,
         /// Actions whose guard can end now.
         unguarded: RefCell<Vec<(TabId, RequestId)>>,
         holding: Rc<Holding>,
@@ -518,18 +527,23 @@ mod live {
                     .borrow_mut()
                     .push((tab, done, key));
             }
-            self.letting_go.borrow_mut().retain(|(up, tab, request)| {
-                if *up == event {
-                    self.unguarded.borrow_mut().push((*tab, *request));
+            self.letting_go.borrow_mut().retain(|entry| {
+                if entry.input == event {
+                    self.unguarded.borrow_mut().push((entry.tab, entry.request));
                 }
-                *up != event
+                entry.input != event
             });
         }
 
         /// End the guard of an action that is over: at once, or after input still on its way.
-        fn release_guard(&self, tab: TabId, request: RequestId) {
+        fn release_guard(&self, tab: TabId, request: RequestId, holding: bool) {
             match self.awaited_input.take() {
-                Some(input) => self.letting_go.borrow_mut().push((input, tab, request)),
+                Some(input) => self.letting_go.borrow_mut().push(LettingGo {
+                    input,
+                    tab,
+                    request,
+                    holding,
+                }),
                 None => self.unguarded.borrow_mut().push((tab, request)),
             }
         }
@@ -1193,7 +1207,7 @@ mod live {
                 self.shared
                     .letting_go
                     .borrow_mut()
-                    .retain(|(_, tab, _)| *tab != tab_id);
+                    .retain(|entry| entry.tab != tab_id);
                 drop(webview);
             }
             self.shared.drop_dropdowns(|one| one.tab == tab_id);
@@ -1615,6 +1629,21 @@ mod live {
             self.shared.awaited_input.set(Some(sent));
         }
 
+        /// Build a mouse release at the viewport corner farthest from `point`, so it cannot click.
+        fn off_target_up(&self, point: (f32, f32)) -> InputEvent {
+            let size = self.rendering_context.size();
+            let far = |at: f32, length: u32| {
+                let end = length as f32 - 1.0;
+                if at * self.scale_factor < end / 2.0 {
+                    end
+                } else {
+                    0.0
+                }
+            };
+            let corner = DevicePoint::new(far(point.0, size.width), far(point.1, size.height));
+            mouse_button(MouseButtonAction::Up, corner.into())
+        }
+
         /// End the current [`Act`], leaving neither the mouse button down nor a guard behind.
         fn let_go(&mut self) {
             self.shared.arrivals.borrow_mut().clear();
@@ -1627,40 +1656,44 @@ mod live {
             };
             if act.holding {
                 // As far away as possible, so that it is no click. The guard keeps it from the page.
-                let size = self.rendering_context.size();
-                let far = |at: f32, length: u32| {
-                    let end = length as f32 - 1.0;
-                    if at * self.scale_factor < end / 2.0 {
-                        end
-                    } else {
-                        0.0
-                    }
-                };
-                let point =
-                    DevicePoint::new(far(act.point.0, size.width), far(act.point.1, size.height));
-                let up = mouse_button(MouseButtonAction::Up, point.into());
-                let sent = webview.notify_input_event(up);
+                let sent = webview.notify_input_event(self.off_target_up(act.point));
                 self.shared.awaited_input.set(Some(sent));
             }
-            self.shared.release_guard(act.tab, act.request);
+            self.shared.release_guard(act.tab, act.request, act.holding);
         }
 
-        /// Cancel any running agent action and immediately remove its page guard before a
-        /// person's input event reaches Servo.
+        /// Cancel any running agent action and swap or remove its page guard before a person's
+        /// input event reaches Servo.
         fn cancel_act_for_person(&mut self) {
             self.shared.arrivals.borrow_mut().clear();
-            let active = self.active_tab;
-            if let Some(tab) = active {
+            if let Some(tab) = self.active_tab {
+                let mut swap_for_up = Vec::new();
                 let mut letting_go = self.shared.letting_go.borrow_mut();
                 let mut unguarded = self.shared.unguarded.borrow_mut();
-                letting_go.retain(|(_, t, r)| {
-                    if *t == tab {
-                        unguarded.push((*t, *r));
-                        false
-                    } else {
+                letting_go.retain(|entry| {
+                    if entry.tab != tab {
+                        return true;
+                    }
+                    if entry.holding {
+                        // Keep the entry until Servo reports the off-target release handled, while
+                        // swapping out the click/key/text blocker immediately so the person's
+                        // input passes straight through.
+                        swap_for_up.push(entry.request);
                         true
+                    } else {
+                        unguarded.push((entry.tab, entry.request));
+                        false
                     }
                 });
+                drop(letting_go);
+                drop(unguarded);
+                if let Some(webview) = self.views.get(&tab) {
+                    for request in swap_for_up {
+                        let release =
+                            page::script("release", &json!({ "act": request.0, "afterUp": true }));
+                        webview.evaluate_javascript(release, |_| {});
+                    }
+                }
             }
             let Some(act) = self.act.take() else {
                 self.end_guards();
@@ -1671,40 +1704,35 @@ mod live {
             self.shared
                 .letting_go
                 .borrow_mut()
-                .retain(|(_, t, r)| !(*t == tab && *r == request));
+                .retain(|entry| !(entry.tab == tab && entry.request == request));
             if let Some(webview) = self.views.get(&tab) {
+                let after_up = act.holding;
                 if act.holding {
-                    // Release a held button far from the target before the person's input lands.
-                    let size = self.rendering_context.size();
-                    let far = |at: f32, length: u32| {
-                        let end = length as f32 - 1.0;
-                        if at * self.scale_factor < end / 2.0 {
-                            end
-                        } else {
-                            0.0
-                        }
-                    };
-                    let point = DevicePoint::new(
-                        far(act.point.0, size.width),
-                        far(act.point.1, size.height),
-                    );
-                    let up = mouse_button(MouseButtonAction::Up, point.into());
-                    let _ = webview.notify_input_event(up);
+                    // Send the off-target release first (FIFO ahead of the person's mouse press in
+                    // Servo's paint queue) and keep a one-shot up-dropper until it arrives.
+                    let sent = webview.notify_input_event(self.off_target_up(act.point));
+                    self.shared.letting_go.borrow_mut().push(LettingGo {
+                        input: sent,
+                        tab,
+                        request,
+                        holding: true,
+                    });
                 }
-                // Servo runs evaluate_javascript before subsequently queued input events, so
-                // releasing here clears the agent's guard before the person's event arrives.
-                let release = page::script("release", &json!({ "act": request.0 }));
+                let release =
+                    page::script("release", &json!({ "act": request.0, "afterUp": after_up }));
                 webview.evaluate_javascript(release, |_| {});
             }
             self.end_guards();
+            // Report truthfully if the final input (Up/Key/Commit) was already sent to Servo.
             self.shared
-                .answer(request, PageAnswer::Failed(PageFailure::Changed));
+                .give_up(&PageFailure::Changed, |one| one.request == request);
         }
 
         fn end_guards(&self) {
             for (tab, request) in self.shared.unguarded.take() {
                 if let Some(webview) = self.views.get(&tab) {
-                    let release = page::script("release", &json!({ "act": request.0 }));
+                    let release =
+                        page::script("release", &json!({ "act": request.0, "afterUp": false }));
                     webview.evaluate_javascript(release, |_| {});
                 }
             }
@@ -2217,7 +2245,12 @@ mod live {
                 let up = mouse_button(MouseButtonAction::Up, DevicePoint::new(0.0, 0.0).into());
                 let event = InputEventAndId::from(up).id;
                 let act = (TabId(1), RequestId(number));
-                shared.letting_go.borrow_mut().push((event, act.0, act.1));
+                shared.letting_go.borrow_mut().push(LettingGo {
+                    input: event,
+                    tab: act.0,
+                    request: act.1,
+                    holding: true,
+                });
                 (event, act)
             };
             let (first, second) = (let_go(1), let_go(2));
@@ -2237,14 +2270,14 @@ mod live {
             let act = (TabId(1), RequestId(1));
             // Given up while the key is on its way: the guard has to stop it if it still comes.
             shared.awaited_input.set(Some(event));
-            shared.release_guard(act.0, act.1);
+            shared.release_guard(act.0, act.1, false);
             assert!(shared.unguarded.take().is_empty());
             shared.input_handled(event, false);
             assert_eq!(shared.unguarded.take(), [act]);
             // Given up because Servo said that it could not deliver it.
             shared.awaited_input.set(Some(event));
             shared.input_handled(event, false);
-            shared.release_guard(act.0, act.1);
+            shared.release_guard(act.0, act.1, false);
             assert_eq!(shared.unguarded.take(), [act]);
         }
 
