@@ -225,6 +225,9 @@ impl Task {
         if self.card.is_some() || self.is_paused {
             return false;
         }
+        if !self.questions.is_empty() && self.end_late(now) {
+            return true;
+        }
         let Some(question) = self.questions.pop_front() else {
             return false;
         };
@@ -313,15 +316,15 @@ impl Task {
             .map_or_else(|| "Agent 1".to_string(), |agent| agent.name.clone())
     }
 
-    /// Take the card away. The turn that stood still meanwhile gets back the time that this took,
-    /// or all of it if the person answered: a page can't answer.
+    /// Take the card away. The turn that stood still meanwhile gets its whole time again if the
+    /// person answered: a page can't answer.
     pub(super) fn take_card(&mut self, is_answered: bool, now: Instant) -> Option<Card> {
         let card = self.card.take()?;
         if let Some(turn) = &mut self.turn {
             if is_answered {
                 turn.starts_waiting_anew(now);
             } else {
-                turn.waits_longer(now.saturating_duration_since(card.since));
+                turn.looks_anew();
             }
         }
         Some(card)

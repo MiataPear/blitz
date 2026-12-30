@@ -18,7 +18,7 @@ const MAX_FIELDS: usize = 12;
 const MAX_PART: usize = 100;
 
 /// What a card says. What comes from a page or a model is in quotation marks, except addresses and
-/// the names of agents and sites.
+/// the names of sites.
 #[derive(Debug)]
 pub(crate) struct Words {
     pub title: String,
@@ -39,6 +39,17 @@ pub(crate) fn quoted(text: &str, most: usize) -> String {
         "'",
     );
     format!("“{text}”")
+}
+
+/// An agent inside a sentence. A model chose the name, and without the marks "nobody" or "me not"
+/// would turn the sentence around.
+pub(crate) fn called(name: &str) -> String {
+    format!("the agent {}", quoted(name, MAX_NAME))
+}
+
+/// The same at the start of a sentence.
+pub(crate) fn called_first(name: &str) -> String {
+    format!("The agent {}", quoted(name, MAX_NAME))
 }
 
 fn item_name(item: &Item) -> String {
@@ -97,13 +108,14 @@ pub(crate) fn deed(item: &Item, action: &PageAction) -> (String, String) {
 
 /// Ask about an action on an item. `again` is whether the item changed after an earlier card.
 pub(crate) fn act(
-    agent: &str,
+    name: &str,
     seen: &Seen,
     action: &PageAction,
     reason: &Reason,
     site: &str,
     again: bool,
 ) -> Words {
+    let agent = called(name);
     let item = &seen.item;
     let (deed, _) = deed(item, action);
     let mut detail = Vec::new();
@@ -111,7 +123,7 @@ pub(crate) fn act(
         detail.push("This changed since you were asked.".to_string());
     }
     if let Reason::NewSite(to) = reason {
-        detail.push(format!("{agent} wants to {deed} on {site}."));
+        detail.push(format!("{} wants to {deed} on {site}.", called_first(name)));
         detail.extend(item.destination.as_deref().map(whole_address));
         return card(format!("Let {agent} go to {to}?"), &detail);
     }
@@ -119,7 +131,10 @@ pub(crate) fn act(
         Reason::Submits => detail.push("This sends a form.".to_string()),
         Reason::SendsMessage => detail.push("This can send what is written there.".to_string()),
         Reason::AgentSaid => {
-            detail.push(format!("{agent} says that this has consequences."));
+            detail.push(format!(
+                "{} says that this has consequences.",
+                called_first(name)
+            ));
         }
         Reason::Words(_) => {
             let part = match action {
@@ -149,13 +164,13 @@ pub(crate) fn act(
     }
     let filled = seen.form.iter().filter(|(_, value)| !value.is_empty());
     let more = filled.clone().count().saturating_sub(MAX_FIELDS);
-    for (name, value) in filled.take(MAX_FIELDS) {
-        let name = if shown(name, MAX_NAME).is_empty() {
+    for (field, value) in filled.take(MAX_FIELDS) {
+        let field = if shown(field, MAX_NAME).is_empty() {
             "A field without a name".to_string()
         } else {
-            quoted(name, MAX_NAME)
+            quoted(field, MAX_NAME)
         };
-        detail.push(format!("{name}: {}", quoted(value, MAX_VALUE)));
+        detail.push(format!("{field}: {}", quoted(value, MAX_VALUE)));
     }
     if more > 0 {
         detail.push(format!("And {more} more."));
@@ -198,7 +213,8 @@ fn asked_part(name: &str, most: usize) -> Option<String> {
 }
 
 /// Ask about using the page that is in place, whose site is new to the task.
-pub(crate) fn site(agent: &str, site: &Site) -> Words {
+pub(crate) fn site(name: &str, site: &Site) -> Words {
+    let agent = called(name);
     card(
         format!("Let {agent} use this page on {site}?"),
         &["It can then click and type on this site.".to_string()],
@@ -210,7 +226,8 @@ fn whole_address(url: &str) -> String {
 }
 
 /// Ask about going to an address.
-pub(crate) fn go(agent: &str, url: &str, reason: &Reason) -> Words {
+pub(crate) fn go(name: &str, url: &str, reason: &Reason) -> Words {
+    let agent = called(name);
     let to = match reason {
         Reason::NewSite(site) => site.to_string(),
         _ => "another page".to_string(),
@@ -220,12 +237,13 @@ pub(crate) fn go(agent: &str, url: &str, reason: &Reason) -> Words {
 
 /// Ask about a load that Blitz holds. `site` is where the tab is.
 pub(crate) fn load(
-    agent: &str,
+    name: &str,
     what: &HeldWhat,
     reason: &Reason,
     target: Option<&str>,
     site: &str,
 ) -> Words {
+    let agent = called(name);
     let (HeldWhat::Page { url } | HeldWhat::Submission { url }) = what;
     let is_form = matches!(what, HeldWhat::Submission { .. });
     let mut detail = vec![if is_form {
@@ -252,7 +270,8 @@ pub(crate) fn load(
 }
 
 /// Ask what to answer to a page's "Are you sure?". `words` have been through [`shown`].
-pub(crate) fn dialog(agent: &str, site: &str, words: &str) -> Words {
+pub(crate) fn dialog(name: &str, site: &str, words: &str) -> Words {
+    let agent = called(name);
     let site = shown(site, MAX_NAME);
     let title = if site.is_empty() {
         format!("Let {agent} answer OK to this page?")
@@ -267,7 +286,8 @@ pub(crate) fn dialog(agent: &str, site: &str, words: &str) -> Words {
     card(title, &[words])
 }
 
-pub(crate) fn more_replies(agent: &str, used: usize) -> Words {
+pub(crate) fn more_replies(name: &str, used: usize) -> Words {
+    let agent = called(name);
     card(
         format!("Let {agent} keep going?"),
         &[format!("It has used {used} replies of your model.")],

@@ -817,6 +817,11 @@ pub(crate) fn unpiled(text: &str) -> String {
         .collect()
 }
 
+/// Whether it goes on or belongs to the letter before it.
+pub(crate) fn is_part_of_letter(c: char) -> bool {
+    is_mark(c) || is_other_mark(c) || is_sign(c)
+}
+
 /// Signs that belong to the letter before them and are a part of ordinary words.
 fn is_sign(c: char) -> bool {
     let code = u32::from(c);

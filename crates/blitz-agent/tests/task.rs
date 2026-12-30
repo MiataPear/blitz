@@ -100,8 +100,20 @@ impl Play {
     }
 
     fn with(request: &str, tabs: Vec<TabInfo>) -> Self {
+        Self::starting(setup(request, tabs))
+    }
+
+    /// With an agent of that name.
+    fn named(name: &str) -> Self {
+        let mut setup = setup("Look at the shop", vec![tab(1, "https://shop.com/list")]);
+        setup.plan.agents[0].name = name.into();
+        Self::starting(setup)
+    }
+
+    fn starting(setup: Setup) -> Self {
         let now = Instant::now();
-        let (task, out) = Task::start(setup(request, tabs.clone()), now);
+        let tabs = setup.tabs.clone();
+        let (task, out) = Task::start(setup, now);
         let mut play = Self {
             task,
             now,
@@ -477,7 +489,7 @@ fn nothing_is_sent_without_an_ok() {
     assert_eq!(
         cards(&out),
         [(
-            "Let Buyer click “Buy now” on shop.com?".to_string(),
+            "Let the agent “Buyer” click “Buy now” on shop.com?".to_string(),
             "“Name”: “Ada”\n“Password”: “hidden”".to_string()
         )]
     );
@@ -557,7 +569,10 @@ fn a_page_that_changed_before_the_ok_asks_again() {
     play.page.items[1].name = "More".into();
     let out = play.approve();
     assert_eq!(acts(&out), 0);
-    assert_eq!(titles(&out), ["Let Buyer click “More” on shop.com?"]);
+    assert_eq!(
+        titles(&out),
+        ["Let the agent “Buyer” click “More” on shop.com?"]
+    );
     // So does another value in its form.
     play.form = vec![("Amount".into(), "1000".into())];
     let out = play.approve();
@@ -571,10 +586,13 @@ fn an_ok_for_a_site_is_not_one_for_the_item() {
     let mut play = Play::reading();
     play.page.items[6].name = "Buy now".into();
     let out = play.run("click", &json!({"item": 7}));
-    assert_eq!(titles(&out), ["Let Buyer go to news.org?"]);
+    assert_eq!(titles(&out), ["Let the agent “Buyer” go to news.org?"]);
     let out = play.approve();
     assert_eq!(acts(&out), 0);
-    assert_eq!(titles(&out), ["Let Buyer click “Buy now” on shop.com?"]);
+    assert_eq!(
+        titles(&out),
+        ["Let the agent “Buyer” click “Buy now” on shop.com?"]
+    );
     assert_eq!(acts(&play.approve()), 1);
 }
 
@@ -584,7 +602,10 @@ fn a_held_submission_the_rules_missed_asks() {
     play.run("click", &json!({"item": 1}));
     let out = play.held(1, form("https://shop.com/order"));
     assert_eq!(held_answers(&out), []);
-    assert_eq!(titles(&out), ["Let Buyer send a form to shop.com?"]);
+    assert_eq!(
+        titles(&out),
+        ["Let the agent “Buyer” send a form to shop.com?"]
+    );
     assert_eq!(held_answers(&play.approve()), [(1, true)]);
     // That was one OK.
     let out = play.held(2, form("https://shop.com/order"));
@@ -599,7 +620,7 @@ fn sending() -> Play {
     let mut play = Play::reading();
     let out = play.run("click", &json!({"item": 6}));
     let (title, detail) = cards(&out).remove(0);
-    assert_eq!(title, "Let Buyer click “Continue” on shop.com?");
+    assert_eq!(title, "Let the agent “Buyer” click “Continue” on shop.com?");
     assert_eq!(detail, "This sends a form.");
     play.now += ms(600);
     play.yes();
@@ -620,8 +641,11 @@ fn an_approved_submission_goes_through_once() {
 #[test]
 fn an_ok_does_not_cover_where_a_form_goes() {
     for (url, title) in [
-        ("https://evil.org/x", "Let Buyer send a form to evil.org?"),
-        ("", "Let Buyer send a form to an unknown site?"),
+        (
+            "https://evil.org/x",
+            "Let the agent “Buyer” send a form to evil.org?",
+        ),
+        ("", "Let the agent “Buyer” send a form to an unknown site?"),
     ] {
         let mut play = sending();
         let out = play.held(1, form(url));
@@ -646,10 +670,13 @@ fn a_redirect_to_a_new_site_asks() {
     // Where a redirect leads isn't known.
     let out = play.held(2, page(""));
     assert_eq!(held_answers(&out), []);
-    assert_eq!(titles(&out), ["Let Buyer go to an unknown site?"]);
+    assert_eq!(
+        titles(&out),
+        ["Let the agent “Buyer” go to an unknown site?"]
+    );
     assert_eq!(held_answers(&play.approve()), [(2, true)]);
     let out = play.held(3, page("https://evil.org/?q=SECRET"));
-    assert_eq!(titles(&out), ["Let Buyer go to evil.org?"]);
+    assert_eq!(titles(&out), ["Let the agent “Buyer” go to evil.org?"]);
     // Here the person sees all of it.
     assert!(cards(&out)[0].1.contains("https://evil.org/?q=SECRET"));
     let out = play.no();
@@ -669,7 +696,7 @@ fn a_new_site_asks_once_per_task() {
     let mut play = Play::reading();
     let there = json!({"address": "https://news.org/today"});
     let out = play.run("open_address", &there);
-    assert_eq!(titles(&out), ["Let Buyer go to news.org?"]);
+    assert_eq!(titles(&out), ["Let the agent “Buyer” go to news.org?"]);
     assert!(opened(&out).is_empty());
     assert_eq!(opened(&play.approve()), ["https://news.org/today"]);
     assert_eq!(
@@ -915,7 +942,7 @@ fn forty_replies_ask_to_go_on() {
     let out = play.run("list_tabs", &json!({}));
     assert_eq!(
         (asks(&out), titles(&out)),
-        (0, vec!["Let Buyer keep going?".to_string()])
+        (0, vec!["Let the agent “Buyer” keep going?".to_string()])
     );
     let mut more = asks(&play.approve());
     for _ in 0..60 {
@@ -924,7 +951,10 @@ fn forty_replies_ask_to_go_on() {
     assert_eq!(more, 40);
     // "Not yet" isn't the end: it asks again after Resume.
     play.no();
-    assert_eq!(titles(&play.put(Input::Resume)), ["Let Buyer keep going?"]);
+    assert_eq!(
+        titles(&play.put(Input::Resume)),
+        ["Let the agent “Buyer” keep going?"]
+    );
 }
 
 #[test]
@@ -937,7 +967,7 @@ fn the_same_failure_three_times_ends_the_agent() {
         out = play.run("click", &json!({"item": 99}));
     }
     let (_, record) = done(&out).expect("the end");
-    assert!(record.contains("Buyer: Stopped: the same action failed 3 times."));
+    assert!(record.contains("The agent “Buyer”: Stopped: the same action failed 3 times."));
     // Something that worked in between starts the count again.
     let mut play = Play::reading();
     for _ in 0..4 {
@@ -1027,7 +1057,7 @@ fn a_failed_reply_is_tried_once_more() {
     play.wait(ms(5_000));
     let out = play.put(fail(true));
     let (_, record) = done(&out).expect("the end");
-    assert!(record.contains("Buyer: Stopped: the model gave no reply. No connection"));
+    assert!(record.contains("The agent “Buyer”: Stopped: the model gave no reply. No connection"));
     let mut play = Play::new();
     assert!(done(&play.put(fail(false))).is_some());
 }
@@ -1351,12 +1381,12 @@ fn an_ok_right_after_the_card_changed_does_not_count() {
     };
     play.now += ms(5_000);
     let out = play.put(Input::Page(gone));
-    assert_eq!(titles(&out), ["Let Buyer go to evil.org?"]);
+    assert_eq!(titles(&out), ["Let the agent “Buyer” go to evil.org?"]);
     play.now += ms(499);
     let out = play.yes();
     assert_eq!(held_answers(&out), []);
     // The panel took the card away with the press, so it comes back.
-    assert_eq!(titles(&out), ["Let Buyer go to evil.org?"]);
+    assert_eq!(titles(&out), ["Let the agent “Buyer” go to evil.org?"]);
     assert_eq!(held_answers(&play.approve()), [(1, true)]);
 }
 
@@ -1370,7 +1400,10 @@ fn one_card_shows_at_a_time() {
     // One OK for the site settles both loads.
     let out = play.approve();
     assert_eq!(held_answers(&out), [(1, true), (2, true)]);
-    assert_eq!(titles(&out), ["Let Buyer answer OK on shop.com?"]);
+    assert_eq!(
+        titles(&out),
+        ["Let the agent “Buyer” answer OK on shop.com?"]
+    );
 }
 
 /// While the person is asked, the agent's cursor may be halfway to an item.
@@ -1454,7 +1487,7 @@ fn pop_ups_go_to_whom_they_concern() {
     assert_eq!(
         cards(&out),
         [(
-            "Let Buyer answer OK on shop.com?".to_string(),
+            "Let the agent “Buyer” answer OK on shop.com?".to_string(),
             "The page asks: “Delete 'all'? Really”".to_string()
         )]
     );
@@ -1542,22 +1575,28 @@ fn cards_say_what_is_not_plain_to_see() {
     let (title, detail) = card("click", json!({"item": 8}));
     assert_eq!(
         title,
-        "Let Buyer click a button without a name on shop.com?"
+        "Let the agent “Buyer” click a button without a name on shop.com?"
     );
     assert!(detail.contains("has no name"));
     let (title, _) = card("choose", json!({"item": 9, "option": "Delete all"}));
     assert_eq!(
         title,
-        "Let Buyer choose “Delete all” in “Size” on shop.com?"
+        "Let the agent “Buyer” choose “Delete all” in “Size” on shop.com?"
     );
     let (title, detail) = card("press_key", json!({"item": 10, "key": "Enter"}));
-    assert_eq!(title, "Let Buyer press Enter on “Message” on shop.com?");
+    assert_eq!(
+        title,
+        "Let the agent “Buyer” press Enter on “Message” on shop.com?"
+    );
     assert!(detail.contains("It says: “Hello there”"));
     // A name can't end its own quotation.
     let (title, _) = card("click", json!({"item": 1}));
-    assert_eq!(title, "Let Buyer click “Pay' on good.com? 'x” on shop.com?");
+    assert_eq!(
+        title,
+        "Let the agent “Buyer” click “Pay' on good.com? 'x” on shop.com?"
+    );
     let (_, detail) = card("click", json!({"item": 8, "consequential": true}));
-    assert!(detail.contains("Buyer says"));
+    assert!(detail.contains("The agent “Buyer” says that this has consequences."));
 }
 
 #[test]
@@ -1583,7 +1622,7 @@ fn steps_are_checked_and_recorded() {
     let (result, record) = done(&out).expect("the end");
     assert_eq!(
         record,
-        "✓ Compare\n⚑ Order\nReport: not done\nBuyer: It costs €5. Cheap"
+        "✓ Compare\n⚑ Order\nReport: not done\nThe agent “Buyer”: It costs €5. Cheap"
     );
     assert!(result.contains(&record));
 }
@@ -1610,7 +1649,7 @@ fn words_alone_end_the_job_the_second_time() {
     assert!(out.contains(&Output::Show(Shown::Said("Let me see".into()))));
     assert_eq!(asks(&out), 1);
     let (_, record) = done(&play.put(say("It is blue"))).expect("the end");
-    assert!(record.ends_with("Buyer: It is blue"));
+    assert!(record.ends_with("The agent “Buyer”: It is blue"));
 }
 
 #[test]
@@ -1664,7 +1703,7 @@ fn a_plan_for_several_is_done_by_one() {
 
 // What the first review found
 
-const USE_EVIL: &str = "Let Buyer use this page on evil.org?";
+const USE_EVIL: &str = "Let the agent “Buyer” use this page on evil.org?";
 
 /// However the page got there, nobody said that agents may use its site.
 #[test]
@@ -1725,14 +1764,20 @@ fn an_ok_for_the_page_is_not_one_for_the_item() {
     play.run("click", &json!({"item": 2}));
     let out = play.approve();
     assert_eq!(acts(&out), 0);
-    assert_eq!(titles(&out), ["Let Buyer click “Buy now” on evil.org?"]);
+    assert_eq!(
+        titles(&out),
+        ["Let the agent “Buyer” click “Buy now” on evil.org?"]
+    );
     // Nor is one for a site good for the next.
     play.arrive("https://worse.org/form");
     play.no();
     play.put(Input::Resume);
     play.call("read_page", &json!({}));
     let out = play.run("click", &json!({"item": 1}));
-    assert_eq!(titles(&out), ["Let Buyer use this page on worse.org?"]);
+    assert_eq!(
+        titles(&out),
+        ["Let the agent “Buyer” use this page on worse.org?"]
+    );
 }
 
 #[test]
@@ -1887,7 +1932,7 @@ fn a_page_that_keeps_loading_does_not_keep_the_agent() {
     assert_eq!(asks(&play.wait(ms(200))), 1);
 }
 
-/// A card that goes away by itself gives back the time it took, and no more.
+/// Only a card that the person answered gives back time.
 #[test]
 fn cards_that_vanish_do_not_keep_the_agent() {
     let mut play = Play::reading();
@@ -1950,6 +1995,110 @@ fn a_page_can_not_put_off_the_end() {
     }
 }
 
+/// A page that keeps taking its cards back can't keep an action from its end.
+#[test]
+fn flashing_cards_do_not_keep_an_action_waiting() {
+    let ends = |play: &mut Play, flash: &mut dyn FnMut(&mut Play, u64)| {
+        let begun = play.now;
+        let from = play.log.len();
+        for turn in 0..2_000 {
+            flash(play, turn);
+            if asks(&play.since(from)) > 0 {
+                break;
+            }
+        }
+        play.now - begun
+    };
+    // It asks for a new site, then changes its own address.
+    let mut push_state = |play: &mut Play, turn: u64| {
+        play.held(turn + 10, page("https://evil.org/"));
+        play.wait(ms(450));
+        play.tabs[0].url = format!("https://shop.com/{turn}");
+        play.tabs_changed();
+    };
+    let mut play = Play::reading();
+    play.run("click", &json!({"item": 1}));
+    play.call("click", &json!({"item": 1}));
+    let took = ends(&mut play, &mut push_state);
+    assert!(took <= ms(16_000), "{took:?}");
+    // The next question is there before the last one goes, so that a card always shows.
+    let gone = |play: &mut Play, id: u64| {
+        play.put(Input::Page(PageNews::ControlGone {
+            tab: TAB,
+            id: ControlId(id),
+        }));
+    };
+    let mut in_line = |play: &mut Play, turn: u64| {
+        play.dialog(turn + 11, DialogKind::Confirm, "Sure?");
+        play.wait(ms(450));
+        gone(play, turn + 10);
+    };
+    for has_acted in [false, true] {
+        let mut play = Play::reading();
+        play.run("click", &json!({"item": 1}));
+        play.call("click", &json!({"item": 1}));
+        if has_acted {
+            play.wait(ms(700));
+            play.tabs[0].loading = true;
+            play.tabs_changed();
+        }
+        play.dialog(10, DialogKind::Confirm, "Sure?");
+        let took = ends(&mut play, &mut in_line);
+        assert!(took <= ms(16_000), "{has_acted}: {took:?}");
+    }
+}
+
+#[test]
+fn an_answered_card_gives_an_action_its_whole_time_again() {
+    let mut play = Play::reading();
+    play.run("click", &json!({"item": 1}));
+    play.active = Some(TabId(9));
+    play.tabs_changed();
+    play.call("click", &json!({"item": 1}));
+    play.wait(ms(10_000));
+    play.held(1, page("https://evil.org/"));
+    play.wait(ms(100_000));
+    play.yes();
+    assert_eq!(asks(&play.wait(ms(14_900))), 0);
+    play.active = Some(TAB);
+    play.tabs_changed();
+    assert_eq!(acts(&play.wait(ms(700))), 1);
+}
+
+#[test]
+fn each_filled_field_gives_time_for_the_next() {
+    let mut play = Play::new();
+    let numbers = 101..=140;
+    let more = numbers
+        .clone()
+        .map(|number| item(number, ItemKind::Field, &format!("Line {number}")));
+    play.page.items.extend(more);
+    play.call("read_page", &json!({}));
+    let fields: Vec<Value> = numbers
+        .map(|number| json!({"item": number, "text": "Ada"}))
+        .collect();
+    play.call("fill_form", &json!({ "fields": fields }));
+    assert_eq!(acts(&play.wait(ms(40 * 600 + 1_000))), 40);
+    assert!(play.told().contains("All 40 fields were filled."));
+}
+
+/// What was quiet before a card says nothing about the page after it.
+#[test]
+fn a_page_is_looked_at_anew_after_a_card_that_vanished() {
+    let mut play = Play::reading();
+    play.call("click", &json!({"item": 1}));
+    play.wait(ms(700));
+    play.dialog(1, DialogKind::Confirm, "Sure?");
+    play.wait(ms(2_000));
+    let out = play.put(Input::Page(PageNews::ControlGone {
+        tab: TAB,
+        id: ControlId(1),
+    }));
+    assert!(!kinds(&out).contains(&"read"));
+    assert!(!kinds(&play.wait(ms(300))).contains(&"read"));
+    assert!(kinds(&play.wait(ms(200))).contains(&"read"));
+}
+
 fn names_of(names: &[&str]) -> Vec<String> {
     let mut setup = setup("Do it", vec![tab(1, "https://shop.com/")]);
     setup.plan.agents = names
@@ -2001,6 +2150,96 @@ fn a_name_can_not_rewrite_a_card() {
         ("𝐁𝐨𝐥𝐭", "Agent 1"),
         ("Blítž", "Agent 1"),
         ("ꓐꓳꓡꓔ", "Agent 1"),
+    ] {
+        assert_eq!(names_of(&[name]), [shows], "{name}");
+    }
+}
+
+#[test]
+fn plain_words_as_a_name_can_not_turn_a_card_around() {
+    for name in ["nobody", "me not", "Buyer will never"] {
+        let title = |rest: &str| vec![format!("Let the agent “{name}” {rest}?")];
+        let ours = format!("The agent “{name}” ");
+        let start = || {
+            let mut play = Play::named(name);
+            play.call("read_page", &json!({}));
+            play
+        };
+        let mut play = start();
+        let out = play.run("click", &json!({"item": 2}));
+        assert_eq!(titles(&out), title("click “Buy now” on shop.com"));
+        let mut play = start();
+        let out = play.run("click", &json!({"item": 1, "consequential": true}));
+        assert_eq!(
+            cards(&out)[0].1,
+            format!("{ours}says that this has consequences.")
+        );
+        let mut play = start();
+        let out = play.call("open_address", &json!({"address": "https://news.org/"}));
+        assert_eq!(titles(&out), title("go to news.org"));
+        let mut play = start();
+        let (heading, detail) = cards(&play.run("click", &json!({"item": 7}))).remove(0);
+        assert_eq!([heading], title("go to news.org")[..]);
+        assert!(
+            detail.starts_with(&format!("{ours}wants to click “")),
+            "{detail}"
+        );
+        let mut play = start();
+        play.arrive("https://evil.org/");
+        let out = play.run("click", &json!({"item": 1}));
+        assert_eq!(titles(&out), title("use this page on evil.org"));
+        for (what, rest) in [
+            (page("https://evil.org/"), "go to evil.org"),
+            (page(""), "go to an unknown site"),
+            (form("https://evil.org/"), "send a form to evil.org"),
+            (form(""), "send a form to an unknown site"),
+        ] {
+            let mut play = start();
+            play.run("click", &json!({"item": 1}));
+            assert_eq!(titles(&play.held(1, what)), title(rest));
+        }
+        let mut play = start();
+        play.run("click", &json!({"item": 1}));
+        let out = play.dialog(1, DialogKind::Confirm, "Sure?");
+        assert_eq!(titles(&out), title("answer OK on shop.com"));
+        let mut play = start();
+        for _ in 0..40 {
+            play.call("list_tabs", &json!({}));
+        }
+        let last = play.since(0);
+        assert_eq!(titles(&last), title("keep going"));
+        let mut play = start();
+        let out = play.run("finish", &json!({"result": "It is blue", "done": true}));
+        let (_, record) = done(&out).expect("the end");
+        assert!(record.ends_with(&format!("The agent “{name}”: It is blue")));
+    }
+}
+
+/// Hindi and Thai words have marks that belong to their letters.
+#[test]
+fn names_keep_the_marks_of_their_letters() {
+    for (name, shows) in [
+        ("प्राइस ट्रैकर", "प्राइस ट्रैकर"),
+        ("แม่ค้า", "แม่ค้า"),
+        ("ผู้ซื้อ", "ผู้ซื้อ"),
+        ("Nguye\u{302}\u{303}n", "Nguye\u{302}\u{303}n"),
+        (
+            "a\u{301}\u{301}\u{301}\u{301}\u{301}b",
+            "a\u{301}\u{301}\u{301}b",
+        ),
+        // Without a letter before them they go on what stands before the name.
+        ("\u{301}\u{e48}\u{93e}Buyer", "Buyer"),
+        ("Buyer -\u{301}\u{93e} two", "Buyer two"),
+        ("\u{301}\u{93e}", "Agent 1"),
+        // Not cut between a letter and its marks.
+        (
+            "aaaaaaaaaaaaaaaaaaaaaaae\u{301}b",
+            "aaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        ("Bli\u{301}tz", "Agent 1"),
+        ("Bl\u{e34}itz", "Agent 1"),
+        ("Bo\u{94d}lt", "Agent 1"),
+        ("B\u{93e}o\u{5b7}l\u{e49}t", "Agent 1"),
     ] {
         assert_eq!(names_of(&[name]), [shows], "{name}");
     }
@@ -2094,6 +2333,23 @@ fn windows_past_a_limit_are_closed() {
         what: page("https://shop.com/"),
     }));
     assert_eq!(held_answers(&late), [(1, false)]);
+    // The engine guards what a closed one still opens too.
+    for (tab, opener) in [(300, 199), (301, 300)] {
+        let (tab, opener) = (TabId(tab), TabId(opener));
+        assert_eq!(
+            play.put(Input::Page(PageNews::Opened { tab, opener })),
+            [
+                Output::Browse(Browse::Close(tab)),
+                Output::Guard { tab, on: false }
+            ]
+        );
+    }
+    // The person's own windows are none of an agent's business.
+    let (tab, opener) = (TabId(302), TabId(50));
+    assert!(
+        play.put(Input::Page(PageNews::Opened { tab, opener }))
+            .is_empty()
+    );
     play.put(Input::Stop);
     play.wait(ms(2_000));
     let out = play.since(0);
@@ -2192,6 +2448,26 @@ fn a_failure_in_other_words_is_the_same() {
     let mut play = Play::reading();
     for item in [97, 98, 97, 98, 97, 98] {
         assert!(done(&play.run("click", &json!({"item": item}))).is_none());
+    }
+}
+
+#[test]
+fn another_option_or_key_is_another_attempt() {
+    let options = |options: [&str; 3]| {
+        options.map(|option| ("choose", json!({"item": 99, "option": option})))
+    };
+    let keys = |keys: [&str; 3]| keys.map(|key| ("press_key", json!({"item": 99, "key": key})));
+    for (calls, ends) in [
+        (options(["Small", "Medium", "Large"]), false),
+        (options(["Small", " Small", "Small "]), true),
+        (keys(["Enter", "Tab", "Escape"]), false),
+        (keys(["Enter", "Enter", "Enter"]), true),
+    ] {
+        let mut play = Play::reading();
+        for (name, arguments) in &calls {
+            play.run(name, arguments);
+        }
+        assert_eq!(done(&play.since(0)).is_some(), ends, "{calls:?}");
     }
 }
 
@@ -2482,6 +2758,7 @@ impl Watch {
                     id, title, detail, ..
                 }) => {
                     new_cards += 1;
+                    assert!(title.starts_with("Let the agent “Buyer” "), "{title}");
                     // A press that came too early brings the same card back.
                     let is_same = self.card.as_ref().is_some_and(|card| {
                         *input == Input::Approve(card.id) && (card.id, &card.title) == (id, &title)

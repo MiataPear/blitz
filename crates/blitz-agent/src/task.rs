@@ -22,7 +22,7 @@ use blitz_core::{AddressState, TabId};
 use serde_json::Value;
 
 use self::agents::one_job;
-use crate::card::quoted;
+use crate::card::{called_first, quoted};
 use crate::rules::{Reason, shown};
 use crate::sites::{Site, named_in, site};
 use crate::talk::{Talk, Text, found};
@@ -42,6 +42,9 @@ const CARD_REST: Duration = Duration::from_millis(500);
 /// How long after an act the page may still send something because of it. A guard that has to end
 /// stays on for that long.
 const AFTERMATH: Duration = Duration::from_secs(1);
+/// How long a window that was closed at the limit is remembered. What it opened before that is
+/// known long before.
+const TURNED_AWAY: Duration = Duration::from_secs(60);
 
 const MAX_REPLIES: usize = 40;
 const MAX_FAILURES: usize = 3;
@@ -367,6 +370,8 @@ pub struct Task {
     questions: VecDeque<Question>,
     card: Option<Card>,
     guards: HashMap<TabId, Guarded>,
+    /// New windows that were closed at the limit, and when. Others can still come from them.
+    turned_away: HashMap<TabId, Instant>,
     pub(crate) is_paused: bool,
     /// No agent does anything any more. What is left is to turn the guards off.
     is_over: bool,
@@ -429,6 +434,7 @@ impl Task {
             questions: VecDeque::new(),
             card: None,
             guards: HashMap::new(),
+            turned_away: HashMap::new(),
             is_paused: false,
             is_over: false,
             is_done: false,
@@ -693,17 +699,19 @@ impl Task {
                 }
             }
             PageNews::Opened { tab, opener } => {
-                let Some(guard) = self.guards.get(&opener) else {
-                    return;
-                };
                 if self.guards.contains_key(&tab) {
                     return;
                 }
+                if self.turned_away.contains_key(&opener) {
+                    return self.turn_away(tab, now);
+                }
+                // Otherwise it is the person's own.
+                let Some(guard) = self.guards.get(&opener) else {
+                    return;
+                };
                 let agent = guard.agent;
                 if self.guards.len() >= MAX_GUARDS {
-                    self.out.push(Output::Browse(Browse::Close(tab)));
-                    self.out.push(Output::Guard { tab, on: false });
-                    return;
+                    return self.turn_away(tab, now);
                 }
                 // The engine guards the new window itself. Until agents can work with tabs, nothing
                 // opens in it. One from a tab whose guard ends doesn't put off that end.
@@ -727,6 +735,15 @@ impl Task {
                 );
             }
         }
+    }
+
+    /// Close a new window that nobody will look after. The engine guards it like its opener.
+    fn turn_away(&mut self, tab: TabId, now: Instant) {
+        self.turned_away
+            .retain(|_, at| now.saturating_duration_since(*at) < TURNED_AWAY);
+        self.turned_away.insert(tab, now);
+        self.out.push(Output::Browse(Browse::Close(tab)));
+        self.out.push(Output::Guard { tab, on: false });
     }
 
     fn on_answer(&mut self, tab: TabId, request: RequestId, answer: PageAnswer, now: Instant) {
@@ -904,7 +921,7 @@ impl Task {
             })
             .collect();
         for agent in &self.agents {
-            record.push(format!("{}: {}", agent.name, agent.result.0));
+            record.push(format!("{}: {}", called_first(&agent.name), agent.result.0));
         }
         let is_done = self.agents.iter().all(|agent| agent.result.1);
         let state = if is_done {

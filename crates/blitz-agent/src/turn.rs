@@ -110,12 +110,9 @@ enum Kind {
 #[derive(Debug)]
 enum Phase {
     /// Until the tab can be acted in.
-    Start {
-        until: Option<Instant>,
-    },
+    Start,
     Locating {
         request: RequestId,
-        until: Instant,
     },
     /// Its question waits for the person.
     Asking {
@@ -147,6 +144,9 @@ enum Phase {
 pub(crate) struct Turn {
     pub agent: usize,
     pub tab: TabId,
+    /// When it ends if the deed at hand hasn't reached the page. Only the person's answer to a card
+    /// moves it, and a deed that is done: whatever a page does, it can't.
+    act_by: Option<Instant>,
     /// Until when the person's OK for the act counts for the form that it sends.
     pub covers_until: Option<Instant>,
     /// The person paused after its act, so nothing more is done.
@@ -185,13 +185,14 @@ impl Turn {
         Self {
             agent,
             tab,
+            act_by: None,
             covers_until: None,
             is_stopped: false,
             kind,
             at: 0,
             is_judged: false,
             done: 0,
-            phase: Phase::Start { until: None },
+            phase: Phase::Start,
             heard: Text::default(),
             notes: 0,
             has_failed: false,
@@ -235,31 +236,28 @@ impl Turn {
     /// Stand still while the person is asked about something else.
     pub fn hold(&mut self) {
         if !self.has_acted() && !matches!(self.phase, Phase::Asking { .. }) {
-            let until = match self.phase {
-                Phase::Start { until } => until,
-                Phase::Locating { until, .. } => Some(until),
-                _ => None,
-            };
-            self.phase = Phase::Start { until };
+            self.phase = Phase::Start;
         }
     }
 
-    /// Don't count time in which the page had to wait for a card that went away by itself.
-    pub fn waits_longer(&mut self, time: Duration) {
-        match &mut self.phase {
-            Phase::Start { until } => {
-                if let Some(until) = until {
-                    *until += time;
-                }
+    /// Look anew whether the page is at rest, after a card that went away by itself. The time that
+    /// it took isn't given back, or a page could go on with such cards for ever.
+    pub fn looks_anew(&mut self) {
+        if let Phase::Settling { quiet, .. } = &mut self.phase {
+            *quiet = None;
+        }
+    }
+
+    /// Whether its time is up. It isn't while the question of its own deed waits for the person.
+    fn is_late(&self, now: Instant) -> bool {
+        match self.phase {
+            Phase::Start | Phase::Locating { .. } | Phase::Pointing { .. } => {
+                self.act_by.is_some_and(|until| now >= until)
             }
-            Phase::Settling { quiet, until } => {
-                *quiet = None;
-                *until += time;
-            }
-            Phase::Locating { until, .. }
-            | Phase::Acting { until, .. }
-            | Phase::Rereading { until, .. } => *until += time,
-            Phase::Asking { .. } | Phase::Pointing { .. } => {}
+            Phase::Asking { .. } => false,
+            Phase::Acting { until, .. }
+            | Phase::Settling { until, .. }
+            | Phase::Rereading { until, .. } => now >= until,
         }
     }
 
@@ -270,30 +268,31 @@ impl Turn {
 
     /// Give the page its whole time again, after it had to wait for the person.
     pub fn starts_waiting_anew(&mut self, now: Instant) {
+        self.act_by = None;
         match &mut self.phase {
-            Phase::Start { until } => *until = None,
             Phase::Settling { quiet, until } => {
                 *quiet = None;
                 *until = now + PAGE_PATIENCE;
             }
-            Phase::Locating { until, .. }
-            | Phase::Acting { until, .. }
-            | Phase::Rereading { until, .. } => *until = now + PAGE_PATIENCE,
-            Phase::Asking { .. } | Phase::Pointing { .. } => {}
+            Phase::Acting { until, .. } | Phase::Rereading { until, .. } => {
+                *until = now + PAGE_PATIENCE;
+            }
+            Phase::Start
+            | Phase::Locating { .. }
+            | Phase::Asking { .. }
+            | Phase::Pointing { .. } => {}
         }
     }
 
     pub fn wakes_at(&self) -> Option<Instant> {
         match &self.phase {
-            Phase::Start { until } => *until,
+            Phase::Start | Phase::Locating { .. } => self.act_by,
             Phase::Asking { .. } => None,
             Phase::Pointing { at, .. } => Some(*at),
             Phase::Settling { quiet, until } => {
                 Some(quiet.map_or(*until, |quiet| *until.min(&(quiet + QUIET))))
             }
-            Phase::Locating { until, .. }
-            | Phase::Acting { until, .. }
-            | Phase::Rereading { until, .. } => Some(*until),
+            Phase::Acting { until, .. } | Phase::Rereading { until, .. } => Some(*until),
         }
     }
 
@@ -321,6 +320,18 @@ impl Turn {
 }
 
 impl Task {
+    /// End what the turn waits for, if its time is up. Before the next card shows: a page that
+    /// always has another would keep the turn from its end.
+    pub(crate) fn end_late(&mut self, now: Instant) -> bool {
+        let Some(turn) = self.turn.as_mut().filter(|turn| turn.is_late(now)) else {
+            return false;
+        };
+        if matches!(turn.phase, Phase::Pointing { .. }) {
+            turn.phase = Phase::Start;
+        }
+        self.move_turn(now)
+    }
+
     /// Take the next step of the action at hand, or begin the next action.
     pub(crate) fn move_turn(&mut self, now: Instant) -> bool {
         // While the person is asked, nobody touches the page.
@@ -335,22 +346,27 @@ impl Task {
             return self.turn.is_some();
         };
         let tab = turn.tab;
+        turn.act_by.get_or_insert(now + PAGE_PATIENCE);
+        let is_late = turn.is_late(now);
+        let can_act = self.can_act(tab);
+        let Some(turn) = &mut self.turn else {
+            return false;
+        };
         match &mut turn.phase {
-            Phase::Start { until } => {
-                let until = *until.get_or_insert(now + PAGE_PATIENCE);
-                if self.can_act(tab) {
-                    self.begin(now);
-                    return true;
-                }
-                if now >= until {
-                    let text = "Not done: for 15 seconds the tab wasn't showing, or its page wasn't \
-                                in place.";
-                    self.fail(&Text::ours(text));
-                    return true;
-                }
-                false
+            Phase::Start if is_late => {
+                let text = if can_act {
+                    "Not done: for 15 seconds the page kept asking for other things."
+                } else {
+                    "Not done: for 15 seconds the tab wasn't showing, or its page wasn't in place."
+                };
+                self.fail(&Text::ours(text));
+                true
             }
-            Phase::Locating { until, .. } if now >= *until => {
+            Phase::Start if can_act => {
+                self.begin(now);
+                true
+            }
+            Phase::Locating { .. } if is_late => {
                 self.fail(&Text::ours("Not done: the page gave no answer."));
                 true
             }
@@ -362,8 +378,7 @@ impl Task {
                 self.act_failed(&PageFailure::NotReady, now);
                 true
             }
-            Phase::Settling { quiet, until } => {
-                let is_late = now >= *until;
+            Phase::Settling { quiet, .. } => {
                 let is_settled = settles(&self.tabs, tab, quiet, now);
                 if !is_settled && !is_late {
                     return false;
@@ -413,10 +428,7 @@ impl Task {
                     return self.fail(&Text::ours("There was nothing to do."));
                 };
                 let request = new_request();
-                turn.phase = Phase::Locating {
-                    request,
-                    until: now + PAGE_PATIENCE,
-                };
+                turn.phase = Phase::Locating { request };
                 let what = PageRequest::Locate(at);
                 self.out.push(Output::Page { tab, request, what });
             }
@@ -494,7 +506,7 @@ impl Task {
         let Some(turn) = &mut self.turn else {
             return;
         };
-        let phase = std::mem::replace(&mut turn.phase, Phase::Start { until: None });
+        let phase = std::mem::replace(&mut turn.phase, Phase::Start);
         // An OK for a site is only that. The rest is judged anew.
         if let Phase::Asking {
             seen: Some(seen), ..
@@ -534,11 +546,12 @@ impl Task {
             }
             (Phase::Acting { .. }, PageAnswer::Acted) => {
                 turn.done += 1;
+                turn.act_by = None;
                 turn.covers_no_longer_than(now + COVERS);
                 let count = turn.count();
                 if turn.done < count && !turn.is_stopped {
                     turn.at += 1;
-                    turn.phase = Phase::Start { until: None };
+                    turn.phase = Phase::Start;
                     return;
                 }
                 let text = if count == 1 {
@@ -601,7 +614,7 @@ impl Task {
                 if turn.is_judged {
                     turn.at = 0;
                 }
-                turn.phase = Phase::Start { until: None };
+                turn.phase = Phase::Start;
                 return;
             }
             turn.at = 0;
@@ -631,7 +644,7 @@ impl Task {
         let Some(turn) = &mut self.turn else {
             return;
         };
-        let phase = std::mem::replace(&mut turn.phase, Phase::Start { until: None });
+        let phase = std::mem::replace(&mut turn.phase, Phase::Start);
         let tab = turn.tab;
         let Phase::Pointing { seen, .. } = phase else {
             return;

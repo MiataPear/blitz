@@ -431,8 +431,8 @@ pub(super) fn one_job(agents: Vec<Job>, request: &str) -> Job {
     Job { name, work }
 }
 
-/// What a call tries to do, which is the same in other words: the same tool on the same items, or
-/// else with the same arguments.
+/// What a call tries to do, which is the same in other words: the same tool on the same items, with
+/// the same option or key, or else with the same arguments.
 fn attempt(name: &str, tool: Option<&Tool>) -> String {
     let item = match tool {
         None => return name.to_string(),
@@ -440,11 +440,13 @@ fn attempt(name: &str, tool: Option<&Tool>) -> String {
             let items: Vec<u32> = entries.iter().map(|entry| entry.item).collect();
             return format!("{name} {items:?}");
         }
+        Some(Tool::Choose { item, option, .. }) => {
+            return format!("{name} {item} {:?}", option.trim());
+        }
+        Some(Tool::PressKey { item, key, .. }) => return format!("{name} {item} {key:?}"),
         Some(
             Tool::Click { item, .. }
             | Tool::Type { item, .. }
-            | Tool::Choose { item, .. }
-            | Tool::PressKey { item, .. }
             | Tool::Scroll {
                 item: Some(item), ..
             },
