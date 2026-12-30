@@ -34,7 +34,7 @@ fn card(title: String, detail: &[String]) -> Words {
 pub(crate) fn quoted(text: &str, most: usize) -> String {
     let text = shown(text, most).replace(
         [
-            '“', '”', '„', '‟', '"', '«', '»', '❝', '❞', '〝', '〞', '＂',
+            '“', '”', '„', '‟', '"', '«', '»', '❝', '❞', '〝', '〞', '＂', '″', 'ˮ', 'ʺ', '״', '〟',
         ],
         "'",
     );

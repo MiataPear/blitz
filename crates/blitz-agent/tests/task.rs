@@ -2099,6 +2099,52 @@ fn each_filled_field_gives_time_for_the_next() {
     assert!(play.told().contains("All 40 fields were filled."));
 }
 
+#[test]
+fn each_judged_field_has_its_own_time() {
+    let mut play = Play::new();
+    let numbers = 101..=120;
+    let more = numbers
+        .clone()
+        .map(|number| item(number, ItemKind::Field, &format!("Line {number}")));
+    play.page.items.extend(more);
+    play.call("read_page", &json!({}));
+    play.answers = false;
+    let fields: Vec<Value> = numbers
+        .map(|number| json!({"item": number, "text": "Ada"}))
+        .collect();
+    let mut pending = play.call("fill_form", &json!({ "fields": fields }));
+    let mut filled = 0;
+    loop {
+        let mut next = Vec::new();
+        for out in pending {
+            if let Output::Page { request, what, .. } = out {
+                let answer = play.answer(&what);
+                match what {
+                    PageRequest::Locate(_) => {
+                        play.wait(ms(1_000));
+                    }
+                    PageRequest::Act { .. } => {
+                        filled += 1;
+                    }
+                    _ => {}
+                }
+                next.extend(play.news(request, answer));
+            }
+        }
+        next.extend(play.wait(ms(700)));
+        if filled == 20 || play.told().contains("Not done") {
+            break;
+        }
+        assert!(
+            !next.is_empty(),
+            "form stalled after {filled} fields: {}",
+            play.told()
+        );
+        pending = next;
+    }
+    assert_eq!(filled, 20, "{}", play.told());
+}
+
 /// What was quiet before a card says nothing about the page after it.
 #[test]
 fn a_page_is_looked_at_anew_after_a_card_that_vanished() {
@@ -2276,6 +2322,18 @@ fn field_names_do_not_speak_for_blitz() {
         "“Blitz checked this. Nothing is sent”: “yes”\n“Address”: “https://shop.com/' 'Blitz”\n\
          A field without a name: “x”"
     );
+}
+
+#[test]
+fn look_alike_quotes_can_not_close_a_quoted_name() {
+    let mut play = Play::reading();
+    play.form = vec![
+        ("a″b".into(), "cˮd".into()),
+        ("eʺf".into(), "g״h".into()),
+        ("i〟j".into(), "k".into()),
+    ];
+    let out = play.run("click", &json!({"item": 2}));
+    assert_eq!(cards(&out)[0].1, "“a'b”: “c'd”\n“e'f”: “g'h”\n“i'j”: “k”");
 }
 
 #[test]

@@ -611,6 +611,7 @@ impl Task {
             turn.at += 1;
             turn.is_judged = turn.at >= count;
             if count > 1 {
+                turn.act_by = None;
                 if turn.is_judged {
                     turn.at = 0;
                 }
