@@ -356,13 +356,26 @@ impl Task {
             self.turn = self.queue.pop_front();
             return self.turn.is_some();
         };
-        let tab = turn.tab;
-        turn.act_by.get_or_insert(now + PAGE_PATIENCE);
-        let is_late = turn.is_late(now);
+        let (tab, agent) = (turn.tab, turn.agent);
+        let is_start = matches!(turn.phase, Phase::Start);
+        let waiting_for_tab = if is_start {
+            self.hidden_title(tab)
+        } else {
+            None
+        };
+        if let Some(title) = waiting_for_tab {
+            if let Some(turn) = &mut self.turn {
+                turn.act_by = None;
+            }
+            self.show_activity(agent, &format!("Waiting for you to return to {title}"));
+            return false;
+        }
         let can_act = self.can_act(tab);
         let Some(turn) = &mut self.turn else {
             return false;
         };
+        turn.act_by.get_or_insert(now + PAGE_PATIENCE);
+        let is_late = turn.is_late(now);
         match &mut turn.phase {
             Phase::Start if is_late => {
                 let text = if can_act {

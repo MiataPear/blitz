@@ -49,13 +49,14 @@ mod live {
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
     use serde_json::{Value, json};
     use servo::{
-        ClipboardDelegate, Code, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
-        EmbedderControlId, EventLoopWaker, ImeEvent, InputEvent, InputEventId, InputEventResult,
-        JSValue, JavaScriptEvaluationError, Key, KeyState, KeyboardEvent, LoadStatus, Location,
-        Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey,
-        OffscreenRenderingContext, Opts, Preferences, RenderingContext, SelectElement,
-        SelectElementOption, SelectElementOptionOrOptgroup, Servo, ServoBuilder, TraversalId,
-        WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint,
+        ClipboardDelegate, Code, CompositionState, CreateNewWebViewRequest, Cursor, DevicePoint,
+        EmbedderControl, EmbedderControlId, EventLoopWaker, ImeEvent, InputEvent, InputEventId,
+        InputEventResult, JSValue, JavaScriptEvaluationError, Key, KeyState, KeyboardEvent,
+        LoadStatus, Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
+        MouseMoveEvent, NamedKey, OffscreenRenderingContext, Opts, Preferences, RenderingContext,
+        SelectElement, SelectElementOption, SelectElementOptionOrOptgroup, Servo, ServoBuilder,
+        TraversalId, WebResourceLoad, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+        WebViewPoint,
     };
     use url::Url;
 
@@ -885,7 +886,14 @@ mod live {
         }
 
         /// Forward a DOM input event (mouse, wheel, keyboard, IME, clipboard) to the active page.
-        pub fn send_input_event(&self, event: InputEvent) {
+        ///
+        /// Takeover input (mouse press, non-modifier key press, IME text, clipboard edit) cancels
+        /// any running agent action and removes its page guard first, so the person's input is
+        /// never swallowed and the agent's pending click, key, or text cannot still fire.
+        pub fn send_input_event(&mut self, event: InputEvent) {
+            if is_person_takeover(&event) {
+                self.cancel_act_for_person();
+            }
             if let Some(webview) = self.active_webview() {
                 let listened = may_open_a_dropdown(&event);
                 if listened.is_some() {
@@ -1637,6 +1645,62 @@ mod live {
             self.shared.release_guard(act.tab, act.request);
         }
 
+        /// Cancel any running agent action and immediately remove its page guard before a
+        /// person's input event reaches Servo.
+        fn cancel_act_for_person(&mut self) {
+            self.shared.arrivals.borrow_mut().clear();
+            let active = self.active_tab;
+            if let Some(tab) = active {
+                let mut letting_go = self.shared.letting_go.borrow_mut();
+                let mut unguarded = self.shared.unguarded.borrow_mut();
+                letting_go.retain(|(_, t, r)| {
+                    if *t == tab {
+                        unguarded.push((*t, *r));
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            let Some(act) = self.act.take() else {
+                self.end_guards();
+                return;
+            };
+            let (tab, request) = (act.tab, act.request);
+            self.shared.awaited_input.set(None);
+            self.shared
+                .letting_go
+                .borrow_mut()
+                .retain(|(_, t, r)| !(*t == tab && *r == request));
+            if let Some(webview) = self.views.get(&tab) {
+                if act.holding {
+                    // Release a held button far from the target before the person's input lands.
+                    let size = self.rendering_context.size();
+                    let far = |at: f32, length: u32| {
+                        let end = length as f32 - 1.0;
+                        if at * self.scale_factor < end / 2.0 {
+                            end
+                        } else {
+                            0.0
+                        }
+                    };
+                    let point = DevicePoint::new(
+                        far(act.point.0, size.width),
+                        far(act.point.1, size.height),
+                    );
+                    let up = mouse_button(MouseButtonAction::Up, point.into());
+                    let _ = webview.notify_input_event(up);
+                }
+                // Servo runs evaluate_javascript before subsequently queued input events, so
+                // releasing here clears the agent's guard before the person's event arrives.
+                let release = page::script("release", &json!({ "act": request.0 }));
+                webview.evaluate_javascript(release, |_| {});
+            }
+            self.end_guards();
+            self.shared
+                .answer(request, PageAnswer::Failed(PageFailure::Changed));
+        }
+
         fn end_guards(&self) {
             for (tab, request) in self.shared.unguarded.take() {
                 if let Some(webview) = self.views.get(&tab) {
@@ -1915,6 +1979,34 @@ mod live {
         })
     }
 
+    /// Whether an input event represents the person taking over the page (clicking, typing,
+    /// IME text, or clipboard editing) as opposed to harmless movement, scrolling, releases,
+    /// lone modifier keys, or empty preedit cancellation.
+    fn is_person_takeover(event: &InputEvent) -> bool {
+        match event {
+            InputEvent::MouseButton(press) => press.action == MouseButtonAction::Down,
+            InputEvent::Keyboard(keyboard) => {
+                keyboard.event.state == KeyState::Down
+                    && !matches!(
+                        keyboard.event.key,
+                        Key::Named(
+                            NamedKey::Shift
+                                | NamedKey::Control
+                                | NamedKey::Alt
+                                | NamedKey::AltGraph
+                                | NamedKey::Meta
+                                | NamedKey::CapsLock
+                                | NamedKey::NumLock
+                                | NamedKey::Fn
+                        )
+                    )
+            }
+            InputEvent::Ime(ImeEvent::Commit(_)) | InputEvent::EditingAction(_) => true,
+            InputEvent::Ime(ImeEvent::Composition(comp)) => comp.state != CompositionState::End,
+            _ => false,
+        }
+    }
+
     /// Whether input from a person can be what opens a dropdown's list, and if so whether it is a
     /// key: a primary press, Space, Enter or Alt+Down.
     fn may_open_a_dropdown(event: &InputEvent) -> Option<bool> {
@@ -2185,6 +2277,73 @@ mod live {
                     answer(2, PageAnswer::Acted),
                 ]
             );
+        }
+
+        #[test]
+        fn person_takeover_classifies_input_events() {
+            use servo::{
+                ClipboardAction, CompositionEvent, MouseLeftViewportEvent, WheelDelta, WheelEvent,
+                WheelMode,
+            };
+            let pt = WebViewPoint::Page(DevicePoint::new(10.0, 10.0).to_untyped().cast_unit());
+            let down = mouse_button(MouseButtonAction::Down, pt);
+            let up = mouse_button(MouseButtonAction::Up, pt);
+            assert!(is_person_takeover(&down));
+            assert!(!is_person_takeover(&up));
+            assert!(!is_person_takeover(&InputEvent::MouseMove(
+                MouseMoveEvent::new(pt)
+            )));
+            assert!(!is_person_takeover(&InputEvent::MouseLeftViewport(
+                MouseLeftViewportEvent::default()
+            )));
+            assert!(!is_person_takeover(&InputEvent::Wheel(WheelEvent::new(
+                WheelDelta {
+                    x: 0.0,
+                    y: -10.0,
+                    z: 0.0,
+                    mode: WheelMode::DeltaPixel,
+                },
+                pt,
+                Modifiers::empty(),
+            ))));
+
+            assert!(is_person_takeover(&key_event(
+                KeyState::Down,
+                &PageKey::Enter
+            )));
+            assert!(!is_person_takeover(&key_event(
+                KeyState::Up,
+                &PageKey::Enter
+            )));
+            let shift_down = InputEvent::Keyboard(KeyboardEvent::new_without_event(
+                KeyState::Down,
+                Key::Named(NamedKey::Shift),
+                Code::ShiftLeft,
+                Location::Left,
+                Modifiers::SHIFT,
+                false,
+                false,
+            ));
+            assert!(!is_person_takeover(&shift_down));
+
+            assert!(is_person_takeover(&InputEvent::Ime(ImeEvent::Commit(
+                "hi".into()
+            ))));
+            assert!(is_person_takeover(&InputEvent::Ime(ImeEvent::Composition(
+                CompositionEvent {
+                    state: CompositionState::Update,
+                    data: "a".into(),
+                }
+            ))));
+            assert!(!is_person_takeover(&InputEvent::Ime(
+                ImeEvent::Composition(CompositionEvent {
+                    state: CompositionState::End,
+                    data: String::new(),
+                })
+            )));
+            assert!(is_person_takeover(&InputEvent::EditingAction(
+                ClipboardAction::Paste
+            )));
         }
     }
 }

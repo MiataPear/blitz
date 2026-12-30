@@ -635,6 +635,20 @@ impl Task {
         self.info(tab).is_some_and(|tab| tab.shared)
     }
 
+    /// If `tab` is shared and not currently showing, returns a safe display title for it.
+    pub(crate) fn hidden_title(&self, tab: TabId) -> Option<String> {
+        if self.active == Some(tab) {
+            return None;
+        }
+        let info = self.info(tab).filter(|one| one.shared)?;
+        let title = shown(&info.title, 60);
+        Some(if title.is_empty() {
+            "the tab".to_string()
+        } else {
+            title
+        })
+    }
+
     /// Whether an act may reach the page in a tab now.
     pub(crate) fn can_act(&self, tab: TabId) -> bool {
         self.active == Some(tab)

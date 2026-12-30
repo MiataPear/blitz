@@ -453,9 +453,9 @@ impl Backend {
 
     /// Forward an input event directly to the active Servo WebView.
     #[cfg(feature = "servo-backend")]
-    pub fn send_page_input(&self, event: InputEvent) {
-        if let Some(EngineController::Servo(ctrl)) = self.controller.as_ref() {
-            ctrl.engine().send_input_event(event);
+    pub fn send_page_input(&mut self, event: InputEvent) {
+        if let Some(EngineController::Servo(ctrl)) = self.controller.as_mut() {
+            ctrl.engine_mut().send_input_event(event);
         }
     }
 

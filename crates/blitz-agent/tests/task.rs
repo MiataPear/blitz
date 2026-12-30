@@ -4208,3 +4208,349 @@ fn any_order_of_replies_keeps_one_action_at_a_time() {
     }
     assert!(total_acts > 500, "only {total_acts} acts ran");
 }
+
+// --- Task 13: you take over --------------------------------------------------------------------
+
+#[test]
+fn your_click_beats_an_agents() {
+    let mut play = Play::reading();
+    play.call("click", &json!({"item": 1}));
+    // Cursor is traveling (600 ms); take over right before it arrives.
+    assert_eq!(acts(&play.wait(ms(599))), 0);
+    let out = play.put(Input::PersonActed(TAB));
+    assert!(paused(&out));
+    assert_eq!(acts(&play.wait(ms(10_000))), 0);
+    // Even after resuming, the dropped action never runs.
+    assert_eq!(acts(&play.put(Input::Resume)), 0);
+    assert_eq!(acts(&play.wait(ms(10_000))), 0);
+    assert!(play.told().contains("took over"), "{}", play.told());
+}
+
+#[test]
+fn your_own_submission_is_not_held() {
+    // Active guard from a completed act: Guard { on: false } emitted in the same step.
+    let mut play = Play::reading();
+    play.run("click", &json!({"item": 1}));
+    assert!(play.task.guards(TAB));
+    let out = play.put(Input::PersonActed(TAB));
+    assert!(out.contains(&Output::Guard {
+        tab: TAB,
+        on: false,
+    }));
+    assert!(!play.task.guards(TAB));
+    assert!(paused(&out));
+
+    // Active guard with an act in flight and a held load waiting: all cleared in the same step.
+    let mut play = Play::reading();
+    play.call("click", &json!({"item": 1}));
+    play.answers = false;
+    assert_eq!(acts(&play.wait(ms(600))), 1);
+    play.held(1, form("https://shop.com/order"));
+    let out = play.put(Input::PersonActed(TAB));
+    assert_eq!(held_answers(&out), [(1, false)]);
+    assert!(out.contains(&Output::Guard {
+        tab: TAB,
+        on: false,
+    }));
+    assert!(!play.task.guards(TAB));
+    assert!(paused(&out));
+}
+
+#[test]
+fn pausing_stops_before_the_next_action() {
+    let now = Instant::now();
+    let (mut task, _) = Task::start(two_agents(), now);
+    let read_answer = |req| {
+        Input::Page(PageNews::Answer {
+            tab: TAB,
+            request: req,
+            answer: PageAnswer::Read(shop()),
+        })
+    };
+    let locate_answer = |req| {
+        Input::Page(PageNews::Answer {
+            tab: TAB,
+            request: req,
+            answer: PageAnswer::Located {
+                seen: Seen {
+                    item: shop().items[0].clone(),
+                    form: Vec::new(),
+                },
+                rect: PageRect {
+                    x: 1.0,
+                    y: 2.0,
+                    w: 3.0,
+                    h: 4.0,
+                },
+            },
+        })
+    };
+    // Both agents read the page.
+    for agent in 0..2 {
+        let out = task.handle(
+            Input::Replied {
+                agent,
+                text: String::new(),
+                calls: vec![Call {
+                    id: format!("r{agent}"),
+                    name: "read_page".into(),
+                    arguments: "{}".into(),
+                }],
+            },
+            now,
+        );
+        let req = out
+            .iter()
+            .find_map(|o| match o {
+                Output::Page { request, .. } => Some(*request),
+                _ => None,
+            })
+            .expect("read request");
+        task.handle(read_answer(req), now);
+    }
+    // Both agents queue a click; agent 0 starts pointing, agent 1 waits in the queue.
+    let mut loc_req = None;
+    for agent in 0..2 {
+        let out = task.handle(
+            Input::Replied {
+                agent,
+                text: String::new(),
+                calls: vec![Call {
+                    id: format!("c{agent}"),
+                    name: "click".into(),
+                    arguments: r#"{"item":1}"#.into(),
+                }],
+            },
+            now,
+        );
+        if let Some(req) = out.iter().find_map(|o| match o {
+            Output::Page {
+                request,
+                what: PageRequest::Locate(_),
+                ..
+            } => Some(*request),
+            _ => None,
+        }) {
+            loc_req = Some(req);
+        }
+    }
+    let out = task.handle(locate_answer(loc_req.expect("locate request")), now);
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Show(Shown::Point { agent: 0, .. })))
+    );
+
+    // Pause before either action reaches the page.
+    let paused_out = task.handle(Input::Pause, now + ms(200));
+    assert!(paused(&paused_out));
+    assert_eq!(acts(&paused_out), 0);
+
+    // Waiting produces zero acts for either agent.
+    let after = task.handle(Input::Tick, now + ms(10_000));
+    assert_eq!(acts(&after), 0);
+}
+
+#[test]
+fn resuming_reads_again_first() {
+    let mut play = Play::reading();
+    // Queue two calls: click(1) then scroll(1). Pause before click lands.
+    play.reply(&[("click", r#"{"item":1}"#), ("scroll", r#"{"down":1}"#)]);
+    play.wait(ms(200));
+    play.put(Input::Pause);
+    let out = play.put(Input::Resume);
+    // Both queued actions are dropped; the agent is asked again and told to read first.
+    assert_eq!(acts(&out), 0);
+    assert!(asks(&out) >= 1);
+    let all = serde_json::to_string(&play.messages()).expect("json");
+    assert!(
+        all.contains("Read the page again"),
+        "expected resume notice to read again: {all}"
+    );
+    // Trying to act before reading again is refused.
+    assert_eq!(acts(&play.run("click", &json!({"item": 1}))), 0);
+    // Reading first restores acting.
+    play.call("read_page", &json!({}));
+    assert_eq!(acts(&play.run("click", &json!({"item": 1}))), 1);
+}
+
+#[test]
+fn actions_wait_for_their_tab_but_reading_does_not() {
+    let now = Instant::now();
+    let tabs = vec![tab(1, "https://shop.com/a"), tab(2, "https://shop.com/b")];
+    let mut setup = two_agents();
+    setup.tabs = tabs.clone();
+    let (mut task, _) = Task::start(setup, now);
+    let call_tool = |task: &mut Task, agent, id: &str, name: &str, args: &str, at| {
+        task.handle(
+            Input::Replied {
+                agent,
+                text: String::new(),
+                calls: vec![Call {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: args.into(),
+                }],
+            },
+            at,
+        )
+    };
+    let page_req = |out: &[Output]| {
+        out.iter()
+            .find_map(|o| match o {
+                Output::Page { request, .. } => Some(*request),
+                _ => None,
+            })
+            .expect("page request")
+    };
+    let read_ans = |request| {
+        Input::Page(PageNews::Answer {
+            tab: TAB,
+            request,
+            answer: PageAnswer::Read(shop()),
+        })
+    };
+
+    // Both agents read tab 1 while it is active.
+    let r0 = page_req(&call_tool(&mut task, 0, "r0", "read_page", "{}", now));
+    let r1 = page_req(&call_tool(&mut task, 1, "r1", "read_page", "{}", now));
+    task.handle(read_ans(r0), now);
+    task.handle(read_ans(r1), now);
+
+    // Person switches to tab 2.
+    let switch = |task: &mut Task, active, at| {
+        task.handle(
+            Input::Tabs {
+                tabs: tabs.clone(),
+                active: Some(active),
+            },
+            at,
+        )
+    };
+    let mut out = switch(&mut task, TabId(2), now);
+
+    // Agent 0 tries to click on tab 1 -> waits with "Waiting for you to return to Shop".
+    out.extend(call_tool(&mut task, 0, "c0", "click", r#"{"item":1}"#, now));
+    assert_eq!(acts(&out), 0);
+    assert!(
+        activities_of(&out, 0).contains(&"Waiting for you to return to Shop".to_string()),
+        "expected waiting-to-return activity, got: {:?}",
+        activities_of(&out, 0)
+    );
+
+    // Meanwhile agent 1 can still read tab 1 even while agent 0's action waits.
+    let r1_again = page_req(&call_tool(&mut task, 1, "r1-again", "read_page", "{}", now));
+    task.handle(read_ans(r1_again), now);
+
+    // Even past 15 seconds while the person stays on tab 2, the action still waits (never fails).
+    let later = now + ms(30_000);
+    let tick_out = task.handle(Input::Tick, later);
+    assert_eq!(acts(&tick_out), 0);
+    assert_eq!(
+        asks(&tick_out),
+        0,
+        "action must not time out while tab is hidden"
+    );
+
+    // Switching back to tab 1 lets the action proceed.
+    let loc_req = page_req(&switch(&mut task, TAB, later));
+    let seen = Seen {
+        item: shop().items[0].clone(),
+        form: Vec::new(),
+    };
+    let rect = PageRect {
+        x: 1.0,
+        y: 2.0,
+        w: 3.0,
+        h: 4.0,
+    };
+    task.handle(
+        Input::Page(PageNews::Answer {
+            tab: TAB,
+            request: loc_req,
+            answer: PageAnswer::Located { seen, rect },
+        }),
+        later,
+    );
+    let acted = task.handle(Input::Tick, later + ms(600));
+    assert_eq!(acts(&acted), 1);
+}
+
+#[test]
+fn a_message_reaches_every_agent_once() {
+    let now = Instant::now();
+    let (mut task, _) = Task::start(three_agents(), now);
+    // Pause first: steering must not resume.
+    task.handle(Input::Pause, now);
+    assert!(
+        task.handle(Input::Steer("Only blue".into()), now)
+            .is_empty()
+    );
+
+    // First reply per agent does not trigger Ask yet (paused); resume does.
+    for agent in 0..3 {
+        task.handle(
+            Input::Replied {
+                agent,
+                text: String::new(),
+                calls: vec![Call {
+                    id: format!("lt-{agent}"),
+                    name: "list_tabs".into(),
+                    arguments: "{}".into(),
+                }],
+            },
+            now,
+        );
+    }
+    let out = task.handle(Input::Resume, now);
+    let first_asks: Vec<(usize, Vec<Value>)> = out
+        .iter()
+        .filter_map(|o| match o {
+            Output::Ask {
+                agent, messages, ..
+            } => Some((*agent, messages.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(first_asks.len(), 3);
+    for (agent, msgs) in first_asks {
+        let count = msgs
+            .iter()
+            .filter(|m| m.to_string().contains("Only blue"))
+            .count();
+        assert_eq!(count, 1, "agent {agent} should get steer once: {msgs:?}");
+    }
+    // On the next reply, the steer message stays once (not duplicated).
+    for agent in 0..3 {
+        let out = task.handle(
+            Input::Replied {
+                agent,
+                text: String::new(),
+                calls: vec![Call {
+                    id: format!("lt2-{agent}"),
+                    name: "list_tabs".into(),
+                    arguments: "{}".into(),
+                }],
+            },
+            now,
+        );
+        let msgs = out
+            .iter()
+            .find_map(|o| match o {
+                Output::Ask {
+                    agent: who,
+                    messages,
+                    ..
+                } if *who == agent => Some(messages),
+                _ => None,
+            })
+            .expect("second ask");
+        let count = msgs
+            .iter()
+            .filter(|m| m.to_string().contains("Only blue"))
+            .count();
+        assert_eq!(
+            count, 1,
+            "agent {agent} should still have steer exactly once: {msgs:?}"
+        );
+    }
+}

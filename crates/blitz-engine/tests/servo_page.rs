@@ -19,8 +19,8 @@ use blitz_core::page::{
 };
 use blitz_engine::servo::{
     Code, DevicePoint, EventLoopWaker, ImeEvent, InputEvent, Key, KeyState, KeyboardEvent,
-    Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, NamedKey,
-    RenderingContext, SoftwareRenderingContext,
+    Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
+    NamedKey, RenderingContext, SoftwareRenderingContext, WheelDelta, WheelEvent, WheelMode,
 };
 use blitz_engine::{
     EngineConfig, EngineEvent, IsolationMode, ServoEngine, ViewportRect, WebEngine, dpi,
@@ -504,6 +504,8 @@ fn pages_in_servo() {
     leaving_a_page_answers_its_pop_up(&mut browser);
     a_pestering_page_can_be_left(&mut browser);
     a_waiting_pop_up_holds_up_nothing_else(&mut browser);
+    your_click_cancels_a_running_agent_act(&mut browser);
+    mouse_move_and_wheel_do_not_cancel_a_running_agent_act(&mut browser);
     closing_the_browser_refuses_what_is_held(browser);
 }
 
@@ -2596,4 +2598,123 @@ fn closing_the_browser_refuses_what_is_held(mut browser: Browser) {
     thread::sleep(QUIET);
     let log = log.lock().expect("the log");
     assert!(!log.iter().any(|entry| entry.contains("/sent")), "{log:?}");
+}
+
+/// A person's click via `send_input_event` cancels a running agent `Act`, clears its guard so
+/// the person's click lands on the page instead of being swallowed, and prevents an in-flight
+/// agent form submission from firing.
+fn your_click_cancels_a_running_agent_act(browser: &mut Browser) {
+    let click_rect = |browser: &mut Browser, rect: PageRect| {
+        let point = DevicePoint::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).into();
+        for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+            browser
+                .engine
+                .send_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
+                    action,
+                    MouseButton::Primary,
+                    point,
+                )));
+        }
+    };
+
+    // Part A: clicking while an agent click on a form's Send button is in flight cancels the
+    // agent's action and sends no form submission to the server.
+    for spins in 0..=2 {
+        browser.open("form.html");
+        browser.log.lock().expect("log").clear();
+        let send_seen = browser.see("Send");
+        let name_at = named(&browser.read(0).items, "Name").at;
+        let name_rect = browser.locate(name_at).1;
+        let req = browser.send(PageRequest::Act {
+            seen: send_seen,
+            action: PageAction::Click,
+        });
+        for _ in 0..spins {
+            let _ = browser.spin();
+        }
+        click_rect(browser, name_rect);
+        let answer = browser.answer_to(req);
+        assert_eq!(
+            answer,
+            failed(PageFailure::Changed),
+            "spins={spins}: expected Changed when person clicked during agent act"
+        );
+        browser.stay_quiet();
+        assert!(
+            browser.asked("/sent").is_empty(),
+            "spins={spins}: agent form submission leaked out: {:?}",
+            browser.asked("/sent")
+        );
+    }
+
+    // Part B: clicking "Count" while an agent click on "Save" is in flight at various steps
+    // (including while the JS guard is active) cancels the agent's act, does NOT increment
+    // "Bought", and the person's click on "Count" lands cleanly every time.
+    for spins in 0..=3 {
+        browser.open("tricky.html");
+        let save_seen = browser.see("Save");
+        let count_at = named(&browser.read(0).items, "Count").at;
+        let count_rect = browser.locate(count_at).1;
+        let req = browser.send(PageRequest::Act {
+            seen: save_seen,
+            action: PageAction::Click,
+        });
+        let mut already_done = false;
+        for _ in 0..spins {
+            let events = browser.spin();
+            if events.iter().any(|e| {
+                matches!(
+                    e,
+                    EngineEvent::Page(PageNews::Answer { request, .. }) if *request == req
+                )
+            }) {
+                already_done = true;
+                break;
+            }
+        }
+        if already_done {
+            continue;
+        }
+        click_rect(browser, count_rect);
+        let answer = browser.answer_to(req);
+        assert_eq!(
+            answer,
+            failed(PageFailure::Changed),
+            "spins={spins}: agent click must be cancelled by person's click"
+        );
+        browser.wait_to_read("Counted 1, pressed 1");
+        let text = browser.read(0).text;
+        assert!(
+            text.contains("Bought 0"),
+            "spins={spins}: agent click on Save leaked out: {text}"
+        );
+    }
+}
+
+/// Moving the mouse or scrolling the wheel must NOT cancel a running agent `Act`.
+fn mouse_move_and_wheel_do_not_cancel_a_running_agent_act(browser: &mut Browser) {
+    browser.open("tricky.html");
+    let count_seen = browser.see("Count");
+    let req = browser.send(PageRequest::Act {
+        seen: count_seen,
+        action: PageAction::Click,
+    });
+    let pt = DevicePoint::new(10.0, 10.0).into();
+    browser
+        .engine
+        .send_input_event(InputEvent::MouseMove(MouseMoveEvent::new(pt)));
+    browser
+        .engine
+        .send_input_event(InputEvent::Wheel(WheelEvent::new(
+            WheelDelta {
+                x: 0.0,
+                y: -10.0,
+                z: 0.0,
+                mode: WheelMode::DeltaPixel,
+            },
+            pt,
+            Modifiers::empty(),
+        )));
+    assert_eq!(browser.answer_to(req), PageAnswer::Acted);
+    browser.wait_to_read("Counted 1, pressed 1");
 }
