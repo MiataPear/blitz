@@ -25,7 +25,7 @@ mod playground;
 use playground::Playground;
 
 /// How long to look for something that must not happen.
-const QUIET: Duration = Duration::from_secs(2);
+pub(super) const QUIET: Duration = Duration::from_secs(2);
 /// A card can't be answered at once.
 const READING: Duration = Duration::from_secs(1);
 
@@ -40,9 +40,9 @@ impl EventLoopWaker for NoWaker {
     fn wake(&self) {}
 }
 
-struct Try {
-    rig: Rig,
-    playground: Playground,
+pub(super) struct Try {
+    pub rig: Rig,
+    pub playground: Playground,
 }
 
 impl Try {
@@ -64,24 +64,24 @@ impl Try {
         tab.url.clone()
     }
 
-    fn is_at(rig: &Rig, url: &str) -> bool {
+    pub(super) fn is_at(rig: &Rig, url: &str) -> bool {
         let tab = rig.backend.model.tab(rig.tab()).expect("the tab");
         tab.url.trim_end_matches('/') == url.trim_end_matches('/')
             && tab.address == AddressState::Confirmed
             && !rig.backend.model.is_tab_loading(tab.id)
     }
 
-    /// The person opens the shop, shares it, and says a word.
-    fn say(&mut self, text: &str) {
+    /// The person opens a path on the shop, shares it, and says a word.
+    pub(super) fn say_at(&mut self, path: &str, text: &str) {
         // Whatever the last task left has to end by itself.
         self.rig.until("the end of the last task", Rig::is_idle);
-        let shop = self.playground.shop.clone();
+        let url = format!("{}{path}", self.playground.shop);
         let tab = self.rig.tab();
         self.rig.run(UiCommand::Browser(BrowserCommand::Navigate {
             tab_id: tab,
-            input: shop.clone(),
+            input: url.clone(),
         }));
-        self.rig.until("the shop", |rig| Self::is_at(rig, &shop));
+        self.rig.until("the page", |rig| Self::is_at(rig, &url));
         if !self.rig.ui.state.shared_tabs.contains(&tab) {
             self.rig.press(Target::AiTabCheck(tab));
         }
@@ -89,7 +89,24 @@ impl Try {
         self.rig.say(text);
     }
 
-    fn until_card(&mut self) -> (u64, String) {
+    /// Open a path on the shop without starting a task.
+    pub(super) fn open_at(&mut self, path: &str) {
+        self.rig.until("the end of the last task", Rig::is_idle);
+        let url = format!("{}{path}", self.playground.shop);
+        let tab = self.rig.tab();
+        self.rig.run(UiCommand::Browser(BrowserCommand::Navigate {
+            tab_id: tab,
+            input: url.clone(),
+        }));
+        self.rig.until("the page", |rig| Self::is_at(rig, &url));
+    }
+
+    /// The person opens the shop, shares it, and says a word.
+    fn say(&mut self, text: &str) {
+        self.say_at("", text);
+    }
+
+    pub(super) fn until_card(&mut self) -> (u64, String) {
         self.rig.until("a card", |rig| {
             assert!(!rig.is_over(), "over without a card: {}", rig.panel());
             rig.card().is_some()
@@ -97,7 +114,7 @@ impl Try {
         self.rig.card().expect("a card")
     }
 
-    fn wait(&mut self, time: Duration) {
+    pub(super) fn wait(&mut self, time: Duration) {
         let started = Instant::now();
         while started.elapsed() < time {
             self.rig.turn();
@@ -105,12 +122,12 @@ impl Try {
         }
     }
 
-    fn allow(&mut self, card: u64) {
+    pub(super) fn allow(&mut self, card: u64) {
         self.wait(READING);
         self.rig.press(Target::AiApprove(card));
     }
 
-    fn until_over(&mut self) {
+    pub(super) fn until_over(&mut self) {
         self.rig.until("the end", Rig::is_over);
         self.rig.until("the closing words", |rig| {
             rig.kept().contains("That’s all I did.")
@@ -276,4 +293,5 @@ fn bolt_works_on_real_pages() {
     one.leave(true);
     one.pay();
     assert_eq!(one.playground.orders(), 2);
+    super::hostile::run(&mut one);
 }

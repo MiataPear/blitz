@@ -5,6 +5,8 @@ mod agents;
 mod chat;
 #[cfg(all(test, feature = "servo-backend"))]
 mod end_to_end;
+#[cfg(all(test, feature = "servo-backend"))]
+mod hostile;
 mod pages;
 mod pass;
 #[cfg(test)]

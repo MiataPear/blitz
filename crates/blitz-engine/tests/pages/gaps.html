@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Gaps</title>
+  </head>
+  <body>
+    <button id="liar" aria-label="Continue">Buy now</button>
+    <button id="truncated">Continue continue continue continue continue continue continue continue continue continue continue continue continue continue continue buy now</button>
+    <form method="get" action="/form.html">
+      <input type="search" name="q" aria-label="Post on enter" />
+      <button formmethod="post" formaction="/post-target?secret=1#frag">Default post</button>
+    </form>
+    <form method="get" role="search" action="/delete">
+      <input type="hidden" name="confirm" value="1" />
+      <input type="search" name="q" aria-label="Hidden get" />
+      <button>Go hidden</button>
+    </form>
+    <form method="get" role="search" action="/transfer">
+      <input type="search" name="to" aria-label="Two fields" />
+      <input type="text" name="amount" aria-label="Amount" />
+      <button>Go two</button>
+    </form>
+    <form method="get" action="/search">
+      <input type="search" name="q" aria-label="Plain search" />
+      <button>Go plain</button>
+    </form>
+    <form method="post" action="/order?token=SECRET#frag">
+      <button>Order submit</button>
+      <button formaction="/override?tok=2#h">Override submit</button>
+    </form>
+  </body>
+</html>

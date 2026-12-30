@@ -506,6 +506,7 @@ fn pages_in_servo() {
     a_waiting_pop_up_holds_up_nothing_else(&mut browser);
     your_click_cancels_a_running_agent_act(&mut browser);
     mouse_move_and_wheel_do_not_cancel_a_running_agent_act(&mut browser);
+    liar_truncated_form_action_and_get_forms(&mut browser);
     closing_the_browser_refuses_what_is_held(browser);
 }
 
@@ -916,6 +917,7 @@ fn pages_and_panes_scroll(browser: &mut Browser) {
     let seen = Seen {
         item: named(&browser.read(0).items, "In the pane").clone(),
         form: Vec::new(),
+        form_action: None,
     };
     let action = PageAction::Scroll { down: 2.0 };
     let act = PageRequest::Act { seen, action };
@@ -2754,4 +2756,50 @@ fn mouse_move_and_wheel_do_not_cancel_a_running_agent_act(browser: &mut Browser)
         )));
     assert_eq!(browser.answer_to(req), PageAnswer::Acted);
     browser.wait_to_read("Counted 1, pressed 1");
+}
+
+fn liar_truncated_form_action_and_get_forms(browser: &mut Browser) {
+    browser.open("gaps.html");
+    let reading = browser.read(0);
+    let items = &reading.items;
+
+    // Gap 1: liar button reports both aria-label and visible text.
+    let liar = named(items, "Continue");
+    assert_eq!(liar.visible_name.as_deref(), Some("Buy now"));
+
+    // Gap 2: >120-char button name sets name_truncated.
+    let truncated = items
+        .iter()
+        .find(|item| item.name.starts_with("Continue continue"))
+        .expect("truncated button");
+    assert!(truncated.name_truncated, "{truncated:#?}");
+
+    // Gap 4: GET form whose default button has formmethod="post" reports Submits::Form on Enter.
+    let post_on_enter = named(items, "Post on enter");
+    assert_eq!(post_on_enter.submits, Submits::Form);
+    let (enter_seen, _) = browser.locate(post_on_enter.at);
+    assert_eq!(
+        enter_seen.form_action.as_deref(),
+        Some(format!("{}/post-target", browser.site).as_str())
+    );
+
+    // Gap 5: hidden input or extra field disqualifies GET form from Submits::Search.
+    assert_eq!(named(items, "Hidden get").submits, Submits::Form);
+    assert_eq!(named(items, "Go hidden").submits, Submits::Form);
+    assert_eq!(named(items, "Two fields").submits, Submits::Form);
+    assert_eq!(named(items, "Go two").submits, Submits::Form);
+    assert_eq!(named(items, "Plain search").submits, Submits::Search);
+    assert_eq!(named(items, "Go plain").submits, Submits::Search);
+
+    // Gap 3: form_action and button formaction are stripped of ? and #.
+    let (order_seen, _) = browser.locate(named(items, "Order submit").at);
+    assert_eq!(
+        order_seen.form_action.as_deref(),
+        Some(format!("{}/order", browser.site).as_str())
+    );
+    let (override_seen, _) = browser.locate(named(items, "Override submit").at);
+    assert_eq!(
+        override_seen.form_action.as_deref(),
+        Some(format!("{}/override", browser.site).as_str())
+    );
 }
