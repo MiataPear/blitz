@@ -544,6 +544,11 @@ impl<E: WebEngine> BrowserController<E> {
         None
     }
 
+    /// These tabs don't go to sleep while they are in the list. Each call replaces the one before.
+    pub fn keep_awake(&mut self, tabs: Vec<TabId>) {
+        self.tabs.keep_awake(tabs);
+    }
+
     /// Reclaim idle memory across SQLite, hibernated tab metadata, and engine DNS/caches.
     pub fn reclaim_memory(&mut self) {
         self.tabs.shrink_hibernated_memory();

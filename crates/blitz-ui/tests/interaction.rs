@@ -4494,3 +4494,76 @@ fn page_pause_is_discoverable_by_position_in_access_tree() {
         }
     }
 }
+
+// --- Bolt: opening it by keyboard ---------------------------------------------------------------
+
+impl Harness {
+    /// Press Ctrl+I the way the app does, which asks the browser's shortcuts first if the page has
+    /// the keyboard.
+    fn ctrl_i(&mut self) -> Vec<UiCommand> {
+        let key = Key::Char('i');
+        if !self.ui.leaves_keyboard_to_page() {
+            return self.key(key, CTRL);
+        }
+        let commands = self
+            .ui
+            .browser_shortcut(key, CTRL, &self.model, self.now)
+            .expect("a shortcut");
+        self.layout();
+        commands
+    }
+}
+
+#[test]
+fn ctrl_i_takes_the_keyboard_into_the_panel_and_then_closes_it() {
+    let mut app = with_pages();
+    app.ui.set_ai_open(false, app.now);
+    app.layout();
+    assert!(app.ui.leaves_keyboard_to_page());
+    app.ctrl_i();
+    assert!(app.ui.state.ai_open);
+    assert_eq!(app.ui.focused(), Some(Target::Prompt));
+    app.typing("Hello");
+    assert_eq!(app.ui.state.prompt.text(), "Hello");
+
+    app.ctrl_i();
+    assert!(!app.ui.state.ai_open);
+    assert!(app.ui.leaves_keyboard_to_page());
+
+    // Opened with the mouse, the keyboard stays where it was. The keys then go in, and close it
+    // from anywhere in there.
+    app.click(Target::Ai);
+    assert!(app.ui.leaves_keyboard_to_page());
+    app.ctrl_i();
+    assert!(app.ui.state.ai_open);
+    assert_eq!(app.ui.focused(), Some(Target::Prompt));
+    app.focus(Target::CloseAi);
+    app.ctrl_i();
+    assert!(!app.ui.state.ai_open);
+}
+
+#[test]
+fn ctrl_i_goes_to_the_address_while_no_model_is_connected() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    app.ctrl_i();
+    assert_eq!(app.ui.focused(), Some(Target::ConnectAddress));
+    // Nothing can be typed while it is being checked.
+    app.ui.state.connect.status = ConnectStatus::Checking;
+    app.key(Key::Char('l'), CTRL);
+    app.ctrl_i();
+    assert!(app.ui.state.ai_open);
+    assert_eq!(app.ui.focused(), Some(Target::ConnectCancel));
+}
+
+#[test]
+fn ctrl_i_never_goes_to_an_answer() {
+    let mut app = real_task();
+    app.key(Key::Escape, PLAIN);
+    app.event(card(4, "Let it click “A”?", ""));
+    assert!(app.ui.leaves_keyboard_to_page());
+    app.ctrl_i();
+    assert!(app.asks());
+    assert_eq!(app.ui.focused(), Some(Target::Prompt));
+    assert_eq!(app.press(Key::Enter, false), nothing());
+    assert!(app.asks());
+}

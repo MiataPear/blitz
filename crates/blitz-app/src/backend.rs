@@ -440,6 +440,16 @@ impl Backend {
         }
     }
 
+    /// These tabs don't go to sleep while they are in the list. Each call replaces the one before.
+    pub fn keep_awake(&mut self, tabs: Vec<TabId>) {
+        match self.controller.as_mut() {
+            Some(EngineController::Mock(ctrl)) => ctrl.keep_awake(tabs),
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.keep_awake(tabs),
+            None => {}
+        }
+    }
+
     /// Notify the active Servo WebView whether page content has keyboard focus.
     #[allow(clippy::unused_self)] // No-op when `servo-backend` is disabled.
     pub fn set_page_focused(&self, focused: bool) {

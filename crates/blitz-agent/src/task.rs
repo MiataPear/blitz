@@ -397,6 +397,8 @@ pub struct Task {
     /// Tabs opened by an agent (via `open_tab` or a page opened from a guarded click).
     /// These are the only tabs agents may close.
     pub(crate) owned_tabs: HashSet<TabId>,
+    /// Every tab that agents have been in.
+    used: HashSet<TabId>,
     /// Set while waiting for `Input::Tabs` to report the new tab created by `Browse::NewTab`.
     pub(crate) opening_tab: Option<(usize, HashSet<TabId>)>,
     /// A tab was closed, and `Input::Tabs` hasn't told of it yet. Nothing else is done to tabs until
@@ -478,6 +480,7 @@ impl Task {
             guards: HashMap::new(),
             turned_away: HashMap::new(),
             owned_tabs: HashSet::new(),
+            used: HashSet::new(),
             opening_tab: None,
             is_closing: false,
             switching_to: None,
@@ -622,6 +625,17 @@ impl Task {
         self.guards.contains_key(&tab)
     }
 
+    /// The tabs that agents have worked in and still can. What they did there would be lost if one
+    /// went to sleep.
+    #[must_use]
+    pub fn used_tabs(&self) -> Vec<TabId> {
+        if self.is_over {
+            return Vec::new();
+        }
+        let used = self.used.iter().copied();
+        used.filter(|tab| self.is_shared(*tab)).collect()
+    }
+
     /// Whether an agent of this task opened `tab` (directly or via a guarded click).
     #[must_use]
     pub fn owns(&self, tab: TabId) -> bool {
@@ -638,6 +652,7 @@ impl Task {
     /// Do all that can be done now.
     fn go_on(&mut self, now: Instant) {
         loop {
+            self.used.extend(self.agents.iter().map(|agent| agent.tab));
             let mut moved = false;
             if !self.is_over {
                 moved |= self.show_next(now);

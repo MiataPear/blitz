@@ -1423,7 +1423,7 @@ impl Ui {
                     Some(Vec::new())
                 }
                 ('d', false) => Some(self.activate(Target::Star, model, now)),
-                ('i', false) => Some(self.activate(Target::Ai, model, now)),
+                ('i', false) => Some(self.panel_by_key(model, now)),
                 ('j', false) => {
                     self.popover_trigger = Some(Target::Downloads);
                     self.open_popover(PopoverKind::Downloads, now);
@@ -1451,6 +1451,33 @@ impl Ui {
             },
             _ => None,
         }
+    }
+
+    /// Take the keyboard into Bolt's panel, which opens if need be. If it is in there already, close
+    /// the panel.
+    fn panel_by_key(&mut self, model: &UiModel, now: Instant) -> Vec<UiCommand> {
+        if self.state.ai_open && self.focus.is_some_and(Target::is_in_panel) {
+            self.blur();
+            return self.set_ai_open(false, now);
+        }
+        self.close_popover(now);
+        let commands = if self.state.ai_open {
+            Vec::new()
+        } else {
+            self.set_ai_open(true, now)
+        };
+        // Never an answer to the agents, as nobody has read the question yet.
+        let first = if self.state.connect.is_checking() {
+            Target::ConnectCancel
+        } else if self.state.connect.is_shown(model) {
+            Target::ConnectAddress
+        } else if self.state.voice.is_some() {
+            Target::AiPanel
+        } else {
+            Target::Prompt
+        };
+        self.focus_on(first, true, model, now);
+        commands
     }
 
     fn edit(

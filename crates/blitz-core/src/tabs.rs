@@ -167,6 +167,8 @@ pub struct TabManager {
     next_id: u64,
     tabs: Vec<Tab>,
     active_tab: Option<TabId>,
+    /// See [`Self::keep_awake`].
+    in_use: Vec<TabId>,
 }
 
 impl TabManager {
@@ -178,7 +180,14 @@ impl TabManager {
             next_id: 1,
             tabs: Vec::new(),
             active_tab: None,
+            in_use: Vec::new(),
         }
+    }
+
+    /// These tabs never go to sleep by themselves, even if there are more than `max_live_tabs`. Each
+    /// call replaces the list of the one before.
+    pub fn keep_awake(&mut self, tabs: Vec<TabId>) {
+        self.in_use = tabs;
     }
 
     /// Slice of all open tabs in tab-strip order.
@@ -551,6 +560,7 @@ impl TabManager {
         for tab in &mut self.tabs {
             if tab.state == TabState::Background
                 && !tab.pinned
+                && !self.in_use.contains(&tab.id)
                 && now_secs.saturating_sub(tab.last_active_secs) >= self.policy.hibernate_after_secs
             {
                 tab.sleep();
@@ -586,7 +596,9 @@ impl TabManager {
                 .tabs
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| t.state == TabState::Background && !t.pinned)
+                .filter(|(_, t)| {
+                    t.state == TabState::Background && !t.pinned && !self.in_use.contains(&t.id)
+                })
                 .min_by_key(|(_, t)| t.last_active_secs)
                 .map(|(idx, _)| idx);
 
@@ -647,6 +659,26 @@ mod tests {
 
         let swept = mgr.hibernate_idle_tabs(500);
         assert!(!swept.contains(&t2));
+    }
+
+    #[test]
+    fn tabs_in_use_stay_awake_until_they_are_let_go() {
+        let mut mgr = TabManager::new(test_policy());
+        let (t1, _) = mgr.open_tab("https://a.example/", "A", true, 0);
+        let (t2, _) = mgr.open_tab("https://b.example/", "B", true, 10);
+        mgr.keep_awake(vec![t1]);
+        // Another goes, though it was used later.
+        let (t3, evicted) = mgr.open_tab("https://c.example/", "C", true, 20);
+        assert_eq!(evicted, vec![t2]);
+        assert_eq!(mgr.hibernate_idle_tabs(500), vec![]);
+        mgr.keep_awake(vec![t1, t3]);
+        // More than the limit, if all of them are in use.
+        let (_, evicted) = mgr.open_tab("https://d.example/", "D", true, 510);
+        assert_eq!(evicted, vec![]);
+        assert_eq!(mgr.live_tab_count(), 3);
+
+        mgr.keep_awake(Vec::new());
+        assert_eq!(mgr.hibernate_idle_tabs(1_000), vec![t1, t3]);
     }
 
     #[test]

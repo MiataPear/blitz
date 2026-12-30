@@ -316,8 +316,10 @@ impl Bolt<'_> {
                 }
             }
         }
-        // Without a task of the runner's, a card is the demo's.
         let current = self.runner.current.and_then(|id| self.runner.task(id));
+        let used = current.map(Task::used_tabs).unwrap_or_default();
+        self.backend.keep_awake(used);
+        // Without a task of the runner's, a card is the demo's.
         if current.is_some_and(|task| !task.is_asking()) {
             self.ui.clear_approval();
         }

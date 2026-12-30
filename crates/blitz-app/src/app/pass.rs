@@ -12,6 +12,31 @@ use super::agents::Bolt;
 #[cfg(feature = "capture")]
 use crate::demo::{Cue, TAB_GONE};
 
+/// Whether a window of this size gets anything painted. A minimized one has no size.
+pub(super) const fn can_paint(is_visible: bool, size: (u32, u32)) -> bool {
+    is_visible && size.0 > 0 && size.1 > 0
+}
+
+/// When the event loop wakes up if nothing happens before, and whether to paint now. `due` is when
+/// tasks, pages or the clock need it, whether anybody can see them or not. `frame` is when the
+/// interface needs its next frame, and `page_frame` when a moving page does. Neither ever comes while
+/// the window can't paint, so waiting for one would keep the loop awake.
+pub(super) fn wake_up(
+    due: Instant,
+    frame: Option<Instant>,
+    page_frame: Option<Instant>,
+    can_paint: bool,
+    now: Instant,
+) -> (Instant, bool) {
+    if !can_paint {
+        return (due, false);
+    }
+    let paints_now = frame.is_some_and(|at| at <= now);
+    let frames = [frame.filter(|_| !paints_now), page_frame];
+    let wake = frames.into_iter().flatten().fold(due, Instant::min);
+    (wake, paints_now)
+}
+
 /// Whoever shows Blitz.
 pub(super) trait Host {
     fn bolt(&mut self) -> Bolt<'_>;

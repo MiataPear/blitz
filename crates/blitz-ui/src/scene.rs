@@ -174,6 +174,43 @@ impl Target {
         matches!(self, Self::AiApprove(_) | Self::AiDecline(_))
     }
 
+    /// Parts of Bolt's panel.
+    #[must_use]
+    pub const fn is_in_panel(self) -> bool {
+        matches!(
+            self,
+            Self::CloseAi
+                | Self::AiNewChat
+                | Self::AiChats
+                | Self::AiChat(_)
+                | Self::AiDeleteChat(_)
+                | Self::AiConfirmDelete(_)
+                | Self::AiTabCheck(_)
+                | Self::AiSuggestion(_)
+                | Self::AiDockedTab(_)
+                | Self::AiRemoveTab(_)
+                | Self::AiQuote(_)
+                | Self::AiCopy(_)
+                | Self::AiRetry(_)
+                | Self::AiNoticeAction(..)
+                | Self::AddTab
+                | Self::AiPause
+                | Self::AiStop
+                | Self::AiPanel
+                | Self::AiTaskFile(..)
+                | Self::AiAttach
+                | Self::AiRemoveAttachment(_)
+                | Self::AiMic
+                | Self::AiVoiceCancel
+                | Self::AiMenu
+                | Self::Connect
+                | Self::ConnectCancel
+                | Self::Prompt
+                | Self::Send
+        ) || self.is_connect_field()
+            || self.is_answer()
+    }
+
     /// Parts of a page's pop-up.
     #[must_use]
     pub const fn is_in_dialog(self) -> bool {

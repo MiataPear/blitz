@@ -26,7 +26,7 @@ use blitz_ui::{
 use serde_json::{Value, json};
 
 use super::agents::{Bolt, Runner, Step};
-use super::pass::Host;
+use super::pass::{Host, can_paint, wake_up};
 use crate::backend::{Backend, in_memory};
 
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -1914,4 +1914,71 @@ fn an_agents_new_tab_does_not_stop_the_others() {
     play.until("the click", |play| play.acts() == 1);
     assert_eq!(play.rig.tab(), first, "its tab came back for it");
     assert_ne!(first, second);
+}
+
+#[test]
+fn a_tab_that_agents_use_never_falls_asleep() {
+    let mut play = Play::working();
+    let is_live = |play: &Play, tab: TabId| {
+        let tab = play.rig.backend.model.tab(tab).expect("it");
+        tab.state.is_live()
+    };
+    let open_many = |play: &mut Play| {
+        for _ in 0..12 {
+            let open = BrowserCommand::OpenTab {
+                url: "https://news.example/".to_string(),
+                title: None,
+                activate: true,
+            };
+            play.rig.run(UiCommand::Browser(open));
+        }
+    };
+    open_many(&mut play);
+    assert!(is_live(&play, play.tab));
+
+    play.finish();
+    open_many(&mut play);
+    assert!(!is_live(&play, play.tab));
+}
+
+#[test]
+fn a_window_that_cant_paint_lets_the_app_sleep() {
+    let now = Instant::now();
+    let due = now + Duration::from_secs(40);
+    let past = now.checked_sub(Duration::from_secs(5));
+    let soon = now + Duration::from_millis(16);
+    let shown = can_paint(true, (1440, 900));
+    assert_eq!(wake_up(due, past, None, shown, now), (due, true));
+    assert_eq!(wake_up(due, Some(soon), None, shown, now), (soon, false));
+    assert_eq!(wake_up(due, None, Some(soon), shown, now), (soon, false));
+    // Minimized or covered, the last frame was long ago and there is no next.
+    for (is_visible, size) in [(true, (0, 0)), (true, (1440, 0)), (false, (1440, 900))] {
+        let hidden = can_paint(is_visible, size);
+        assert_eq!(wake_up(due, past, past, hidden, now), (due, false));
+    }
+}
+
+#[test]
+fn a_task_is_still_woken_while_the_window_is_minimized() {
+    let mut play = Play::working();
+    // The page never answers, which the task has to notice by itself.
+    play.answers = false;
+    play.reply("read_page", &json!({}));
+    let wakes = |play: &mut Play| play.rig.bolt().wakes_at();
+    play.until("a request to the page", |play| {
+        let asked = |call: &MockCall| matches!(call, MockCall::Page(..));
+        play.engine.iter().filter(|call| asked(call)).count() >= 2
+    });
+    play.turn();
+    let at = wakes(&mut play).expect("a time to wake up");
+    let now = Instant::now();
+    assert!(at > now);
+    let next_minute = now + Duration::from_secs(60);
+    let hidden = can_paint(true, (0, 0));
+    let past = now.checked_sub(Duration::from_secs(5));
+    let due = next_minute.min(at);
+    assert_eq!(wake_up(due, past, past, hidden, now), (at, false));
+    // Woken then, it goes on.
+    play.rig.later(at - now + Duration::from_millis(1));
+    play.until_asked();
 }

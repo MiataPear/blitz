@@ -160,6 +160,8 @@ as `Input`. `Bolt` there borrows all it needs from the app, so tests can run it 
   `blitz-agent/src/rules.rs`, not in what the model is told, so no page and no model can talk them
   away. Any redirect asks once more, because Servo doesn't say where it leads.
 - Clicking or typing on the page yourself pauses the agents. Scrolling it doesn't.
+- The tabs they have worked in don't go to sleep before the task ends, even if there are more than
+  `max_live_tabs`.
 
 ### What reaches the endpoint
 
@@ -274,10 +276,15 @@ words above and pages that try to trick agents, through all of the app but its w
 6. Input goes to `Ui`, which returns `UiCommand`s. The app runs them and starts again at 1. While
    the page has the keyboard, `Ui::browser_shortcut` picks out the browser's own shortcuts and the
    page gets the rest. Presses that start on the page belong to it until they are released.
+   Ctrl+I takes the keyboard into Bolt's message box, or into the address field if no model is
+   connected, and opens the panel if need be. From inside the panel it closes it. It never goes to an
+   answer. A click on the Bolt button leaves the keyboard where it is.
 
 ## Performance rules
 
-- The event loop sleeps unless something is moving. `Ui::next_frame` says when to wake up.
+- The event loop sleeps unless something is moving. `Ui::next_frame` says when to wake up. A window
+  that is minimized or covered waits for no frame, only for tasks, pages and the clock (`wake_up` in
+  `app/pass.rs`).
 - Each wallpaper butterfly is rendered to a texture once, then animated as three textured quads.
 - The wallpaper runs at 30 fps and stops when the window loses focus, when motion is paused, and
   with "Reduce motion" on.

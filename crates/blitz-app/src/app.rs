@@ -562,6 +562,13 @@ impl App {
         Some(((x - page.x) * scale, (y - page.y) * scale))
     }
 
+    fn can_paint(&self) -> bool {
+        self.shell.as_ref().is_some_and(|shell| {
+            let size = shell.window.inner_size();
+            pass::can_paint(self.visible, (size.width, size.height))
+        })
+    }
+
     /// Whether typing goes to the web page instead of the interface.
     fn page_owns_keyboard(&self) -> bool {
         self.page_is_live() && self.ui.leaves_keyboard_to_page()
@@ -1001,13 +1008,7 @@ impl Host for App {
     }
 
     fn paints_page(&self) -> bool {
-        // A minimized window has no size, and paints nothing.
-        self.visible
-            && self.page_is_live()
-            && self.shell.as_ref().is_some_and(|shell| {
-                let size = shell.window.inner_size();
-                size.width > 0 && size.height > 0
-            })
+        self.can_paint() && self.page_is_live()
     }
 
     fn show_page(&mut self, sync: &EngineSync) {
@@ -1316,20 +1317,19 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(at) = self.bolt().wakes_at() {
             wake = wake.min(at);
         }
-        if self.visible
-            && let Some(frame) = self.ui.next_frame(self.last_frame)
-        {
-            if frame <= Instant::now() {
-                if let Some(shell) = &self.shell {
-                    shell.window.request_redraw();
-                }
-            } else {
-                wake = wake.min(frame);
-            }
-        }
+        let frame = self.ui.next_frame(self.last_frame);
         #[cfg(feature = "servo-backend")]
-        if self.visible && self.backend.is_engine_animating() {
-            wake = wake.min(self.last_frame + ENGINE_ANIMATION_FRAME);
+        let page_frame = self
+            .backend
+            .is_engine_animating()
+            .then(|| self.last_frame + ENGINE_ANIMATION_FRAME);
+        #[cfg(not(feature = "servo-backend"))]
+        let page_frame = None;
+        let (at, paints_now) =
+            pass::wake_up(wake, frame, page_frame, self.can_paint(), Instant::now());
+        wake = at;
+        if paints_now && let Some(shell) = &self.shell {
+            shell.window.request_redraw();
         }
         #[cfg(feature = "capture")]
         if let Some(target) = self.live_capture_ready.or(self.live_capture_deadline) {
