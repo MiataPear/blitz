@@ -673,10 +673,7 @@ impl App {
 
     /// Whether typing goes to the web page instead of the interface.
     fn page_owns_keyboard(&self) -> bool {
-        self.page_is_live()
-            && self.ui.focused().is_none()
-            && self.ui.state.open_popover().is_none()
-            && self.ui.scene().dialog.is_none()
+        self.page_is_live() && self.ui.leaves_keyboard_to_page()
     }
 
     fn pointer_moved(&mut self, position: PhysicalPosition<f64>) {
@@ -825,6 +822,9 @@ impl App {
 
     fn key_event(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
         if event.state == ElementState::Released {
+            if ui_key(event, false).is_some_and(|key| self.ui.key_released(key)) {
+                return;
+            }
             #[cfg(feature = "servo-backend")]
             if self.page_owns_keyboard() {
                 self.backend
@@ -853,6 +853,9 @@ impl App {
             Key::Named(NamedKey::F10) if mods.shift => Some(UiKey::ContextMenu),
             _ => ui_key(event, shortcut),
         };
+        if key.is_some_and(|key| self.ui.key_is_spent(key, event.repeat)) {
+            return;
+        }
         if event.repeat && key == Some(UiKey::ContextMenu) {
             return; // Holding the key would open and close the menu over and over.
         }

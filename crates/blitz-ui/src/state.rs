@@ -375,7 +375,7 @@ impl UiState {
             return None;
         }
         // Nothing else matters as much as a question that waits.
-        if let Some(approval) = self.tasks.last().and_then(Task::approval) {
+        if let Some(approval) = self.card.as_ref().map(|card| &card.approval) {
             return Some(format!(
                 "Bolt needs your OK. {} {}",
                 approval.title, approval.detail
@@ -439,6 +439,8 @@ pub struct Ui {
     pub(crate) hovered: Option<Target>,
     pub(crate) pressed: Option<Target>,
     pub(crate) focus: Option<Target>,
+    /// The key that answered a question and has not come up since.
+    answered_with: Option<Key>,
     /// Focus came from the keyboard, so it needs a visible outline.
     pub(crate) focus_visible: bool,
     popover_trigger: Option<Target>,
@@ -492,6 +494,7 @@ impl Ui {
             hovered: None,
             pressed: None,
             focus: None,
+            answered_with: None,
             focus_visible: false,
             popover_trigger: None,
             menu_focus: context::MenuFocus::default(),
@@ -553,7 +556,7 @@ impl Ui {
             self.close_context_menu(Instant::now());
         }
         self.sync_dialog(width, model);
-        self.sync_card(width);
+        self.sync_card(width, model);
         self.state.address_active = self.editing() == Some(Target::Address);
         self.state.search_active = self.editing() == Some(Target::Search);
 
@@ -630,11 +633,7 @@ impl Ui {
             self.state.attachment_row = self.state.attachment_row.min(last_row);
         }
         // Focus must not linger on something that is no longer there.
-        if self.focus.is_some_and(|t| self.scene.region(t).is_none()) {
-            self.focus = None;
-            self.state.address_active = false;
-            self.state.search_active = false;
-        }
+        self.leave_gone_focus();
         self.focus_dialog();
         let (x, y) = self.pointer;
         self.hovered = self.hit(x, y);
@@ -1291,6 +1290,7 @@ impl Ui {
                 Vec::new()
             }
             Key::Enter | Key::Space => match self.focus {
+                Some(target) if target.is_answer() => self.answer_by_key(key, target, model, now),
                 Some(target) if !target.is_field() => self.activate(target, model, now),
                 _ => Vec::new(),
             },
@@ -1559,6 +1559,8 @@ impl Ui {
             .filter(|r| popover.is_none_or(|p| p.contains(r.rect.center().0, r.rect.center().1)))
             .filter_map(|r| r.target)
             .filter(|t| popover.is_none() || in_popover(*t))
+            // Only a place to go on from.
+            .filter(|t| *t != Target::AiPanel || self.focus == Some(*t))
             .collect();
         if stops.is_empty() {
             return;
@@ -1608,6 +1610,7 @@ impl Ui {
                 on_active(BrowserCommand::Stop)
             }
             Target::Reload | Target::RetryPage => self.reload(model, now),
+            Target::AiPanel => Vec::new(),
             Target::Address
             | Target::Search
             | Target::Prompt

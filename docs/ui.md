@@ -90,7 +90,7 @@ Chat scenes: `chat-connect`, `chat-connect-checking`, `chat-connect-failed`, `ch
 `chat-named`, `chats`, `chats-delete`.
 
 Scenes of a real task, with a model that can use pages: `task-start`, `task-cursor`,
-`task-approval`, `task-approval-long`.
+`task-approval`, `task-approval-long`, `task-answered`.
 
 ## Chatting with a model
 
@@ -126,8 +126,15 @@ The panel can show real tasks, but the app doesn't run any yet (see "Not connect
   or key meant for one card never counts for the next. The same card sent again with its number
   keeps its place and the focus.
 - A card never takes the focus. Its title shows in full, and longer details scroll above the
-  buttons: with the wheel, or with the arrow and Page keys while a button has the focus. If the
-  title leaves no room for the details, both scroll.
+  buttons: with the wheel, or with the arrow and Page keys while a button has the focus. While there
+  is more, the last line is cut in half and the card says "More below". If the title leaves no room
+  for the details, both scroll.
+- When a focused answer goes, however it goes, `Target::AiPanel` gets the focus: the panel itself,
+  where Enter and Space do nothing. Without that, the page would get keys meant for the question.
+  A key that answered is ignored until it is released (`Ui::key_is_spent`, `Ui::key_released`), and
+  keys never answer behind a menu.
+- `Ui::start_task` starts the task paused while the panel is closed or shows the connection, and
+  returns the `Pause` for whoever runs it.
 - `AgentEvent::Paused` takes the card away and pauses. `Ui::clear_approval` only takes it away.
 - Opening another chat, deleting this one, or disconnecting stops the task first. Editing the
   connection pauses it.

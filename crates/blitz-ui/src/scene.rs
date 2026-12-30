@@ -29,11 +29,11 @@ use crate::state::{PopoverKind, UiState};
 use crate::text::{Face, TextEngine, TextStyle};
 use crate::theme;
 
-pub(crate) use ai::approval_text_width;
 pub use ai::{
     AiMessageLayout, AiNoticeView, AiPanel, ApprovalView, AttachmentChip, ButterflyView,
     HeaderButton, TaskView, TextBlock,
 };
+pub(crate) use ai::{MORE_BELOW, approval_text_width};
 pub(crate) use chats::can_list_chats;
 pub use chats::{ChatList, ChatRow};
 pub use connect::{ConnectField, ConnectView};
@@ -132,6 +132,9 @@ pub enum Target {
     /// counts for the next.
     AiApprove(u64),
     AiDecline(u64),
+    /// The panel itself. It takes the keyboard when a focused answer goes, does nothing with it, and
+    /// can't be clicked.
+    AiPanel,
     /// A file made by a task: task index, then file index.
     AiTaskFile(usize, usize),
     AiAttach,
@@ -161,6 +164,12 @@ impl Target {
             self,
             Self::Address | Self::Search | Self::Prompt | Self::DialogField
         ) || self.is_connect_field()
+    }
+
+    /// The buttons that answer a question of the agents.
+    #[must_use]
+    pub const fn is_answer(self) -> bool {
+        matches!(self, Self::AiApprove(_) | Self::AiDecline(_))
     }
 
     /// Parts of a page's pop-up.
@@ -549,7 +558,8 @@ impl Scene {
     /// Topmost interactive region under a point.
     #[must_use]
     pub fn hit(&self, x: f32, y: f32) -> Option<&Region> {
-        self.regions.iter().rev().find(|r| r.rect.contains(x, y))
+        let mut regions = self.regions.iter().rev();
+        regions.find(|r| r.rect.contains(x, y) && r.target != Some(Target::AiPanel))
     }
 
     #[must_use]

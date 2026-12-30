@@ -125,7 +125,9 @@ fn describe(ui: &Ui, region: &Region, target: Target, scale: f64) -> Node {
     node.set_label(region.label.clone());
     node.set_bounds(bounds(region.rect, scale));
     if region.enabled {
-        node.add_action(Action::Click);
+        if target != Target::AiPanel {
+            node.add_action(Action::Click);
+        }
         node.add_action(Action::Focus);
     } else {
         node.set_disabled();

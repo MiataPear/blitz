@@ -18,8 +18,9 @@ use blitz_runtime::blitz_storage::Chat;
 use blitz_ui::geometry::Rect;
 use blitz_ui::{
     Agent, AgentEvent, AiNotice, AiQuote, AiStatus, Approval, ConnectStatus, CursorStyle,
-    DownloadItem, DownloadState, EXPENSES_URL, ExpensesPage, Message, ModelInfo, NEW_TAB_URL,
-    PageDialog, PageDropdown, PageError, PageItem, PopoverKind, Protection, StepState, Target, Ui,
+    DownloadItem, DownloadState, EXPENSES_URL, ExpensesPage, Key, Message, ModelInfo, Modifiers,
+    NEW_TAB_URL, PageDialog, PageDropdown, PageError, PageItem, PopoverKind, Protection, StepState,
+    Target, Ui,
 };
 #[cfg(not(feature = "servo-backend"))]
 use femtovg::Canvas;
@@ -164,7 +165,7 @@ impl Capture {
             "page" | "right-page" | "address-in-doubt" | "page-error" | "ai-one-tab"
             | "ai-two-tabs" | "ai-reading" | "ai-answer" | "ai-error" | "page-dropdown"
             | "page-dialog" | "task-start" | "task-cursor" | "task-approval"
-            | "task-approval-long" => 1,
+            | "task-approval-long" | "task-answered" => 1,
             _ if self.works_on_expenses() => backend.model.tabs.len() - 1,
             _ => 0,
         };
@@ -568,7 +569,7 @@ fn stage_task(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: 
             ..Message::default()
         },
     ];
-    ui.start_task(past);
+    let _ = ui.start_task(past);
     let step = |index, label: &str, state| AgentEvent::Step {
         index,
         label: label.to_string(),
@@ -605,7 +606,7 @@ fn stage_task(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: 
     let title = "Let the agent “Buyer” click “Order now” on typejournal.design?";
     let mut detail = "This sends a form.".to_string();
     match scene {
-        "task-approval" => detail += "\n“Edition”: “Printed”\n“Copies”: “1”",
+        "task-approval" | "task-answered" => detail += "\n“Edition”: “Printed”\n“Copies”: “1”",
         "task-approval-long" => {
             detail += "\nIts name doesn’t say what it does.\n“Name”: “Nguyễn Thị Minh Khai”\n\
                        “Address”: “227 Đường Nguyễn Văn Cừ, Phường 4, Quận 5, Thành phố Hồ Chí Minh”\n\
@@ -627,6 +628,12 @@ fn stage_task(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: 
     }
     for event in events {
         ui.agent_event(event, past);
+    }
+    if scene == "task-answered" {
+        // By keyboard, which then stays in the panel.
+        settle(ui, model, size);
+        ui.focus_on(Target::AiDecline(1), true, model, past);
+        ui.key(Key::Enter, Modifiers::default(), model, past);
     }
 }
 

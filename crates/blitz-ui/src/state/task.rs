@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use super::{AiStatus, Key, Message, Ui, UiCommand, UiState};
 use crate::agent::{AgentCommand, Approval, Task, TaskStatus};
+use crate::model::UiModel;
 use crate::scene::{BODY_TEXT, READING_LINE, READING_TEXT, Target, approval_text_width};
 
 /// The question on screen, with its text broken into lines. Layout happens far more often than a
@@ -40,9 +41,13 @@ impl UiState {
 impl Ui {
     /// The chat's latest message became a task. It is already in the conversation, so nothing is
     /// added there. Messages steer the task until it ends.
-    pub fn start_task(&mut self, now: Instant) {
+    ///
+    /// Agents never work unseen: the task starts paused if the panel is closed or shows the
+    /// connection. The commands returned say so to whoever runs them.
+    #[must_use]
+    pub fn start_task(&mut self, now: Instant) -> Vec<UiCommand> {
         if self.state.active_task().is_some() {
-            return;
+            return Vec::new();
         }
         // The model may use its tools without saying a word.
         let is_blank = |message: &Message| {
@@ -54,7 +59,10 @@ impl Ui {
         self.state.had_task = true;
         let after = self.state.conversation.len();
         self.state.tasks.push(Task::new(after));
+        let is_hidden = !self.state.ai_open || self.state.connect.editing;
+        let command = is_hidden.then(|| self.state.pause_task()).flatten();
         self.sync_cursors(now);
+        command.into_iter().collect()
     }
 
     /// Take the question away without an answer, if there is one. For whenever the agents no longer
@@ -65,9 +73,11 @@ impl Ui {
         }
     }
 
-    /// Take up the question that waits, before a frame is laid out.
-    pub(super) fn sync_card(&mut self, window: f32) {
-        let task = self.state.tasks.last();
+    /// Take up the question that waits, before a frame is laid out. There is none where it can't be
+    /// seen.
+    pub(super) fn sync_card(&mut self, window: f32, model: &UiModel) {
+        let is_shown = self.state.ai_open && !self.state.connect.is_shown(model);
+        let task = self.state.tasks.last().filter(|_| is_shown);
         let Some(approval) = task.and_then(Task::approval) else {
             self.state.card = None;
             return;
@@ -97,17 +107,68 @@ impl Ui {
         });
     }
 
+    /// Whether to ignore a key press because the key has been down since before: it answered a
+    /// question already, or it would answer one that it wasn't pressed for. Ask before the press goes
+    /// anywhere, the page included.
+    pub fn key_is_spent(&mut self, key: Key, repeat: bool) -> bool {
+        if !repeat {
+            self.answered_with = None;
+            return false;
+        }
+        let answers = matches!(key, Key::Enter | Key::Space);
+        self.answered_with == Some(key) || answers && self.focus.is_some_and(Target::is_answer)
+    }
+
+    /// A key came up. Returns whether to keep that from the page, which never saw it go down.
+    pub fn key_released(&mut self, key: Key) -> bool {
+        self.answered_with.take_if(|with| *with == key).is_some()
+    }
+
+    /// Enter or Space on one of the answers. Neither counts behind a menu.
+    pub(super) fn answer_by_key(
+        &mut self,
+        key: Key,
+        target: Target,
+        model: &UiModel,
+        now: Instant,
+    ) -> Vec<UiCommand> {
+        if self.state.popover.is_some() {
+            return Vec::new();
+        }
+        let commands = self.activate(target, model, now);
+        if !commands.is_empty() {
+            self.answered_with = Some(key);
+        }
+        commands
+    }
+
+    /// Move the focus off a control that is gone. If that was an answer, the keyboard stays in the
+    /// panel: what follows was meant for the question, and the page must not get it.
+    pub(super) fn leave_gone_focus(&mut self) {
+        let Some(gone) = self.focus.filter(|t| self.scene.region(*t).is_none()) else {
+            return;
+        };
+        let panel = self.scene.region(Target::AiPanel);
+        self.focus = panel.filter(|_| gone.is_answer()).map(|_| Target::AiPanel);
+        self.state.address_active = false;
+        self.state.search_active = false;
+    }
+
+    /// Whether typing goes to a web page on screen: nothing of Blitz's own has the keyboard.
+    #[must_use]
+    pub fn leaves_keyboard_to_page(&self) -> bool {
+        self.focus.is_none() && self.state.popover.is_none() && self.scene.dialog.is_none()
+    }
+
     fn scroll_card(&mut self, by: f32) -> bool {
         let view = self.scene.ai.as_ref().and_then(|ai| ai.approval.as_ref());
         let (Some(card), Some(view)) = (&mut self.state.card, view) else {
             return false;
         };
-        if card.approval.id != view.id {
-            return false;
-        }
-        let to = (view.scroll + by).clamp(0.0, view.max_scroll);
-        card.scroll = to;
-        (to - view.scroll).abs() >= 0.5
+        // Smaller steps than a line add up here.
+        let from = card.scroll.clamp(0.0, view.max_scroll);
+        card.scroll = (from + by).clamp(0.0, view.max_scroll);
+        (card.scroll - from).abs() > 0.01
     }
 
     /// Scroll the card if the pointer is over it. `None` if it is not.
@@ -120,10 +181,7 @@ impl Ui {
     /// Keys that scroll the card while one of its buttons has the focus. Returns whether this was
     /// one.
     pub(super) fn card_key(&mut self, key: Key) -> bool {
-        let on_card = matches!(
-            self.focus,
-            Some(Target::AiApprove(_) | Target::AiDecline(_))
-        );
+        let on_card = self.focus.is_some_and(Target::is_answer);
         if !on_card || self.state.popover.is_some() {
             return false;
         }

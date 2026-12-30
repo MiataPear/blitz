@@ -46,16 +46,25 @@ const CARD_BOTTOM: f32 = 6.0 + 44.0 + 8.0;
 const CARD_PADDING: f32 = 16.0;
 /// Space between the title of the card and its details.
 const TITLE_GAP: f32 = 3.0;
-/// Longer details scroll. The half line hints at the rest.
+/// Longer details scroll.
 const MAX_DETAIL: f32 = 11.5 * READING_LINE;
 /// The least of the details that shows below the title before that starts to scroll too.
-const MIN_DETAIL: f32 = 2.0 * READING_LINE;
-/// The widest that the card's first button gets.
-const CONFIRM_WIDTH: f32 = 160.0;
+const MIN_DETAIL: f32 = 2.5 * READING_LINE;
+pub(crate) const MORE_BELOW: &str = "More below";
 
 /// Width of the text on the approval card.
 pub(crate) fn approval_text_width(window: f32) -> f32 {
     theme::AI_PANEL_WIDTH.min(window) - 2.0 * PADDING - 2.0 * CARD_PADDING
+}
+
+/// Height of the part of `content` that fits in `room`. If there is more, half a line shows at the
+/// end, so that nobody takes it for all.
+fn cut_height(content: f32, room: f32) -> f32 {
+    if content <= room {
+        return content;
+    }
+    let lines = (room / READING_LINE - 0.5).floor().max(1.0);
+    (lines + 0.5) * READING_LINE
 }
 
 /// Wrapped text at a fixed position.
@@ -128,6 +137,8 @@ pub struct ApprovalView {
     pub confirm: String,
     pub submit: Rect,
     pub decline: Rect,
+    /// Where it says that the text goes on below, while it does.
+    pub more_below: Option<Rect>,
 }
 
 /// A file waiting to go with the next message.
@@ -785,7 +796,8 @@ impl AiPanel {
         let Some(card) = &state.card else {
             return bottom;
         };
-        let title_h = card.title.len() as f32 * READING_LINE + TITLE_GAP;
+        let title_lines = card.title.len() as f32 * READING_LINE;
+        let title_h = title_lines + TITLE_GAP;
         let detail_h = card.detail.len() as f32 * READING_LINE;
         let least = title_h + detail_h.min(MIN_DETAIL);
         let limit = self.header.bottom() + 8.0 + CARD_TOP + CARD_BOTTOM;
@@ -799,11 +811,12 @@ impl AiPanel {
         let room = bottom - limit;
         let title_scrolls = room < least;
         let (fixed, content, shown) = if title_scrolls {
-            let all = title_h + detail_h;
-            (0.0, all, all.min(room).max(READING_LINE))
+            // Without a gap, so that all lines are cut in the same way.
+            let all = title_lines + detail_h;
+            (0.0, all, cut_height(all, room))
         } else {
             let most = MAX_DETAIL.min(room - title_h);
-            (title_h, detail_h, detail_h.min(most))
+            (title_h, detail_h, cut_height(detail_h, most))
         };
 
         let h = CARD_TOP + fixed + shown + CARD_BOTTOM;
@@ -815,14 +828,19 @@ impl AiPanel {
             shown,
         );
         let max_scroll = (content - shown).max(0.0);
-        let scroll = card.scroll.clamp(0.0, max_scroll);
+        // By whole lines, which keeps the last one cut until the end.
+        let scroll = if card.scroll >= max_scroll - 0.5 {
+            max_scroll
+        } else {
+            ((card.scroll / READING_LINE).round() * READING_LINE).clamp(0.0, max_scroll)
+        };
         let title_top = if title_scrolls {
             area.y - scroll
         } else {
             rect.y + CARD_TOP
         };
         let detail_top = if title_scrolls {
-            title_top + title_h
+            title_top + title_lines
         } else {
             area.y - scroll
         };
@@ -832,9 +850,11 @@ impl AiPanel {
             lines: lines.to_vec(),
         };
 
-        let confirm = text.fit(&card.approval.confirm, BODY_TEXT, CONFIRM_WIDTH - 36.0);
-        let submit_w = (text.width(&confirm, BODY_TEXT) + 36.0).ceil();
         let decline_w = (text.width("Not yet", BODY_TEXT) + 32.0).ceil();
+        let more_w = text.width(MORE_BELOW, CAPTION_TEXT).ceil();
+        let confirm_w = area.w - 8.0 - decline_w - 12.0 - more_w;
+        let confirm = text.fit(&card.approval.confirm, BODY_TEXT, confirm_w - 36.0);
+        let submit_w = (text.width(&confirm, BODY_TEXT) + 36.0).ceil();
         let submit = Rect::new(area.x, rect.bottom() - 8.0 - 44.0, submit_w, 44.0);
         self.approval = Some(ApprovalView {
             id: card.approval.id,
@@ -848,6 +868,8 @@ impl AiPanel {
             confirm,
             submit,
             decline: Rect::new(submit.right() + 8.0, submit.y, decline_w, 44.0),
+            more_below: (scroll < max_scroll - 0.5)
+                .then(|| Rect::new(area.right() - more_w, submit.y + 13.0, more_w, 18.0)),
         });
         rect.y - 8.0
     }
@@ -972,6 +994,7 @@ impl Scene {
         }
         self.add(Target::CloseAi, panel.close, Role::Button, "Close Bolt");
         if panel.connect.is_some() {
+            self.add(Target::AiPanel, panel.rect, Role::Pane, "Bolt");
             self.add_connect_regions(panel);
             return;
         }
@@ -1065,6 +1088,8 @@ impl Scene {
                 }
             }
         }
+        // Here, so that Tab goes on from where the card was.
+        self.add(Target::AiPanel, panel.rect, Role::Pane, "Bolt");
         if let (Some(view), Some(card)) = (&panel.approval, &state.card) {
             // The question is part of the label, because the card itself cannot take focus.
             let approval = &card.approval;
