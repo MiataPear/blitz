@@ -399,6 +399,9 @@ pub struct Task {
     pub(crate) owned_tabs: HashSet<TabId>,
     /// Set while waiting for `Input::Tabs` to report the new tab created by `Browse::NewTab`.
     pub(crate) opening_tab: Option<(usize, HashSet<TabId>)>,
+    /// A tab was closed, and `Input::Tabs` hasn't told of it yet. Nothing else is done to tabs until
+    /// then, or that news would be taken for the outcome of the next change.
+    pub(crate) is_closing: bool,
     /// Set while waiting for `Input::Tabs` to confirm `Browse::Switch`.
     pub(crate) switching_to: Option<TabId>,
     /// Whether the person is currently typing somewhere in Blitz.
@@ -407,6 +410,8 @@ pub struct Task {
     pub(crate) expected_active: Option<TabId>,
     /// Whether the person switched to another tab themselves.
     pub(crate) user_moved_away: bool,
+    /// The tab they left is closed, so going to any that agents work in is returning.
+    any_tab_returns: bool,
     /// An agent opened or switched to the tab that shows, so agents may also bring back another.
     pub(crate) agents_moved: bool,
     pub(crate) is_paused: bool,
@@ -474,10 +479,12 @@ impl Task {
             turned_away: HashMap::new(),
             owned_tabs: HashSet::new(),
             opening_tab: None,
+            is_closing: false,
             switching_to: None,
             is_typing: false,
             expected_active: active,
             user_moved_away: false,
+            any_tab_returns: false,
             agents_moved: false,
             is_paused: false,
             is_over: false,
@@ -703,7 +710,8 @@ impl Task {
 
     fn on_tabs(&mut self, tabs: Vec<TabInfo>, active: Option<TabId>, now: Instant) {
         let before = std::mem::replace(&mut self.tabs, tabs);
-        self.active = active;
+        self.is_closing = false;
+        let has_gone = std::mem::replace(&mut self.active, active) != active;
         if self.is_over {
             self.opening_tab = None;
             self.switching_to = None;
@@ -739,10 +747,10 @@ impl Task {
                 .expected_active
                 .is_some_and(|exp| self.tabs.iter().any(|one| one.id == exp));
             if expected_still_open {
+                self.any_tab_returns &= self.user_moved_away;
                 self.user_moved_away = true;
-            } else {
+            } else if !self.user_moved_away {
                 self.expected_active = active;
-                self.user_moved_away = false;
             }
         } else if self.user_moved_away {
             self.user_moved_away = false;
@@ -791,6 +799,40 @@ impl Task {
                 agent.tab = next;
                 agent.talk.note(&Text::ours(text), None);
             }
+        }
+        self.keep_the_persons_choice(has_gone);
+    }
+
+    /// The tab that a person left can be closed while they are elsewhere. That is no leave to take
+    /// them away: they return by going to a tab that agents work in. `has_gone` is whether another
+    /// tab shows than before.
+    fn keep_the_persons_choice(&mut self, has_gone: bool) {
+        if !self.user_moved_away || self.is_over {
+            return;
+        }
+        let is_open = self
+            .expected_active
+            .is_some_and(|tab| self.info(tab).is_some());
+        if is_open && !self.any_tab_returns {
+            return;
+        }
+        let mut theirs = self
+            .agents
+            .iter()
+            .filter(|agent| !matches!(agent.state, State::Ended))
+            .map(|agent| agent.tab)
+            .filter(|tab| self.is_shared(*tab));
+        let next = theirs.clone().next();
+        let is_there = theirs.any(|tab| Some(tab) == self.active);
+        // Agents that came to the person's tab afterwards don't count, or they could go on and take
+        // the person along. If they are there from the start, nothing else could be waited for.
+        if is_there && (has_gone || !is_open) {
+            self.expected_active = self.active;
+            self.user_moved_away = false;
+            self.agents_moved = false;
+        } else if !is_open {
+            self.expected_active = next;
+            self.any_tab_returns = true;
         }
     }
 
@@ -897,6 +939,7 @@ impl Task {
         self.turned_away
             .retain(|_, at| now.saturating_duration_since(*at) < TURNED_AWAY);
         self.turned_away.insert(tab, now);
+        self.is_closing = true;
         self.out.push(Output::Browse(Browse::Close(tab)));
         self.out.push(Output::Guard { tab, on: false });
     }
