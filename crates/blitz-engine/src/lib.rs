@@ -239,6 +239,7 @@ pub struct MockEngine {
 
 /// Something that a [`MockEngine`] was told to do.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum MockCall {
     Navigate(TabId, String),
     Close(TabId),

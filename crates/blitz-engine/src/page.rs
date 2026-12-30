@@ -111,7 +111,18 @@ pub fn located(value: &Value) -> Result<(Seen, PageRect), PageFailure> {
     if rect.w < 0.0 || rect.h < 0.0 {
         return Err(PageFailure::Broken);
     }
-    Ok((Seen { item, form }, rect))
+    let form_action = match value.get("form_action") {
+        None | Some(Value::Null) => None,
+        Some(text) => Some(bare_string(text, MAX_LONG)?),
+    };
+    Ok((
+        Seen {
+            item,
+            form,
+            form_action,
+        },
+        rect,
+    ))
 }
 
 /// What the script compares an item with before acting on it, in the words of its own answers.
@@ -135,8 +146,9 @@ pub fn seen(seen: &Seen) -> Value {
     };
     json!({
         "document": item.at.document, "number": item.at.number, "kind": kind, "name": item.name,
+        "visible_name": item.visible_name, "name_truncated": item.name_truncated,
         "value": item.value, "options": item.options, "secret": item.secret, "submits": submits,
-        "destination": item.destination, "form": seen.form,
+        "destination": item.destination, "form": seen.form, "form_action": seen.form_action,
     })
 }
 
@@ -182,13 +194,28 @@ fn item(value: &Value, document: u64) -> Result<Item, PageFailure> {
         .as_bool()
         .ok_or(PageFailure::Broken)?;
     let content = optional(value, "value")?;
+    let (name, name_cut) = bounded_string(field(value, "name")?, MAX_NAME)?;
+    let (visible_name, visible_cut) = match value.get("visible_name") {
+        None | Some(Value::Null) => (None, false),
+        Some(text) => {
+            let (vis, cut) = bounded_string(text, MAX_NAME)?;
+            (Some(vis), cut)
+        }
+    };
+    let name_truncated = field(value, "name_truncated")?
+        .as_bool()
+        .ok_or(PageFailure::Broken)?
+        || name_cut
+        || visible_cut;
     Ok(Item {
         at: ItemRef {
             document,
             number: whole(field(value, "number")?)?,
         },
         kind,
-        name: text(value, "name", MAX_NAME)?,
+        name,
+        visible_name,
+        name_truncated,
         value: if secret { None } else { content },
         options: list(value, "options", MAX_OPTIONS)?
             .iter()
@@ -227,10 +254,25 @@ fn optional(value: &Value, name: &str) -> Result<Option<String>, PageFailure> {
     }
 }
 
+/// A string, cut at `max` characters, reporting whether it was cut.
+fn bounded_string(value: &Value, max: usize) -> Result<(String, bool), PageFailure> {
+    let text = value.as_str().ok_or(PageFailure::Broken)?;
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(max).collect();
+    let was_cut = chars.next().is_some();
+    Ok((taken, was_cut))
+}
+
+/// A string stripped of any `?` query or `#` fragment, cut at `max` characters.
+fn bare_string(value: &Value, max: usize) -> Result<String, PageFailure> {
+    let text = value.as_str().ok_or(PageFailure::Broken)?;
+    let bare = text.split(['?', '#']).next().unwrap_or("");
+    Ok(bare.chars().take(max).collect())
+}
+
 /// A string, cut at `max` characters.
 fn string(value: &Value, max: usize) -> Result<String, PageFailure> {
-    let text = value.as_str().ok_or(PageFailure::Broken)?;
-    Ok(text.chars().take(max).collect())
+    Ok(bounded_string(value, max)?.0)
 }
 
 fn whole<T: TryFrom<u64>>(value: &Value) -> Result<T, PageFailure> {
@@ -255,7 +297,9 @@ mod tests {
 
     fn entry(number: &Value) -> Value {
         json!({
-            "number": number, "kind": "field", "name": "Name", "value": "Ada", "options": [],
+            "number": number, "kind": "field", "name": "Name",
+            "visible_name": null, "name_truncated": false,
+            "value": "Ada", "options": [],
             "secret": false, "submits": "form", "destination": null,
         })
     }
@@ -378,8 +422,31 @@ mod tests {
             let (was_seen, _) = located(&answer).expect("a place");
             item["document"] = json!(7);
             item["form"] = json!([["Name", "Ada"]]);
+            item["form_action"] = Value::Null;
             assert_eq!(seen(&was_seen), item);
         }
+    }
+
+    #[test]
+    fn overlong_names_set_truncated_and_form_action_is_stripped() {
+        let mut entry = entry(&json!(3));
+        entry["name"] = json!("a".repeat(200));
+        entry["visible_name"] = json!("Buy now");
+        let answer = json!({
+            "document": 7,
+            "item": entry,
+            "form": [["Name", "Ada"]],
+            "form_action": "https://shop.test/order?secret=1#frag",
+            "rect": { "x": 0, "y": 0, "w": 1, "h": 1 },
+        });
+        let (was_seen, _) = located(&answer).expect("a place");
+        assert_eq!(was_seen.item.name.chars().count(), MAX_NAME);
+        assert!(was_seen.item.name_truncated);
+        assert_eq!(was_seen.item.visible_name.as_deref(), Some("Buy now"));
+        assert_eq!(
+            was_seen.form_action.as_deref(),
+            Some("https://shop.test/order")
+        );
     }
 
     #[test]

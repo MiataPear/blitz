@@ -1200,6 +1200,28 @@ mod tests {
     use crate::tools::Job;
     use blitz_core::page::{Item, ItemKind, Seen, Submits};
 
+    fn test_seen(name: &str) -> Seen {
+        Seen {
+            item: Item {
+                at: ItemRef {
+                    document: 1,
+                    number: 2,
+                },
+                kind: ItemKind::Button,
+                name: name.into(),
+                visible_name: None,
+                name_truncated: false,
+                value: None,
+                options: Vec::new(),
+                secret: false,
+                submits: Submits::No,
+                destination: None,
+            },
+            form: Vec::new(),
+            form_action: None,
+        }
+    }
+
     #[test]
     fn act_approved_rejects_mismatched_agent_action_or_seen() {
         let now = Instant::now();
@@ -1231,23 +1253,7 @@ mod tests {
             search: "https://google.com/search?q={}".into(),
         };
         let (mut task, _) = Task::start(setup, now);
-        let item = Item {
-            at: ItemRef {
-                document: 1,
-                number: 2,
-            },
-            kind: ItemKind::Button,
-            name: "Buy now".into(),
-            value: None,
-            options: Vec::new(),
-            secret: false,
-            submits: Submits::No,
-            destination: None,
-        };
-        let seen = Seen {
-            item,
-            form: Vec::new(),
-        };
+        let seen = test_seen("Buy now");
         let mut other_seen = seen.clone();
         other_seen.item.name = "Other".into();
 

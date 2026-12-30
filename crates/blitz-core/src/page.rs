@@ -57,6 +57,10 @@ pub struct Item {
     pub at: ItemRef,
     pub kind: ItemKind,
     pub name: String,
+    /// Visible text when it differs from `name` (for example, `aria-label` vs button text).
+    pub visible_name: Option<String>,
+    /// Whether `name` or `visible_name` was cut short before reaching Blitz.
+    pub name_truncated: bool,
     /// `None` for secret fields.
     pub value: Option<String>,
     pub options: Vec<String>,
@@ -71,6 +75,8 @@ pub struct Item {
 pub struct Seen {
     pub item: Item,
     pub form: Vec<(String, String)>,
+    /// Where the item's form submits, without `?` or `#`, if it is in a form.
+    pub form_action: Option<String>,
 }
 
 /// One part of a page, as text with its items.

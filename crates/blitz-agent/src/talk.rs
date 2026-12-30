@@ -478,6 +478,15 @@ fn details(items: &[Item]) -> String {
         } else if let Some(value) = item.value.as_deref().filter(|value| !value.is_empty()) {
             let _ = write!(line, " holds “{}”", shown(value, MAX_LINE));
         }
+        if let Some(vis) = &item.visible_name {
+            let vis = shown(vis, MAX_LINE);
+            if !vis.is_empty() {
+                let _ = write!(line, " shows “{vis}”");
+            }
+        }
+        if item.name_truncated {
+            line.push_str(" (name cut short)");
+        }
         if let Some(to) = &item.destination {
             let _ = write!(line, " leads to {}", address(to));
         }

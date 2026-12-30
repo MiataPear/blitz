@@ -261,8 +261,8 @@ impl Rig {
         cards.len()
     }
 
-    /// Read the page itself, past all agents.
-    pub fn read_page(&mut self, tab: TabId) -> PageReading {
+    /// Read the page itself, past all agents, returning the raw [`PageAnswer`].
+    pub fn read_page_answer(&mut self, tab: TabId) -> PageAnswer {
         const MINE: RequestId = RequestId(u64::MAX);
         let read = PageRequest::Read { from: 0 };
         self.backend.page_request(tab, MINE, read);
@@ -272,14 +272,22 @@ impl Rig {
             for news in self.backend.spin_and_sync().page {
                 if let PageNews::Answer {
                     request: MINE,
-                    answer: PageAnswer::Read(reading),
+                    answer,
                     ..
                 } = news
                 {
-                    return reading;
+                    return answer;
                 }
             }
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Read the page itself, past all agents.
+    pub fn read_page(&mut self, tab: TabId) -> PageReading {
+        match self.read_page_answer(tab) {
+            PageAnswer::Read(reading) => reading,
+            other => panic!("expected Read, got {other:?}"),
         }
     }
 }
@@ -395,6 +403,8 @@ fn thing(number: u32, kind: ItemKind, name: &str) -> Item {
         at: item(number),
         kind,
         name: name.to_string(),
+        visible_name: None,
+        name_truncated: false,
         value: None,
         options: Vec::new(),
         secret: false,
@@ -429,6 +439,7 @@ fn answer(what: &PageRequest) -> PageAnswer {
             seen: Seen {
                 item: items[at.number as usize - 1].clone(),
                 form: Vec::new(),
+                form_action: None,
             },
             rect: PLACE,
         },

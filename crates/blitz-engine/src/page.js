@@ -343,6 +343,12 @@
   };
 
   // Everything that says what an item is, in the order its name is picked from.
+  const cleanWord = (word) => {
+    const text = word || "";
+    const cut = text.length > 4000;
+    const cleaned = clean(cut ? text.slice(0, 4000) : text);
+    return { text: cleaned, cut: cut || cleaned.length > NAME_LIMIT };
+  };
   const wordsOf = (el, kind) => {
     const words = [];
     const labelled = attribute(el, "aria-labelledby");
@@ -355,6 +361,8 @@
           .map((label) => (label ? textOf(label, 1000) : ""))
           .join(" "),
       );
+    } else {
+      words.push("");
     }
     words.push(attribute(el, "aria-label"));
     const labels = el.labels || [];
@@ -364,6 +372,8 @@
     if (localName(el) === "input") {
       if (kind === "button" && el.type !== "image") {
         words.push(el.value || (el.type === "button" ? "" : el.type));
+      } else {
+        words.push("");
       }
     } else {
       words.push(textOf(el, 1000));
@@ -372,7 +382,7 @@
     words.push(attribute(el, "alt") || (picture && attribute(picture, "alt")));
     words.push(attribute(el, "title"));
     words.push(attribute(el, "placeholder"));
-    return words.map((word) => clean((word || "").slice(0, 1000)));
+    return words.map(cleanWord);
   };
 
   const SECRET_WORDS = new RegExp(
@@ -390,15 +400,16 @@
         .some((word) =>
           /^(cc-.*|one-time-code|current-password|new-password)$/.test(word),
         ) ||
-      [attribute(el, "name"), attribute(el, "id"), ...words].some((word) =>
-        SECRET_WORDS.test(
-          (word || "")
-            .slice(0, 1000)
-            .replace(/([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])/g, "$1$3 $2$4")
-            .toLowerCase()
-            .replace(/[^\p{L}\p{N}]+/gu, " ")
-            .trim(),
-        ),
+      [attribute(el, "name"), attribute(el, "id"), ...words.map((word) => word.text)].some(
+        (word) =>
+          SECRET_WORDS.test(
+            (word || "")
+              .slice(0, 1000)
+              .replace(/([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])/g, "$1$3 $2$4")
+              .toLowerCase()
+              .replace(/[^\p{L}\p{N}]+/gu, " ")
+              .trim(),
+          ),
       );
     if (secret) state.secrets.add(el);
     return secret;
@@ -444,17 +455,59 @@
     }
   };
 
-  // Whether a form that only opens a page is a search. Kept, as every field of a form asks.
+  // The form's default button: the first enabled submit/image button in tree order.
+  const defaultButtonOf = (form) => {
+    for (const el of formElements(form)) {
+      if (
+        (localName(el) === "button" || localName(el) === "input") &&
+        (el.type === "submit" || el.type === "image") &&
+        !el.matches(":disabled")
+      ) {
+        return el;
+      }
+    }
+    return null;
+  };
+  // Where an item's form submits, resolved against the page and stripped of query/fragment.
+  const formActionOf = (el, kind) => {
+    const form = el.form || (el.closest && el.closest("form"));
+    if (!form) return null;
+    if (kind === "button" && el.type !== "submit" && el.type !== "image") return null;
+    let raw = null;
+    if (kind === "button") {
+      raw = attribute(el, "formaction");
+    } else if (kind === "field" || kind === "area") {
+      const def = defaultButtonOf(form);
+      if (def) raw = attribute(def, "formaction");
+    }
+    if (raw === null) raw = attribute(form, "action");
+    if (raw === null) raw = location.href;
+    let url = raw;
+    try {
+      url = new URL(raw, location.href).href;
+    } catch {
+      // Keep raw string if unparseable.
+    }
+    return String(url).split(/[?#]/)[0].slice(0, LONG_LIMIT);
+  };
+  // Whether a form that only opens a page is a plain single-field search. Kept, as every field of
+  // a form asks. Hidden inputs, extra controls, or non-search fields disqualify it.
   const searches = new Map();
   const isSearch = (form) => {
-    if (role(form) === "search") return true;
+    const hasSearchRole = role(form) === "search";
     const fields = [];
+    let hasSearchInput = false;
     for (const el of formElements(form)) {
-      if (el.type === "search") return true;
+      if (localName(el) === "input" && el.type === "hidden") return false;
       const kind = kindOf(el);
-      if (kind === "field" || kind === "area") fields.push(attribute(el, "name") || "");
+      if (!kind || kind === "button") continue;
+      if (kind !== "field") return false;
+      if (el.type === "password") return false;
+      if (el.type === "search") hasSearchInput = true;
+      fields.push(attribute(el, "name") || "");
     }
-    return fields.length === 1 && /^(q|query|search|s)$/i.test(fields[0]);
+    if (fields.length !== 1) return false;
+    return hasSearchRole || hasSearchInput || /^(q|query|search|s)$/i.test(fields[0]);
   };
   // Whether using an item sends its form. For fields that is what Enter does.
   const submitsOf = (el, kind) => {
@@ -464,10 +517,21 @@
     if (kind === "button") {
       if (el.type !== "submit" && el.type !== "image") return "no";
       method = attribute(el, "formmethod") ?? method;
-    } else if (kind !== "field" && kind !== "area") {
+    } else if (kind === "field" || kind === "area") {
+      const def = defaultButtonOf(form);
+      if (def) method = attribute(def, "formmethod") ?? method;
+    } else {
       return "no";
     }
     if (/^(post|dialog)$/i.test(method || "")) return "form";
+    const target = formActionOf(el, kind);
+    if (target) {
+      try {
+        if (new URL(target, location.href).origin !== location.origin) return "form";
+      } catch {
+        return "form";
+      }
+    }
     if (!searches.has(form)) searches.set(form, isSearch(form));
     return searches.get(form) ? "search" : "form";
   };
@@ -478,9 +542,19 @@
     const secret = isSecret(state, el, kind, words) || holdsSecret(state, el, kind);
     const { options, chosen } =
       kind === "dropdown" && !secret ? optionsOf(el) : { options: [], chosen: null };
+    const picked = words.find((word) => word.text) || { text: "", cut: false };
+    // Check visible text separately (own text / input value, else label, else alt) so a liar
+    // button with aria-label="Continue" and text "Buy now" exposes both.
+    const visible = [words[3], words[2], words[4]].find((word) => word && word.text) || null;
+    const visibleDiffers = Boolean(
+      visible && visible.text.toLowerCase() !== picked.text.toLowerCase(),
+    );
+    const nameTruncated = Boolean(picked.cut || (visibleDiffers && visible.cut));
     return {
       kind,
-      name: (words.find((word) => word) || "").slice(0, NAME_LIMIT),
+      name: picked.text.slice(0, NAME_LIMIT),
+      visible_name: visibleDiffers ? visible.text.slice(0, NAME_LIMIT) : null,
+      name_truncated: nameTruncated,
       value: secret ? null : chosen ?? valueOf(el, kind),
       options,
       secret,
@@ -540,7 +614,11 @@
         if (visible && !level.silent && kindOf(node) && boxOf(node)) {
           const item = describe(state, node);
           const number = register(state, node);
-          size += item.name.length + (item.value || "").length + (item.destination || "").length;
+          size +=
+            item.name.length +
+            (item.visible_name || "").length +
+            (item.value || "").length +
+            (item.destination || "").length;
           for (const option of item.options) size += option.length;
           const mark = `[${number} ${item.kind}] ${item.name}`.trim();
           if ((items.length && size > ITEMS_LIMIT) || !out.mark(mark)) {
@@ -743,10 +821,12 @@
     const el = itemAt(state, number);
     if (!isShown(el)) stop("Hidden");
     bringIntoView(el);
+    const item = { number, ...describe(state, el) };
     return {
       document: state.document,
-      item: { number, ...describe(state, el) },
+      item,
       form: formOf(state, el).slice(0, FIELD_LIMIT),
+      form_action: formActionOf(el, item.kind),
       rect: placeOf(el),
     };
   };
@@ -756,15 +836,25 @@
   // guard also looks at the events themselves.
 
   // Everything `Seen` says about an item, to compare.
-  const FACTS = ["kind", "name", "value", "options", "secret", "submits", "destination"];
-  const factsOf = (item, form) =>
-    JSON.stringify(pack([...FACTS.map((fact) => item[fact]), form]));
+  const FACTS = [
+    "kind",
+    "name",
+    "visible_name",
+    "name_truncated",
+    "value",
+    "options",
+    "secret",
+    "submits",
+    "destination",
+  ];
+  const factsOf = (item, form, formAction = null) =>
+    JSON.stringify(pack([...FACTS.map((fact) => item[fact]), form, formAction]));
   const looksOf = (state, el, ignored = () => false) => {
     // Kept only for one look, as a guard lasts longer than one request.
     searches.clear();
     const item = describe(state, el);
     if (ignored(el)) item.value = null;
-    return factsOf(item, formOf(state, el, ignored));
+    return factsOf(item, formOf(state, el, ignored), formActionOf(el, item.kind));
   };
   // The item, if it is exactly as it was seen.
   const seenItem = (seen, mayBeSecret) => {
@@ -778,7 +868,10 @@
     const form = formOf(state, el);
     // The person was shown only a part of it.
     if (form.length > FIELD_LIMIT) stop("Broken");
-    if (factsOf(item, form) !== factsOf(seen, seen.form)) stop("Changed");
+    const formAction = formActionOf(el, item.kind);
+    if (factsOf(item, form, formAction) !== factsOf(seen, seen.form, seen.form_action ?? null)) {
+      stop("Changed");
+    }
     return { state, el };
   };
   const checkUsable = (el, action) => {
@@ -794,8 +887,8 @@
   const coverName = (hit, el) => {
     for (let at = hit; at; at = around(at)) {
       for (let inner = el; inner; inner = around(inner)) if (inner === at) return "";
-      const name = wordsOf(at, kindOf(at) || "other").find((word) => word);
-      if (name) return name.slice(0, NAME_LIMIT);
+      const found = wordsOf(at, kindOf(at) || "other").find((word) => word.text);
+      if (found) return found.text.slice(0, NAME_LIMIT);
     }
     return "";
   };

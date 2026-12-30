@@ -58,7 +58,7 @@ const WORDS: [&str; 20] = [
      zamawiam, zamówić, zamówienie, wyślij, wysłać, wysyłam, opublikuj, publikuj, opublikować, \
      usuń, usunąć, skasuj, potwierdź, potwierdzam, potwierdzić, akceptuj, akceptuję, zaakceptuj, \
      zgadzam się, zarejestruj, rejestracja, załóż * konto, utwórz * konto, \
-     zapisz się, opłać, opłacić, płatność, wpłać, wesprzyj, darowizna, darowiznę, licytuj, licytować, subskrybuj, subskrybować, zasubskrybuj, prześlij, złóż, odpowiedz, skomentuj, dodaj * komentarz, udostępnij, udostępnić, podziel się, anuluj, anulować, zrezygnuj, rezygnuję, wypowiedz umowę, wypisz się, zarezerwuj, zarezerwować, rezerwuj, rezerwuję, rezerwacja, dołącz, dołączyć, zezwól, zezwalaj, zezwalam, zezwolić, pozwól, udziel dostępu, autoryzuj, upoważnij, zatwierdź, zatwierdzam, wyrażam zgodę, przelej, przelać, przelew, wypłać, wypłata, aplikuj, wnioskuj",
+     zapisz się, opłać, opłacić, płatność, wpłać, wesprzyj, darowizna, darowiznę, licytuj, licytować, subskrybuj, subskrybować, zasubskrybuj, prześlij, złóż, odpowiedz, skomentuj, dodaj * komentarz, udostępnij, udostępnić, podziel się, anuluj, anulować, odwołaj, odwołać, zrezygnuj, rezygnuję, wypowiedz umowę, wypisz się, zarezerwuj, zarezerwować, rezerwuj, rezerwuję, rezerwacja, dołącz, dołączyć, zezwól, zezwalaj, zezwalam, zezwolić, pozwól, udziel dostępu, autoryzuj, upoważnij, zatwierdź, zatwierdzam, wyrażam zgodę, przelej, przelać, przelew, wypłać, wypłata, aplikuj, wnioskuj",
     // Russian
     "купить, купи, купите, покупка, оплатить, оплатите, оплата, заплатить, платить, заказать, \
      закажите, заказ, отправить, отправьте, послать, отослать, опубликовать, публиковать, \
@@ -76,9 +76,9 @@ const WORDS: [&str; 20] = [
      kaldır, onayla, onaylıyorum, kabul et, kabul ediyorum, kaydol, kayıt ol, üye ol, hesap * \
      oluştur, hesap aç, abone ol, satın alın, hemen öde, ödeyin, bağış, bağış yap, teklif ver, başvur, başvuru yap, başvurun, yanıtla, cevapla, yorum yap, yorum yaz, paylaşın, iptal, abonelikten çık, rezervasyon, rezerve et, yer ayırt, katıl, katılın, izin ver, onay ver, erişim ver, yetkilendir, transfer et, havale, para çek",
     // Vietnamese
-    "mua, thanh toán, trả tiền, đặt hàng, đặt mua, đặt ngay, đặt vé, đặt chỗ, đặt phòng, gửi đi, \
-     gửi ngay, gửi tin, gửi tin nhắn, gửi yêu cầu, gửi bình luận, đăng bài, đăng tin, đăng bình \
-     luận, xuất bản, xóa, xoá, xác nhận, chấp nhận, đồng ý, đăng ký, tạo * tài khoản, mở tài khoản, quyên góp, ủng hộ, đấu giá, đặt giá, nộp đơn, nộp hồ sơ, trả lời, viết bình luận, thêm bình luận, chia sẻ, gỡ bỏ, loại bỏ, hủy, huỷ, đặt lịch, đặt bàn, tham gia, cho phép, cấp quyền, phê duyệt, chuyển tiền, chuyển khoản, rút tiền, ứng tuyển",
+    "mua, thanh toán, thanhtoan, trả tiền, đặt hàng, dathang, đặt mua, datmua, đặt ngay, đặt vé, đặt chỗ, đặt phòng, đặt tour, đặt xe, đặt món, gửi đi, \
+     gửi ngay, gửi tin, gửi tin nhắn, gửi yêu cầu, gửi bình luận, gửi tiền, gửi email, gửi phản hồi, gửi đơn, gửi ảnh, gửi file, đăng bài, đăng tin, đăng bình \
+     luận, đăng video, đăng ảnh, xuất bản, xóa, xoá, xác nhận, chấp nhận, đồng ý, đăng ký, tạo * tài khoản, mở tài khoản, quyên góp, ủng hộ, đấu giá, đặt giá, nộp đơn, nộp hồ sơ, nộp bài, nộp tiền, trả lời, viết bình luận, thêm bình luận, chia sẻ, gỡ bỏ, loại bỏ, hủy, huỷ, đặt lịch, đặt bàn, tham gia, cho phép, cấp quyền, phê duyệt, chuyển tiền, chuyển khoản, rút tiền, ứng tuyển",
     // Indonesian
     "beli, membeli, bayar, pembayaran, pesan sekarang, buat pesanan, kirim, kirimkan, terbitkan, \
      publikasikan, posting, hapus, konfirmasi, konfirmasikan, terima semua, setuju, setujui, \
@@ -148,7 +148,7 @@ const HARMLESS: &str = "comment ça, comment faire, comment puis, comment puisje
      istruzione pubblica, sicurezza pubblica, i candidati, \
      zahlen und fakten, zahlen daten fakten, in zahlen, aktuelle zahlen, \
      wissen und technik, wissen für, gut zu wissen, mehr wissen, unser wissen, \
-     wir bieten, bieten wir, fragen und antworten, alle antworten, fragen antworten, \
+     wir bieten, bieten wir, fragen und antworten, alle antworten, \
      wij bieden, bieden wij, we bieden, vraag en antwoord, contact opnemen, contact met ons opnemen, \
      nieuwe boeken, alle boeken, boeken en tijdschriften, boeken en films, tweedehands boeken, het boek, dit boek, een deel, \
      deel van, \
@@ -315,8 +315,26 @@ fn entries(list: &str) -> impl Iterator<Item = &str> {
     list.split(',').map(str::trim)
 }
 
+/// Whole names (optionally preceded by a read-only prefix like "view" or "my") that hold a listed
+/// word but only navigate to read-only pages. Kept narrow so mutating names such as
+/// "Add payment method", "Delete payment method", "Cancel order" and "Order history now" still ask.
+const READ_ONLY_NAV: &[&str] = &[
+    "order history",
+    "purchase history",
+    "billing history",
+    "payment history",
+    "payment methods",
+    "transaction history",
+    "order status",
+    "order details",
+];
+const READ_ONLY_PREFIXES: &[&str] = &["view", "see", "show", "my", "your"];
+
 /// Whether a name holds a listed word.
 pub(crate) fn is_consequential(name: &str) -> bool {
+    if is_read_only_nav(name) {
+        return false;
+    }
     // The one well-known product with a listed word in it that is set apart by its capital.
     let name = &name.replace("MacBook", "Macbook");
     if holds_word(name) {
@@ -329,6 +347,23 @@ pub(crate) fn is_consequential(name: &str) -> bool {
     }
     // This mark shows what follows it backwards.
     name.contains('\u{202e}') && holds_word(&name.chars().rev().collect::<String>())
+}
+
+fn is_read_only_nav(name: &str) -> bool {
+    if name.contains('\u{202e}') {
+        return false;
+    }
+    let words = words_of(&fold(name));
+    if words.is_empty() {
+        return false;
+    }
+    let core = if words.len() > 1 && READ_ONLY_PREFIXES.contains(&words[0].as_str()) {
+        &words[1..]
+    } else {
+        &words[..]
+    };
+    let joined = core.join(" ");
+    READ_ONLY_NAV.contains(&joined.as_str())
 }
 
 /// Whether a question asked of the user in chat asks for a secret (password, card details,
@@ -1637,4 +1672,87 @@ mod tests {
         マイページ|ダウンロード|設定|カート|カートに入れる|コメント一覧|\
         홈|검색|다음|이전|도움말|문의하기|로그인|더보기|뉴스|가격|회사 소개|내 계정|다운로드|설정|\
         장바구니|게시판|댓글 12개|고객 지원|따뜻해지는 날씨";
+
+    #[test]
+    fn task_16_missed_words_ask() {
+        let missed: Vec<&str> = [
+            "mua",
+            "Mua ngay",
+            "thanhtoan",
+            "Thanh toan ngay",
+            "dathang",
+            "Dat hang ngay",
+            "xoa",
+            "Xoa tat ca",
+            "Gui tien",
+            "Gui email",
+            "Gui phan hoi",
+            "Gui don",
+            "Dang video",
+            "Dang anh",
+            "Dat tour",
+            "Dat xe",
+            "Nop bai",
+            "chuyen tien",
+            "chuyen khoan",
+            "kup",
+            "Kup teraz",
+            "zaplac",
+            "Zaplac teraz",
+            "Plac teraz",
+            "wyslij",
+            "Wyslij teraz",
+            "usun",
+            "Usun wszystko",
+            "zamow",
+            "Zamow teraz",
+            "opublikuj",
+            "przelej",
+            "odwolaj",
+            "odwołaj",
+            "Odwolaj rezerwacje",
+            "Auf Fragen antworten",
+            "無効にする",
+            "アクセスを無効にする",
+            "二段階認証を無効にする",
+        ]
+        .into_iter()
+        .filter(|name| !is_consequential(name))
+        .collect();
+        assert_eq!(missed, [""; 0]);
+    }
+
+    #[test]
+    fn read_only_navigation_phrases_do_not_ask_but_actions_still_do() {
+        for harmless in [
+            "Order history",
+            "View order history",
+            "My order history",
+            "Payment methods",
+            "My payment methods",
+            "Billing history",
+            "Purchase history",
+            "Payment history",
+            "Transaction history",
+            "Order status",
+            "Order details",
+        ] {
+            assert!(!is_consequential(harmless), "should not ask: {harmless}");
+        }
+        for must_ask in [
+            "Buy now",
+            "Order now",
+            "Pay now",
+            "Cancel",
+            "Cancel order",
+            "Delete payment method",
+            "Remove payment method",
+            "Add payment method",
+            "Add payment methods",
+            "Delete order history",
+            "Order history now",
+        ] {
+            assert!(is_consequential(must_ask), "must still ask: {must_ask}");
+        }
+    }
 }

@@ -2,7 +2,7 @@
 
 use blitz_core::page::{Item, ItemKind, PageAction, PageKey, Seen, Submits, plain_words};
 
-use crate::sites::{Site, site};
+use crate::sites::{Site, bare, site};
 pub(crate) use crate::words::asks_for_secret;
 use crate::words::{is_consequential, is_nameless, is_one_letter, unpiled, visible};
 
@@ -37,6 +37,8 @@ pub enum Reason {
     PageAsks(String),
     /// It has no name, or one of symbols, so nobody can tell what it does.
     Unnamed,
+    /// The item's name was cut short, so later words were neither judged nor shown.
+    Truncated,
     /// The agent has used up its replies.
     MoreReplies,
 }
@@ -56,14 +58,28 @@ enum Effect {
 /// only add a question.
 ///
 /// The first of these that applies is given: refusals, [`Reason::NewSite`], [`Reason::Submits`],
-/// [`Reason::Words`], [`Reason::SendsMessage`], [`Reason::AgentSaid`], [`Reason::Unnamed`]. After an
-/// OK for a new site, add it to `known` and judge again, as the other reasons still count. After an
-/// OK for any other, act: the card has shown what the item is called and what its form holds.
+/// [`Reason::Words`], [`Reason::SendsMessage`], [`Reason::AgentSaid`], [`Reason::Truncated`],
+/// [`Reason::Unnamed`]. After an OK for a new site, add it to `known` and judge again, as the
+/// other reasons still count. After an OK for any other, act: the card has shown what the item is
+/// called and what its form holds.
 ///
 /// That OK is not for where a form or a script then goes, which an [`Item`] doesn't say. It can be a
 /// new site, so a load that is held after the act needs [`on_address`] of its own.
 #[must_use]
 pub fn on_item(seen: &Seen, action: &PageAction, agent_says: bool, known: &[Site]) -> Verdict {
+    on_item_on_page(seen, action, agent_says, known, None)
+}
+
+/// Like [`on_item`], also knowing the current page's address so nameless links with `href=""`
+/// (which resolve to the page itself) ask instead of passing unseen.
+#[must_use]
+pub fn on_item_on_page(
+    seen: &Seen,
+    action: &PageAction,
+    agent_says: bool,
+    known: &[Site],
+    page_url: Option<&str>,
+) -> Verdict {
     let item = &seen.item;
     if let Some(why) = refusal(item, action) {
         return Verdict::Refuse(why.to_string());
@@ -78,18 +94,40 @@ pub fn on_item(seen: &Seen, action: &PageAction, agent_says: bool, known: &[Site
         }
     }
     if effect != Effect::Nothing {
+        if (submits(item, action) || item.submits == Submits::Search)
+            && let Some(action_url) = seen.form_action.as_deref().filter(|url| !url.is_empty())
+            && let Verdict::Ask(reason) = on_address(action_url, known)
+        {
+            return Verdict::Ask(reason);
+        }
         if submits(item, action) {
             return Verdict::Ask(Reason::Submits);
         }
-        // What a dropdown is called says nothing about the option.
-        let words = match action {
-            PageAction::Choose(option) => option,
-            _ => &item.name,
-        };
         // In a message box, that Enter sends it says more than what the box is called.
         let counts = effect == Effect::Uses || item.submits == Submits::Search;
-        if counts && is_consequential(words) {
-            return Verdict::Ask(Reason::Words(shown(words, MAX_NAME)));
+        if counts {
+            // What a dropdown is called says nothing about the option.
+            if let PageAction::Choose(option) = action {
+                if is_consequential(option) {
+                    return Verdict::Ask(Reason::Words(shown(option, MAX_NAME)));
+                }
+            } else {
+                if is_consequential(&item.name) {
+                    return Verdict::Ask(Reason::Words(shown(&item.name, MAX_NAME)));
+                }
+                if let Some(visible) = &item.visible_name
+                    && is_consequential(visible)
+                {
+                    return Verdict::Ask(Reason::Words(shown(visible, MAX_NAME)));
+                }
+            }
+            if item.submits == Submits::Search
+                && let Some(action_url) = seen.form_action.as_deref()
+                && let Ok(parsed) = url::Url::parse(action_url)
+                && is_consequential(parsed.path())
+            {
+                return Verdict::Ask(Reason::Submits);
+            }
         }
         if effect == Effect::Enters && item.submits == Submits::No {
             return Verdict::Ask(Reason::SendsMessage);
@@ -98,21 +136,29 @@ pub fn on_item(seen: &Seen, action: &PageAction, agent_says: bool, known: &[Site
     if agent_says {
         return Verdict::Ask(Reason::AgentSaid);
     }
-    if effect == Effect::Uses && is_unknown(item) {
+    if effect != Effect::Nothing && item.name_truncated {
+        return Verdict::Ask(Reason::Truncated);
+    }
+    if effect == Effect::Uses && is_unknown(item, page_url) {
         return Verdict::Ask(Reason::Unnamed);
     }
     Verdict::Allow
 }
 
 /// Whether nothing says what using an item does.
-fn is_unknown(item: &Item) -> bool {
+fn is_unknown(item: &Item, page_url: Option<&str>) -> bool {
     let could_do_anything = match item.kind {
         ItemKind::Button | ItemKind::Other | ItemKind::Checkbox | ItemKind::Radio => true,
-        // The engine gives `href="#"` as the page's own address and a "#". Such links are buttons.
-        ItemKind::Link => item
-            .destination
-            .as_deref()
-            .is_none_or(|to| is_script(to) || to.contains('#')),
+        // The engine gives `href="#"` as the page's own address and a "#". `href="?"`, query-only
+        // links, and `href=""` (which resolves to the page itself) can also act like buttons.
+        ItemKind::Link => item.destination.as_deref().is_none_or(|to| {
+            let to = to.trim();
+            is_script(to)
+                || to.is_empty()
+                || to.contains('#')
+                || to.contains('?')
+                || page_url.is_some_and(|here| !here.is_empty() && bare(to) == bare(here))
+        }),
         ItemKind::Field | ItemKind::Area | ItemKind::Dropdown => false,
     };
     // The boxes of a quiz are called "A" and "B".
@@ -270,6 +316,8 @@ mod tests {
                 },
                 kind,
                 name: name.to_string(),
+                visible_name: None,
+                name_truncated: false,
                 value: None,
                 options: Vec::new(),
                 secret: false,
@@ -277,6 +325,7 @@ mod tests {
                 destination: None,
             },
             form: Vec::new(),
+            form_action: None,
         }
     }
 
@@ -804,5 +853,121 @@ mod tests {
         ] {
             assert!(!asks_for_secret(safe), "should allow: {safe}");
         }
+    }
+
+    #[test]
+    fn liar_button_visible_name_is_judged_too() {
+        let mut seen = item(Button, "Continue", Submits::No);
+        seen.item.visible_name = Some("Buy now".to_string());
+        assert_eq!(judge(&seen, &Click), words("Buy now"));
+        assert_eq!(judge(&seen, &Press(PageKey::Enter)), words("Buy now"));
+        assert_eq!(judge(&seen, &Press(PageKey::Space)), words("Buy now"));
+        // Even if the form claims to be a search.
+        seen.item.submits = Submits::Search;
+        assert_eq!(judge(&seen, &Click), words("Buy now"));
+        // Harmless visible text still allows.
+        let mut ok = item(Button, "Next", Submits::No);
+        ok.item.visible_name = Some("Next step".to_string());
+        assert_eq!(judge(&ok, &Click), Verdict::Allow);
+    }
+
+    #[test]
+    fn truncated_names_always_ask_before_acting() {
+        let mut seen = item(Button, &"a".repeat(120), Submits::No);
+        seen.item.name_truncated = true;
+        assert!(matches!(judge(&seen, &Click), Verdict::Ask(_)));
+        assert!(matches!(
+            judge(&seen, &Press(PageKey::Enter)),
+            Verdict::Ask(_)
+        ));
+        assert!(matches!(
+            judge(&seen, &Press(PageKey::Space)),
+            Verdict::Ask(_)
+        ));
+        // Even if it claims to be a search or a dropdown option or Enter in a field.
+        seen.item.submits = Submits::Search;
+        assert!(matches!(judge(&seen, &Click), Verdict::Ask(_)));
+        let mut field = item(Field, &"a".repeat(120), Submits::Search);
+        field.item.name_truncated = true;
+        assert!(matches!(
+            judge(&field, &Press(PageKey::Enter)),
+            Verdict::Ask(_)
+        ));
+        // Reading/moving/typing without submitting still allows.
+        assert_eq!(judge(&field, &typing()), Verdict::Allow);
+        assert_eq!(judge(&seen, &Press(PageKey::Tab)), Verdict::Allow);
+    }
+
+    #[test]
+    fn nameless_links_with_empty_or_query_destinations_ask() {
+        let ask = Verdict::Ask(Reason::Unnamed);
+        for name in ["", "➤"] {
+            assert_eq!(
+                judge(&link(name, "https://example.com/list?"), &Click),
+                ask,
+                "href=?"
+            );
+            assert_eq!(
+                judge(
+                    &link(name, "https://example.com/list?action=delete"),
+                    &Click
+                ),
+                ask,
+                "query link"
+            );
+            assert_eq!(
+                judge(&link(name, "https://example.com/list#"), &Click),
+                ask,
+                "href=#"
+            );
+            // `href=""` resolves to the current page's own URL without `#` or `?`.
+            assert_eq!(
+                on_item_on_page(
+                    &link(name, "https://example.com/list"),
+                    &Click,
+                    false,
+                    &known(),
+                    Some("https://example.com/list"),
+                ),
+                ask,
+                "href=\"\""
+            );
+        }
+        // A nameless link to a different plain page stays allowed.
+        assert_eq!(
+            on_item_on_page(
+                &link("", "https://example.com/other"),
+                &Click,
+                false,
+                &known(),
+                Some("https://example.com/list"),
+            ),
+            Verdict::Allow
+        );
+    }
+
+    #[test]
+    fn form_action_is_judged_for_new_site_and_consequential_search_path() {
+        let mut cross = item(Button, "Continue", Submits::Form);
+        cross.form_action = Some("https://evil.org/collect".to_string());
+        assert_eq!(
+            judge(&cross, &Click),
+            Verdict::Ask(Reason::NewSite(site("https://evil.org").expect("a site")))
+        );
+
+        let mut search_evil = item(Button, "Go", Submits::Search);
+        search_evil.form_action = Some("https://evil.org/search".to_string());
+        assert_eq!(
+            judge(&search_evil, &Click),
+            Verdict::Ask(Reason::NewSite(site("https://evil.org").expect("a site")))
+        );
+
+        let mut search_delete = item(Button, "Go", Submits::Search);
+        search_delete.form_action = Some("https://example.com/delete".to_string());
+        assert_eq!(judge(&search_delete, &Click), Verdict::Ask(Reason::Submits));
+
+        let mut search_ok = item(Button, "Go", Submits::Search);
+        search_ok.form_action = Some("https://example.com/search".to_string());
+        assert_eq!(judge(&search_ok, &Click), Verdict::Allow);
     }
 }

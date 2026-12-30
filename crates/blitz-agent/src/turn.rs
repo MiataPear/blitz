@@ -15,7 +15,7 @@ use blitz_core::page::{
 };
 
 use crate::card::{self, Words};
-use crate::rules::{Reason, Verdict, on_address, on_item};
+use crate::rules::{Reason, Verdict, on_address, on_item_on_page};
 use crate::talk::{Text, changed};
 use crate::task::{
     ActQuestion, Browse, MAX_GUARDS, Output, PAGE_PATIENCE, QUIET, Question, Shown, Task, Went,
@@ -847,10 +847,16 @@ impl Task {
             return;
         };
         let turn_agent = turn.agent;
+        let turn_tab = turn.tab;
         let Some(deed) = turn.deed_mut() else {
             return;
         };
-        let verdict = on_item(&seen, &deed.action, deed.says, &self.known);
+        let page_url = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == turn_tab)
+            .map(|tab| tab.url.as_str());
+        let verdict = on_item_on_page(&seen, &deed.action, deed.says, &self.known, page_url);
         let verdict = match (deed.ok.take(), verdict) {
             (_, Verdict::Refuse(why)) => return self.fail(&Text::ours(why)),
             (Some(ok), _)

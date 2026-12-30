@@ -6,7 +6,7 @@
 use blitz_core::page::{HeldWhat, Item, ItemKind, PageAction, PageKey, Seen, Submits};
 
 use crate::rules::{Reason, shown};
-use crate::sites::Site;
+use crate::sites::{Site, bare};
 use crate::words::{is_consequential, is_nameless};
 
 const MAX_NAME: usize = 80;
@@ -125,7 +125,24 @@ pub(crate) fn act(
     }
     if let Reason::NewSite(to) = reason {
         detail.push(format!("{} wants to {deed} on {site}.", called_first(name)));
-        detail.extend(item.destination.as_deref().map(whole_address));
+        if let Some(vis) = &item.visible_name {
+            let vis_shown = shown(vis, MAX_NAME);
+            if !vis_shown.is_empty() && vis_shown != shown(&item.name, MAX_NAME) {
+                detail.push(format!("Visible text: {}", quoted(vis, MAX_NAME)));
+            }
+        }
+        if item.name_truncated {
+            detail
+                .push("Its name was cut short, so Blitz can’t tell all that it says.".to_string());
+        }
+        if let Some(to_url) = item.destination.as_deref() {
+            detail.push(whole_address(to_url));
+        } else if let Some(action_url) = seen.form_action.as_deref().filter(|s| !s.is_empty()) {
+            detail.push(format!(
+                "Form goes to: {}",
+                shown(&bare(action_url), MAX_ADDRESS)
+            ));
+        }
         return card(format!("Let {agent} go to {to}?"), &detail);
     }
     match reason {
@@ -140,11 +157,32 @@ pub(crate) fn act(
         Reason::Words(_) => {
             let part = match action {
                 PageAction::Choose(option) => asked_part(option, MAX_VALUE),
-                _ => asked_part(&item.name, MAX_NAME),
+                _ => asked_part(&item.name, MAX_NAME).or_else(|| {
+                    item.visible_name
+                        .as_deref()
+                        .and_then(|v| asked_part(v, MAX_NAME))
+                }),
             };
             detail.extend(part.map(|part| format!("It also says: {}", quoted(&part, MAX_PART))));
         }
         _ => {}
+    }
+    if let Some(vis) = &item.visible_name {
+        let vis_shown = shown(vis, MAX_NAME);
+        if !vis_shown.is_empty() && vis_shown != shown(&item.name, MAX_NAME) {
+            detail.push(format!("Visible text: {}", quoted(vis, MAX_NAME)));
+        }
+    }
+    if item.name_truncated {
+        detail.push("Its name was cut short, so Blitz can’t tell all that it says.".to_string());
+    }
+    if (*reason == Reason::Submits || item.submits == Submits::Form)
+        && let Some(action_url) = seen.form_action.as_deref().filter(|s| !s.is_empty())
+    {
+        detail.push(format!(
+            "Form goes to: {}",
+            shown(&bare(action_url), MAX_ADDRESS)
+        ));
     }
     if is_nameless(&item.name) {
         detail.push("It has no name, so Blitz can’t tell what it does.".to_string());

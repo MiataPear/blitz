@@ -39,6 +39,8 @@ fn item(number: u32, kind: ItemKind, name: &str) -> Item {
         },
         kind,
         name: name.into(),
+        visible_name: None,
+        name_truncated: false,
         value: None,
         options: Vec::new(),
         secret: false,
@@ -85,6 +87,7 @@ struct Play {
     active: Option<TabId>,
     page: PageReading,
     form: Vec<(String, String)>,
+    form_action: Option<String>,
     /// Whether the page answers by itself.
     answers: bool,
     /// Everything that came out, and when.
@@ -121,6 +124,7 @@ impl Play {
             active: Some(TAB),
             page: shop(),
             form: Vec::new(),
+            form_action: None,
             answers: true,
             log: Vec::new(),
             calls: 0,
@@ -194,6 +198,7 @@ impl Play {
                     seen: Seen {
                         item: item.clone(),
                         form: self.form.clone(),
+                        form_action: self.form_action.clone(),
                     },
                     rect: PageRect {
                         x: 1.0,
@@ -2326,6 +2331,30 @@ fn look_alike_quotes_can_not_close_a_quoted_name() {
 }
 
 #[test]
+fn card_shows_visible_name_truncation_and_bare_form_target() {
+    let mut play = Play::reading();
+    play.page.items[0].name = "Continue".into();
+    play.page.items[0].visible_name = Some("Buy now".into());
+    play.page.items[0].name_truncated = true;
+    play.page.items[0].submits = Submits::Form;
+    play.form = vec![("Item".into(), "Lamp".into())];
+    play.form_action = Some("https://shop.com/order?token=SECRET#frag".into());
+    let out = play.run("click", &json!({"item": 1}));
+    let (title, detail) = cards(&out).remove(0);
+    assert!(title.contains("Continue"), "{title}");
+    assert!(detail.contains("Visible text: “Buy now”"), "{detail}");
+    assert!(detail.contains("cut short"), "{detail}");
+    assert!(
+        detail.contains("Form goes to: https://shop.com/order"),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains("SECRET") && !detail.contains("#frag"),
+        "{detail}"
+    );
+}
+
+#[test]
 fn a_card_shows_the_word_that_it_asks_about() {
     let long = format!(
         "{} and then delete my account",
@@ -3017,6 +3046,7 @@ impl Watch {
         Seen {
             item,
             form: vec![("Amount".into(), amount.into())],
+            form_action: None,
         }
     }
 
@@ -4013,6 +4043,7 @@ fn any_order_of_replies_keeps_one_action_at_a_time() {
                                             seen: Seen {
                                                 item: item.clone(),
                                                 form: Vec::new(),
+                                                form_action: None,
                                             },
                                             rect: PageRect {
                                                 x: 1.0,
@@ -4254,6 +4285,7 @@ fn pausing_stops_before_the_next_action() {
                 seen: Seen {
                     item: shop().items[0].clone(),
                     form: Vec::new(),
+                    form_action: None,
                 },
                 rect: PageRect {
                     x: 1.0,
@@ -4448,6 +4480,7 @@ fn actions_wait_for_their_tab_but_reading_does_not() {
     let seen = Seen {
         item: shop().items[0].clone(),
         form: Vec::new(),
+        form_action: None,
     };
     let rect = PageRect {
         x: 1.0,
