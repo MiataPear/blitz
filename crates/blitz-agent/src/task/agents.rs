@@ -369,6 +369,15 @@ impl Task {
     }
 
     fn ask_user(&mut self, index: usize, question: &str) {
+        let cleaned = shown(question, MAX_SAID);
+        if cleaned.is_empty() {
+            return self.answer(
+                index,
+                Went::Failed,
+                &Text::ours("Not asked: the question is empty."),
+                None,
+            );
+        }
         if asks_for_secret(question) {
             let text = Text::ours(
                 "Not asked: never ask the user for passwords, card details, security codes, PINs, \
@@ -382,12 +391,10 @@ impl Task {
             return;
         };
         let name = agent.name.clone();
-        let question = shown(question, MAX_SAID);
         agent.state = State::AskingUser;
         self.show_activity(index, "Waiting for your answer");
-        self.out.push(Output::Show(Shown::Said(format!(
-            "{name} asks: {question}"
-        ))));
+        self.out
+            .push(Output::Show(Shown::Said(format!("{name} asks: {cleaned}"))));
     }
 
     /// Give an agent the outcome of its running call. `about` is the tab that `text` tells of.

@@ -399,6 +399,8 @@ pub struct Task {
     pub(crate) owned_tabs: HashSet<TabId>,
     /// Set while waiting for `Input::Tabs` to report the new tab created by `Browse::NewTab`.
     pub(crate) opening_tab: Option<(usize, HashSet<TabId>)>,
+    /// Set while waiting for `Input::Tabs` to confirm `Browse::Switch`.
+    pub(crate) switching_to: Option<TabId>,
     /// Whether the person is currently typing somewhere in Blitz.
     pub(crate) is_typing: bool,
     /// The tab that should be active unless the person moved away themselves.
@@ -470,6 +472,7 @@ impl Task {
             turned_away: HashMap::new(),
             owned_tabs: HashSet::new(),
             opening_tab: None,
+            switching_to: None,
             is_typing: false,
             expected_active: active,
             user_moved_away: false,
@@ -698,7 +701,10 @@ impl Task {
     fn on_tabs(&mut self, tabs: Vec<TabInfo>, active: Option<TabId>, now: Instant) {
         let before = std::mem::replace(&mut self.tabs, tabs);
         self.active = active;
-        if let Some((agent, before_ids)) = self.opening_tab.take() {
+        if self.is_over {
+            self.opening_tab = None;
+            self.switching_to = None;
+        } else if let Some((agent, before_ids)) = self.opening_tab.take() {
             let new_tab = self
                 .tabs
                 .iter()
@@ -716,6 +722,13 @@ impl Task {
             } else {
                 self.fail_opening_tab();
             }
+        } else if let Some(target) = self.switching_to.take() {
+            if active == Some(target) {
+                self.expected_active = Some(target);
+                self.user_moved_away = false;
+            }
+            // If the switch didn't take effect (e.g. target was unshared/closed), don't treat
+            // staying on the old tab as the user moving away.
         } else if active != self.expected_active {
             let expected_still_open = self
                 .expected_active
@@ -848,16 +861,17 @@ impl Task {
                 } else {
                     (None, now)
                 };
+                let is_known_open = self.info(tab).is_some();
                 let is_ending = guard.is_ending || self.is_over;
                 let guard = Guarded {
                     agent,
                     act,
                     last,
                     is_ending,
-                    is_open: self.info(tab).is_some(),
+                    is_open: is_known_open,
                 };
                 self.guards.insert(tab, guard);
-                if !is_ending {
+                if !is_ending && is_known_open {
                     self.owned_tabs.insert(tab);
                     self.tell(
                         agent,
@@ -1054,6 +1068,8 @@ impl Task {
             return;
         }
         self.is_over = true;
+        self.opening_tab = None;
+        self.switching_to = None;
         self.refuse_all(now, |_| true);
         self.turn = None;
         self.queue.clear();

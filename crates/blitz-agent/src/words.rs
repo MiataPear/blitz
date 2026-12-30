@@ -341,7 +341,17 @@ pub(crate) fn asks_for_secret(text: &str) -> bool {
     if latin != text && text_asks_for_secret(&latin) {
         return true;
     }
-    text.contains('\u{202e}') && text_asks_for_secret(&text.chars().rev().collect::<String>())
+    if text.contains('\u{202e}') {
+        let rev: String = text.chars().rev().collect();
+        if text_asks_for_secret(&rev) {
+            return true;
+        }
+        let rev_latin: String = rev.chars().map(latin_twin).collect();
+        if rev_latin != rev && text_asks_for_secret(&rev_latin) {
+            return true;
+        }
+    }
+    false
 }
 
 const SECRET_SINGLE_WORDS: &[&str] = &[
@@ -355,6 +365,7 @@ const SECRET_SINGLE_WORDS: &[&str] = &[
     "pwd",
     "cvv",
     "cvc",
+    "csc",
     "cid",
     "otp",
     "totp",
@@ -396,8 +407,15 @@ const SECRET_PHRASES: &[&str] = &[
     "recovery code",
     "backup code",
     "two factor code",
+    "sms code",
+    "email code",
+    "login code",
+    "4 digit code",
+    "6 digit code",
+    "8 digit code",
     "pin code",
     "pin number",
+    "the pin",
     "your pin",
     "enter pin",
     "enter your pin",
@@ -410,6 +428,8 @@ const SECRET_PHRASES: &[&str] = &[
     "secret key",
     "secret code",
     "private key",
+    "recovery key",
+    "master key",
     "ssh key",
     "client secret",
     "access token",
@@ -425,6 +445,8 @@ const SECRET_PHRASES: &[&str] = &[
     "sort code",
     "social security",
     "mot de passe",
+    "code de securite",
+    "codigo de seguridad",
     "numero de tarjeta",
     "numero de carte",
     "numero do cartao",
@@ -470,32 +492,45 @@ const SECRET_SUBSTRINGS: &[&str] = &[
     "카드번호",
 ];
 
+/// Lowercase/accent/homoglyph-folded word tokenizer WITHOUT `fold()`'s camelCase or digit/letter
+/// seam splitting, so `"2FA"`, `"passWord"`, `"oTp"`, `"cVv"`, `"mFa"` stay single words.
+fn secret_words(text: &str) -> Vec<String> {
+    let mut norm = String::with_capacity(text.len());
+    for c in text.chars().filter(|c| !is_unseen(*c)).map(plain) {
+        if is_mark(c) {
+            continue;
+        }
+        for lower in c.to_lowercase().filter(|c| !is_mark(*c)) {
+            match SAME.iter().find(|(_, others)| others.contains(lower)) {
+                Some((same, _)) => norm.push_str(same),
+                None => norm.push(lower),
+            }
+        }
+    }
+    norm.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
 fn text_asks_for_secret(text: &str) -> bool {
-    // Strip invisible characters so "p\u{200b}assword" stays one word, then fold lookalikes/accents.
+    // Strip invisible characters so "p\u{200b}assword" stays one word.
     let cleaned: String = text.chars().filter(|c| !is_unseen(*c)).map(plain).collect();
     let lower_cleaned = cleaned.to_lowercase();
     if SECRET_SUBSTRINGS.iter().any(|s| lower_cleaned.contains(s)) {
         return true;
     }
-    let folded = fold(&cleaned);
-    let words: Vec<String> = folded
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    if words
-        .iter()
-        .any(|w| SECRET_SINGLE_WORDS.iter().any(|s| w == &fold(s)))
-    {
+    let words = secret_words(&cleaned);
+    if words.iter().any(|w| {
+        SECRET_SINGLE_WORDS
+            .iter()
+            .any(|s| w == &secret_words(s).join(""))
+    }) {
         return true;
     }
     let padded = format!(" {} ", words.join(" "));
     SECRET_PHRASES.iter().any(|phrase| {
-        let needle = fold(phrase)
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let needle = secret_words(phrase).join(" ");
         padded.contains(&format!(" {needle} "))
     })
 }

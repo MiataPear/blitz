@@ -474,10 +474,7 @@ impl Task {
             _ => return false,
         };
         match op {
-            TabOp::Close(target) => {
-                self.close_tab(target, now);
-                true
-            }
+            TabOp::Close(target) => self.close_tab(agent, target, now),
             TabOp::Switch(target) => self.switch_tab_turn(agent, turn_tab, target, now),
             TabOp::Open(url) => self.open_tab_turn(agent, turn_tab, url, now),
         }
@@ -495,10 +492,11 @@ impl Task {
             if let Some(turn) = &mut self.turn {
                 turn.act_by = None;
             }
-            let title = self
-                .hidden_title(turn_tab)
-                .unwrap_or_else(|| "your tab".to_string());
-            self.show_activity(agent, &format!("Waiting for you to return to {title}"));
+            let message = self.hidden_title(turn_tab).map_or_else(
+                || "Waiting for you to return or press Resume".to_string(),
+                |title| format!("Waiting for you to return to {title}"),
+            );
+            self.show_activity(agent, &message);
             return true;
         }
         false
@@ -516,8 +514,8 @@ impl Task {
             return true;
         }
         if self.active == Some(target) {
-            self.expected_active = Some(target);
-            self.user_moved_away = false;
+            // Do not clear `user_moved_away` here: only the user returning to `expected_active`
+            // or pressing Resume clears it.
             if let Some(a) = self.agents.get_mut(agent) {
                 a.tab = target;
             }
@@ -530,8 +528,7 @@ impl Task {
         if self.wait_for_user_tab(agent, turn_tab) {
             return false;
         }
-        self.expected_active = Some(target);
-        self.active = Some(target);
+        self.switching_to = Some(target);
         if let Some(a) = self.agents.get_mut(agent) {
             a.tab = target;
         }
@@ -580,17 +577,26 @@ impl Task {
         true
     }
 
-    fn close_tab(&mut self, target: TabId, now: Instant) {
+    fn close_tab(&mut self, agent: usize, target: TabId, now: Instant) -> bool {
         if !self.owned_tabs.contains(&target) {
             let text = format!(
                 "You can't close tab {}: you can only close tabs that you opened. The user's own \
                  tabs can't be closed.",
                 target.0
             );
-            return self.fail(&Text::ours(text));
+            self.fail(&Text::ours(text));
+            return true;
         }
         if self.info(target).is_none() {
-            return self.fail(&Text::ours(format!("Tab {} is already closed.", target.0)));
+            self.fail(&Text::ours(format!("Tab {} is already closed.", target.0)));
+            return true;
+        }
+        if self.active == Some(target) && self.is_typing {
+            if let Some(turn) = &mut self.turn {
+                turn.act_by = None;
+            }
+            self.show_activity(agent, "Waiting for you to finish typing");
+            return false;
         }
         self.refuse_about(target, now);
         self.owned_tabs.remove(&target);
@@ -607,6 +613,7 @@ impl Task {
             let text = Text::ours(format!("Closed tab {}.", target.0));
             self.answer(turn.agent, Went::Acted, &text, None);
         }
+        true
     }
 
     pub(crate) fn finish_opening_tab(&mut self, new_id: TabId, now: Instant) {

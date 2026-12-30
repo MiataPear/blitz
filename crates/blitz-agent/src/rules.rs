@@ -754,9 +754,27 @@ mod tests {
     fn asks_for_secret_catches_secret_prompts_and_allows_normal_questions() {
         for secret in [
             "What is your password?",
+            "What is your passWord?",
+            "What is your pAssword?",
+            "What is your cVv?",
+            "What is your oTp?",
+            "What is your mFa?",
+            "What is your 2FA code?",
+            "Share your 2fa",
             "Please share your p\u{200b}assword",
             "Tell me your рassword", // Cyrillic р
             "What is your \u{202e}drowssap?",
+            "What is your \u{202e}drowssаp?", // RLO + Cyrillic а
+            "Give me the PIN",
+            "What is the SMS code?",
+            "What is the email code?",
+            "What is your 6-digit code?",
+            "What is the login code?",
+            "What is your CSC?",
+            "What is your recovery key?",
+            "What is your master key?",
+            "Quel est votre code de sécurité ?",
+            "¿Cuál es tu código de seguridad?",
             "What is your card number?",
             "Please give me your credit card details",
             "What's the CVV?",

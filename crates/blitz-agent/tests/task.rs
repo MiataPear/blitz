@@ -4596,6 +4596,9 @@ fn opening_a_tab_on_a_new_site_asks() {
 fn a_window_from_an_agents_click_is_guarded_and_shared() {
     let mut play = Play::reading();
     play.run("click", &json!({"item": 1}));
+    // Real app sends Tabs before Page(Opened).
+    play.tabs.push(tab(7, "https://shop.com/popup"));
+    play.tabs_changed();
     let out = play.put(Input::Page(PageNews::Opened {
         tab: TabId(7),
         opener: TAB,
@@ -4606,9 +4609,6 @@ fn a_window_from_an_agents_click_is_guarded_and_shared() {
             .any(|o| matches!(o, Output::Browse(Browse::Close(TabId(7))))),
         "must not close window within MAX_GUARDS"
     );
-    // Tell the task the app shared tab 7, then agent should be informed it can use/close it.
-    play.tabs.push(tab(7, "https://shop.com/popup"));
-    play.tabs_changed();
     play.call("list_tabs", &json!({}));
     assert!(
         play.messages()
@@ -4669,12 +4669,13 @@ fn agents_close_only_their_own_tabs() {
 fn close_tab_closes_before_unguarding() {
     let mut play = Play::reading();
     play.run("click", &json!({"item": 1}));
+    // Real app sends Tabs before Page(Opened).
+    play.tabs.push(tab(7, "https://shop.com/popup"));
+    play.tabs_changed();
     play.put(Input::Page(PageNews::Opened {
         tab: TabId(7),
         opener: TAB,
     }));
-    play.tabs.push(tab(7, "https://shop.com/popup"));
-    play.tabs_changed();
 
     let out = play.run("close_tab", &json!({"tab": 7}));
     let close_at = out
@@ -4872,4 +4873,204 @@ fn ask_user_refuses_to_ask_for_secrets() {
             "expected explanation for {prompt}: {told}"
         );
     }
+}
+
+#[test]
+fn stop_while_opening_tab_does_not_guard_or_leak() {
+    let mut play = Play::reading();
+    // Click without waiting out AFTERMATH (1s) so Stop leaves tab 1's guard ending (`!is_done`).
+    play.call("click", &json!({"item": 1}));
+    play.wait(ms(1_000));
+    let out = play.call("open_tab", &json!({"address": "https://shop.com/cart"}));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::NewTab(_)))),
+        "expected Browse::NewTab: {out:?}"
+    );
+    // Stop arrives while opening_tab is pending and guard on tab 1 is still ending.
+    play.put(Input::Stop);
+    play.tabs.push(tab(9, "https://shop.com/cart"));
+    let out = play.tabs_changed();
+    assert!(
+        !play.task.guards(TabId(9)),
+        "stopped task must not guard tab 9 opened after Stop"
+    );
+    assert!(
+        !play.task.owns(TabId(9)),
+        "stopped task must not own tab 9 opened after Stop"
+    );
+    assert!(
+        !out.iter().any(|o| {
+            *o == Output::Guard {
+                tab: TabId(9),
+                on: true,
+            }
+        }),
+        "must not emit Guard(9, true) after Stop: {out:?}"
+    );
+    let out = play.wait(ms(2_000));
+    assert!(
+        done(&out).is_some()
+            || play
+                .log
+                .iter()
+                .any(|(_, o)| matches!(o, Output::Done { .. })),
+        "stopped task must still reach Output::Done"
+    );
+}
+
+#[test]
+fn switch_tab_to_users_tab_does_not_clear_user_moved_away() {
+    let now = Instant::now();
+    let setup = Setup {
+        request: "Compare tabs".into(),
+        plan: Plan {
+            agents: vec![
+                Job {
+                    name: "One".into(),
+                    work: "First".into(),
+                },
+                Job {
+                    name: "Two".into(),
+                    work: "Second".into(),
+                },
+            ],
+            steps: vec!["Step".into()],
+        },
+        tabs: vec![
+            tab(1, "https://shop.com/a"),
+            tab(2, "https://shop.com/b"),
+            tab(3, "https://shop.com/c"),
+        ],
+        active: Some(TabId(1)),
+        search: "https://google.com/search?q={}".into(),
+    };
+    let (mut task, _) = Task::start(setup, now);
+    // User moves from tab 1 to tab 2.
+    task.handle(
+        Input::Tabs {
+            tabs: vec![
+                tab(1, "https://shop.com/a"),
+                tab(2, "https://shop.com/b"),
+                tab(3, "https://shop.com/c"),
+            ],
+            active: Some(TabId(2)),
+        },
+        now,
+    );
+    // Agent 0 targets tab 2 (where the user already is) — must NOT clear user_moved_away.
+    task.handle(
+        Input::Replied {
+            agent: 0,
+            text: String::new(),
+            calls: vec![Call {
+                id: "s0".into(),
+                name: "switch_tab".into(),
+                arguments: json!({"tab": 2}).to_string(),
+            }],
+        },
+        now,
+    );
+    // Agent 1 tries to switch away to tab 3 — must STILL wait!
+    let out = task.handle(
+        Input::Replied {
+            agent: 1,
+            text: String::new(),
+            calls: vec![Call {
+                id: "s1".into(),
+                name: "switch_tab".into(),
+                arguments: json!({"tab": 3}).to_string(),
+            }],
+        },
+        now,
+    );
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Switch(TabId(3))))),
+        "must not yank user away from tab 2 after agent 0 targeted tab 2: {out:?}"
+    );
+}
+
+#[test]
+fn failed_switch_tab_does_not_set_user_moved_away() {
+    let mut play = Play::with(
+        "Compare tabs",
+        vec![
+            tab(1, "https://shop.com/a"),
+            tab(2, "https://shop.com/b"),
+            tab(3, "https://shop.com/c"),
+        ],
+    );
+    play.call("switch_tab", &json!({"tab": 2}));
+    // Simulate app returning early without switching (active stays tab 1).
+    play.active = Some(TabId(1));
+    play.tabs_changed();
+    play.wait(ms(1_000));
+
+    // Subsequent switch_tab to tab 3 must NOT be blocked by a spurious user_moved_away.
+    let out = play.run("switch_tab", &json!({"tab": 3}));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Switch(TabId(3))))),
+        "failed switch_tab should not spuriously block future switches: {out:?}"
+    );
+}
+
+#[test]
+fn close_tab_waits_while_typing_on_active_tab() {
+    let mut play = Play::reading();
+    play.run("open_tab", &json!({"address": "https://shop.com/cart"}));
+    play.tabs.push(tab(9, "https://shop.com/cart"));
+    play.active = Some(TabId(9));
+    play.tabs_changed();
+    play.wait(ms(1_000));
+
+    play.put(Input::Typing(true));
+    let out = play.run("close_tab", &json!({"tab": 9}));
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Close(TabId(9))))),
+        "must not close active tab while user is typing: {out:?}"
+    );
+
+    let out = play.put(Input::Typing(false));
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::Browse(Browse::Close(TabId(9))))),
+        "should close tab once typing stops: {out:?}"
+    );
+}
+
+#[test]
+fn ask_user_rejects_blank_question() {
+    let mut play = Play::new();
+    let out = play.run("ask_user", &json!({"question": "   "}));
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Output::Show(Shown::Said(s)) if s.contains("asks:"))),
+        "must not show blank question: {out:?}"
+    );
+    assert!(
+        out.iter().any(|o| matches!(o, Output::Ask { .. })),
+        "blank question should return error to agent instead of blocking: {out:?}"
+    );
+}
+
+#[test]
+fn page_opened_only_owns_tab_if_present_in_tabs() {
+    let mut play = Play::reading();
+    play.run("click", &json!({"item": 1}));
+    // Tab 7 is NOT in play.tabs yet.
+    play.put(Input::Page(PageNews::Opened {
+        tab: TabId(7),
+        opener: TAB,
+    }));
+    assert!(
+        play.task.guards(TabId(7)),
+        "unknown opened tab must still be guarded"
+    );
+    assert!(
+        !play.task.owns(TabId(7)),
+        "must not own opened tab that is not in tabs yet"
+    );
 }
