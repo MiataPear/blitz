@@ -15,10 +15,10 @@ pub mod access;
 pub mod agent;
 pub mod butterfly;
 pub mod chat;
-pub mod clock;
 pub mod cursor;
 pub mod expenses;
 pub mod field;
+mod flock;
 pub mod geometry;
 pub mod icons;
 pub mod model;
@@ -29,18 +29,19 @@ pub mod state;
 pub mod text;
 pub mod theme;
 pub mod voice;
+mod wings;
 
 pub use access::{access_tree, target_for_node};
 pub use agent::{
     Agent, AgentCommand, AgentEvent, Approval, CursorStyle, StepState, Task, TaskFile, TaskStatus,
 };
-pub use blitz_runtime::blitz_config::SearchEngine;
+pub use blitz_runtime::blitz_config::{SearchEngine, Shortcut};
 pub use chat::{ChatCommand, ChatEvent, ConnectForm, ConnectRequest, ConnectStatus, ModelInfo};
 pub use cursor::{PageCursor, TRAVEL};
 pub use expenses::{EXPENSES_URL, ExpensesPage};
 pub use model::{
     DownloadItem, DownloadState, NEW_TAB_URL, PageDialog, PageDropdown, PageError, PageItem,
-    Protection, UiModel, WindowControlsStyle,
+    Protection, UiModel, WindowControlsStyle, default_shortcuts,
 };
 pub use paint::Artwork;
 pub use scene::{ContextMenu, FieldAction, MIN_WINDOW, Target};
@@ -49,3 +50,4 @@ pub use state::{
     UiState, WindowCommand,
 };
 pub use voice::{Attachment, VoiceCommand, VoiceInput, VoicePhase};
+pub use wings::warm_up;

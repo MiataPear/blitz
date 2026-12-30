@@ -1948,13 +1948,13 @@ fn a_window_that_cant_paint_lets_the_app_sleep() {
     let past = now.checked_sub(Duration::from_secs(5));
     let soon = now + Duration::from_millis(16);
     let shown = can_paint(true, (1440, 900));
-    assert_eq!(wake_up(due, past, None, shown, now), (due, true));
-    assert_eq!(wake_up(due, Some(soon), None, shown, now), (soon, false));
-    assert_eq!(wake_up(due, None, Some(soon), shown, now), (soon, false));
+    assert_eq!(wake_up(due, past, shown, now), (due, true));
+    assert_eq!(wake_up(due, Some(soon), shown, now), (soon, false));
+    assert_eq!(wake_up(due, None, shown, now), (due, false));
     // Minimized or covered, the last frame was long ago and there is no next.
     for (is_visible, size) in [(true, (0, 0)), (true, (1440, 0)), (false, (1440, 900))] {
         let hidden = can_paint(is_visible, size);
-        assert_eq!(wake_up(due, past, past, hidden, now), (due, false));
+        assert_eq!(wake_up(due, past, hidden, now), (due, false));
     }
 }
 
@@ -1977,7 +1977,7 @@ fn a_task_is_still_woken_while_the_window_is_minimized() {
     let hidden = can_paint(true, (0, 0));
     let past = now.checked_sub(Duration::from_secs(5));
     let due = next_minute.min(at);
-    assert_eq!(wake_up(due, past, past, hidden, now), (at, false));
+    assert_eq!(wake_up(due, past, hidden, now), (at, false));
     // Woken then, it goes on.
     play.rig.later(at - now + Duration::from_millis(1));
     play.until_asked();

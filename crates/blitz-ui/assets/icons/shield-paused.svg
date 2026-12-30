@@ -1,8 +1,7 @@
-<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="20.95" height="22.45" viewBox="0 0 20.95 22.45" fill="none" xmlns="http://www.w3.org/2000/svg">
-<g id="shield-check">
-<path id="Vector" d="M12 2.5L20 5.5V11.2C20 15.6 17.1 19.2 12 21.5C6.9 19.2 4 15.6 4 11.2V5.5L12 2.5Z" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" stroke="#B0B2BD"/>
-<g id="Slash">
-<path id="Vector_2" d="M2.5 2.5L13.5 16.5" stroke-width="1.5" stroke-linecap="round" stroke="#B0B2BD"/>
-</g>
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="19.9" height="20.9" viewBox="0 0 19.9 20.9" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="shield-paused">
+<path id="Vector_1" d="M6.23 2.35L9.95 0.95L17.95 3.95L17.95 9.65C17.95 10.95 17.70 12.18 17.21 13.33" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" stroke="#B0B2BD"/>
+<path id="Vector_2" d="M13.21 18.09C12.25 18.78 11.16 19.40 9.95 19.95C4.85 17.65 1.95 14.05 1.95 9.65L1.95 6.83" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" stroke="#B0B2BD"/>
+<path id="Vector_3" d="M1.65 2.15L18.25 18.75" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" stroke="#B0B2BD"/>
 </g>
 </svg>

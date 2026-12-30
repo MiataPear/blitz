@@ -1,12 +1,14 @@
 //! The task that Bolt's agents work on: how it starts, pauses and ends, and the card with their
 //! question.
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use super::{AiStatus, Key, Message, Ui, UiCommand, UiState};
 use crate::agent::{AgentCommand, Approval, Task, TaskStatus};
 use crate::model::UiModel;
 use crate::scene::{BODY_TEXT, READING_LINE, READING_TEXT, Target, approval_text_width};
+use crate::text::Wrapped;
 
 /// The question on screen, with its text broken into lines. Layout happens far more often than a
 /// new question, and a page decides how long this is.
@@ -15,8 +17,8 @@ pub(crate) struct Card {
     pub(crate) approval: Approval,
     /// The width that the lines are for.
     width: f32,
-    pub(crate) title: Vec<String>,
-    pub(crate) detail: Vec<String>,
+    pub(crate) title: Rc<Wrapped>,
+    pub(crate) detail: Rc<Wrapped>,
     pub(crate) scroll: f32,
 }
 
@@ -104,14 +106,12 @@ impl Ui {
             return;
         }
         let scroll = old.filter(|_| is_same).map_or(0.0, |card| card.scroll);
-        let mut lines = |text: &str, style| -> Vec<String> {
+        let mut lines = |text: &str, style| {
             if text.is_empty() {
-                return Vec::new();
+                Rc::default()
+            } else {
+                self.text.wrap(text, style, width)
             }
-            let lines = self.text.wrap(text, style, width).into_iter();
-            lines
-                .map(|line| text[line].trim_end().to_string())
-                .collect()
         };
         self.state.card = Some(Card {
             title: lines(&approval.title, BODY_TEXT),

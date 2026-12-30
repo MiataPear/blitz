@@ -5,7 +5,9 @@ use blitz_runtime::blitz_core::TabId;
 
 use super::{PopoverEntry, PopoverSpec, Row, RowAction, Scene, Target};
 use crate::geometry::Rect;
-use crate::model::{BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, SHORTCUTS, UiModel, is_doubtful, tab_title};
+use crate::model::{
+    BOOKMARKS_BAR_FOLDER, MAX_SHORTCUTS, NEW_TAB_URL, UiModel, is_doubtful, tab_title,
+};
 use crate::state::UiState;
 
 const WIDTH: f32 = 260.0;
@@ -57,7 +59,8 @@ impl ContextMenu {
             Self::Tab(id) => model.tab(id).is_some(),
             Self::Bookmark(index) => model.bar_bookmarks().nth(index).is_some(),
             Self::Page => !model.on_new_tab_page(),
-            Self::Shortcut(_) | Self::StartPage => model.on_new_tab_page(),
+            Self::Shortcut(index) => model.on_new_tab_page() && index < model.shortcuts.len(),
+            Self::StartPage => model.on_new_tab_page(),
             Self::Field(_) => true,
         }
     }
@@ -128,8 +131,16 @@ pub(super) fn spec(menu: ContextMenu, model: &UiModel, state: &UiState) -> Popov
             ("Bookmark menu", entries.unwrap_or_default())
         }
         ContextMenu::Shortcut(index) => {
-            let shortcut = SHORTCUTS.get(index);
-            let entries = shortcut.map(|shortcut| link_menu(shortcut.url));
+            let shortcut = model.shortcuts.get(index);
+            let entries = shortcut.map(|shortcut| {
+                let mut entries = link_menu(&shortcut.url);
+                entries.extend([
+                    PopoverEntry::Separator,
+                    row("Edit shortcut", true, RowAction::EditShortcut(Some(index))),
+                    row("Remove shortcut", true, RowAction::RemoveShortcut(index)),
+                ]);
+                entries
+            });
             ("Shortcut menu", entries.unwrap_or_default())
         }
         ContextMenu::Field(target) => ("Text menu", field_menu(target, model, state)),
@@ -145,7 +156,9 @@ pub(super) fn spec(menu: ContextMenu, model: &UiModel, state: &UiState) -> Popov
             if let PopoverEntry::Row(bar) = &mut bar {
                 bar.switch = Some(model.show_bookmarks_bar);
             }
+            let room = model.shortcuts.len() < MAX_SHORTCUTS;
             let entries = vec![
+                row("Add shortcut", room, RowAction::EditShortcut(None)),
                 row("Edit new tab page", true, RowAction::EditStartPage),
                 row(motion, moves, RowAction::ToggleMotion),
                 PopoverEntry::Separator,

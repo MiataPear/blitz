@@ -1,6 +1,6 @@
 //! Pop-ups of web pages and the floating pill showing active agents.
 
-use femtovg::{Color, Renderer};
+use femtovg::Color;
 
 use crate::geometry::{Corner, Rect};
 use crate::paint::Painter;
@@ -9,7 +9,7 @@ use crate::scene::page_controls::{DialogView, MESSAGE_LINE, PILL_GAP, PILL_PAD_L
 use crate::scene::{BODY_TEXT, LABEL, READING_TEXT, STATUS_TEXT, Target};
 use crate::theme;
 
-impl<R: Renderer> Painter<'_, R> {
+impl Painter<'_> {
     pub(crate) fn page_pill(&mut self) {
         let Some(view) = self.scene.page_pill.clone() else {
             return;
@@ -55,13 +55,12 @@ impl<R: Renderer> Painter<'_, R> {
 
     pub(crate) fn dialog(&mut self, view: &DialogView) {
         let page = view.page;
-        self.canvas.save();
-        self.canvas
-            .intersect_scissor(page.x, page.y, page.w, page.h);
+        self.list.save();
+        self.list.clip(page);
         // The page can't be used meanwhile.
         self.rect(page, Color::rgbaf(0.0, 0.0, 0.0, 0.45));
         self.drop_shadow(view.rect, theme::RADIUS_POPOVER, 30.0, 0.38);
-        self.canvas.restore();
+        self.list.restore();
         self.card(
             view.rect,
             theme::RADIUS_POPOVER,
@@ -108,15 +107,14 @@ impl<R: Renderer> Painter<'_, R> {
             .take(count)
             .cloned()
             .collect();
-        self.canvas.save();
-        self.canvas
-            .intersect_scissor(area.x, area.y, area.w, area.h);
+        self.list.save();
+        self.list.clip(area);
         let top = area.y - view.scroll + first as f32 * MESSAGE_LINE;
         for (row, line) in lines.iter().enumerate() {
             let y = top + row as f32 * MESSAGE_LINE + 1.0;
             self.text(line, READING_TEXT, theme::TEXT_SECONDARY, area.x, y);
         }
-        self.canvas.restore();
+        self.list.restore();
         if view.max_scroll > 0.0 {
             // Shows that there is more, and how far along this is.
             let length = (area.h * area.h / (area.h + view.max_scroll)).max(24.0);

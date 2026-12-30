@@ -22,7 +22,7 @@ use blitz_runtime::blitz_engine::{
 };
 use blitz_runtime::blitz_storage::{ChatMessage, Storage, StorageError};
 use blitz_runtime::{BrowserCommand, BrowserController, EngineSync, RuntimeError};
-use blitz_ui::{NEW_TAB_URL, UiModel, WindowControlsStyle};
+use blitz_ui::{NEW_TAB_URL, Shortcut, UiModel, WindowControlsStyle, default_shortcuts};
 
 const HISTORY_LIMIT: usize = 50;
 
@@ -98,6 +98,11 @@ impl Backend {
         let mut backend = Self {
             model: UiModel {
                 show_bookmarks_bar: config.ui.show_bookmarks_bar,
+                shortcuts: config
+                    .ui
+                    .shortcuts
+                    .clone()
+                    .unwrap_or_else(default_shortcuts),
                 search_engine: config.general.search_engine(),
                 window_controls: if cfg!(target_os = "macos") {
                     WindowControlsStyle::MacOs
@@ -280,6 +285,9 @@ impl Backend {
                 | BrowserCommand::GoForward(_)
                 | BrowserCommand::Reload(_)
         );
+        // Comes with every frame while the window or Bolt's panel changes size. The model knows
+        // nothing about it, and reading bookmarks and history again would take longer than the rest.
+        let only_resizes = matches!(command, BrowserCommand::ResizeViewport(_));
         self.run(command);
         if goes_somewhere {
             self.expect_page();
@@ -289,7 +297,9 @@ impl Backend {
             // Saved as tabs change, so a crash does not lose them.
             self.run(BrowserCommand::SaveSession);
         }
-        self.refresh();
+        if !only_resizes {
+            self.refresh();
+        }
     }
 
     /// Pump the rendering engine event loop and reconcile page title/URL/cursor/frame events.
@@ -558,6 +568,13 @@ impl Backend {
     pub fn show_bookmarks_bar(&mut self, show: bool) {
         self.model.show_bookmarks_bar = show;
         self.config.ui.show_bookmarks_bar = show;
+        self.save_config();
+    }
+
+    /// Change the sites on the new tab page, and remember them.
+    pub fn set_shortcuts(&mut self, shortcuts: Vec<Shortcut>) {
+        self.config.ui.shortcuts = Some(shortcuts.clone());
+        self.model.shortcuts = shortcuts;
         self.save_config();
     }
 
@@ -831,6 +848,23 @@ mod tests {
         assert_eq!(backend.assistant(), Some(details));
         backend.save_assistant(None);
         assert_eq!(backend.assistant(), None);
+    }
+
+    #[test]
+    fn shortcuts_are_remembered_even_when_all_are_gone() {
+        let mut backend = Backend::with(first_run_config(), in_memory(), None);
+        assert_eq!(backend.model.shortcuts.len(), 5);
+        let servo = Shortcut {
+            name: "Servo".to_string(),
+            url: "https://servo.org".to_string(),
+        };
+        for shortcuts in [vec![servo], Vec::new()] {
+            backend.set_shortcuts(shortcuts.clone());
+            let saved = backend.config.to_toml_string().expect("settings");
+            let config = BlitzConfig::from_toml_str(&saved).expect("settings");
+            let next = Backend::with(config, in_memory(), None);
+            assert_eq!(next.model.shortcuts, shortcuts);
+        }
     }
 
     #[test]

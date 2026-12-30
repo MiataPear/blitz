@@ -292,15 +292,12 @@ impl Ui {
             dialog.width = width;
             dialog.heading = page_controls::dialog_heading(&shown.site, width, &mut self.text);
             let message = &dialog.message;
-            let lines = if message.is_empty() {
+            dialog.lines = if message.is_empty() {
                 Vec::new()
             } else {
-                self.text.wrap(message, READING_TEXT, width)
+                let lines = self.text.wrap(message, READING_TEXT, width);
+                lines.lines().map(str::to_string).collect()
             };
-            dialog.lines = lines
-                .into_iter()
-                .map(|line| message[line].trim_end().to_string())
-                .collect();
         }
     }
 

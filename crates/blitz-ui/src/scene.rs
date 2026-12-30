@@ -9,6 +9,7 @@ mod connect;
 mod context;
 mod expenses;
 pub(crate) mod page_controls;
+mod shortcuts;
 
 use accesskit::Role;
 use blitz_runtime::BrowserCommand;
@@ -17,17 +18,16 @@ use blitz_runtime::blitz_core::TabId;
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use taffy::prelude::*;
 
-use crate::clock;
 use crate::expenses::EXPENSES_URL;
 use crate::geometry::Rect;
 use crate::icons::Icon;
 use crate::model::{
-    DownloadState, NEW_TAB_URL, PageError, PageItem, SHORTCUTS, UiModel, WindowControlsStyle,
-    display_url, host, is_doubtful, shown_address, site_icon, tab_title,
+    DownloadState, NEW_TAB_URL, PageError, PageItem, UiModel, WindowControlsStyle, display_url,
+    host, is_doubtful, shown_address, site_icon, tab_title,
 };
 use crate::state::{PopoverKind, UiState};
 use crate::text::{Face, TextEngine, TextStyle};
-use crate::theme;
+use crate::theme::{self, bar};
 
 pub use ai::{
     AiMessageLayout, AiNoticeView, AiPanel, ApprovalView, AttachmentChip, ButterflyView,
@@ -36,14 +36,21 @@ pub use ai::{
 pub(crate) use ai::{MORE_BELOW, approval_text_width};
 pub(crate) use chats::can_list_chats;
 pub use chats::{ChatList, ChatRow};
-pub use connect::{ConnectField, ConnectView};
+pub use connect::{ConnectView, FormField};
 pub use context::{ContextMenu, FieldAction};
 pub use expenses::ExpensesView;
 pub use page_controls::{DialogView, PagePillView};
+pub(crate) use shortcuts::TILE;
+pub use shortcuts::{ShortcutFormView, ShortcutTile};
 
 pub const LABEL: TextStyle = TextStyle::new(Face::Medium, 13.0);
+/// The names of tabs and bookmarks.
+pub(crate) const BAR_LABEL: TextStyle = TextStyle::new(Face::Medium, bar(13.0));
+pub(crate) const BAR_ADDRESS: TextStyle = TextStyle::new(Face::Regular, bar(14.0));
 pub const ADDRESS_TEXT: TextStyle = TextStyle::new(Face::Regular, 14.0);
-pub const SEARCH_TEXT: TextStyle = TextStyle::new(Face::Regular, 19.0);
+/// The clock on the start page.
+pub(crate) const CLOCK_TEXT: TextStyle = TextStyle::new(Face::Medium, 90.0).tracked(-4.3);
+pub const SEARCH_TEXT: TextStyle = TextStyle::new(Face::Regular, 17.0);
 pub const READING_TEXT: TextStyle = TextStyle::new(Face::Regular, 14.0);
 pub const BODY_TEXT: TextStyle = TextStyle::new(Face::Medium, 14.0);
 pub const CAPTION_TEXT: TextStyle = TextStyle::new(Face::Regular, 13.0);
@@ -60,16 +67,23 @@ pub const READING_LINE: f32 = 21.0;
 /// Smallest window the layout supports.
 pub const MIN_WINDOW: (f32, f32) = (820.0, 600.0);
 
-const TAB_WIDTH: f32 = 195.0;
-const TAB_NARROW_THRESHOLD: f32 = 90.0;
-const TAB_NARROW_WIDTH: f32 = 48.0;
-const TAB_NARROW_SELECTED_WIDTH: f32 = 164.0;
-/// The selected tab is this much wider than inactive tabs to fit its angled shoulders.
-const TAB_SELECTED_EXTRA: f32 = 12.0;
-const TAB_GAP: f32 = 4.0;
-const WINDOW_BUTTONS_WIDTH: f32 = 138.0;
+pub(crate) const TAB_WIDTH: f32 = bar(197.0);
+const TAB_MIN_WIDTH: f32 = bar(48.0);
+/// Narrower tabs show no title.
+const TAB_NARROW_THRESHOLD: f32 = bar(90.0);
+/// In narrower tabs the site icon turns into the close button, which leaves its room to the title.
+const TAB_CROWDED_THRESHOLD: f32 = bar(120.0);
+pub(crate) const TAB_GAP: f32 = bar(4.0);
+const WINDOW_BUTTONS_WIDTH: f32 = bar(138.0);
 /// Empty strip kept free so the window can always be dragged.
 const DRAG_STRIP: f32 = 44.0;
+/// The buttons in the toolbar are this high.
+const BAR_CONTROL: f32 = bar(38.0);
+/// How tall the search field of the start page is.
+const SEARCH_HEIGHT: f32 = 52.0;
+const SEARCH_WIDTH: f32 = 560.0;
+/// Height of the clock's digits: 0.727 of the font size in Inter.
+const CLOCK_HEIGHT: f32 = 65.0;
 const ROW_HEIGHT: f32 = 44.0;
 const DOWNLOAD_ROW_HEIGHT: f32 = 64.0;
 const MAX_LIST_ROWS: usize = 10;
@@ -99,6 +113,13 @@ pub enum Target {
     MoreBookmarks,
     Search,
     Shortcut(usize),
+    AddShortcut,
+    ShortcutName,
+    ShortcutAddress,
+    /// Keep what the shortcut form says.
+    SaveShortcut,
+    /// Remove the shortcut being edited.
+    RemoveShortcut,
     ToggleMotion,
     EditStartPage,
     RetryPage,
@@ -166,6 +187,7 @@ impl Target {
             self,
             Self::Address | Self::Search | Self::Prompt | Self::DialogField
         ) || self.is_connect_field()
+            || self.is_shortcut_field()
     }
 
     /// The buttons that answer a question of the agents.
@@ -220,6 +242,12 @@ impl Target {
         )
     }
 
+    /// Fields of the form for shortcuts.
+    #[must_use]
+    pub const fn is_shortcut_field(self) -> bool {
+        matches!(self, Self::ShortcutName | Self::ShortcutAddress)
+    }
+
     /// Fields of the form that connects a model.
     #[must_use]
     pub const fn is_connect_field(self) -> bool {
@@ -265,6 +293,9 @@ pub enum RowAction {
     ///
     /// [`PageDropdown::choices`]: crate::model::PageDropdown::choices
     Choice(usize),
+    /// Open the form for the shortcut at this place, or for a new one.
+    EditShortcut(Option<usize>),
+    RemoveShortcut(usize),
 }
 
 /// One row of a list popover or section header/separator.
@@ -342,16 +373,39 @@ pub struct Region {
 pub struct TabItem {
     pub id: TabId,
     pub rect: Rect,
-    pub close: Option<Rect>,
+    /// Where the close button is, whether or not it shows right now.
+    pub close: Rect,
     pub title: String,
     pub icon: Icon,
+    /// Where the icon starts inside the tab.
+    pub icon_x: f32,
     pub selected: bool,
+    /// The close button takes the place of the icon.
+    pub crowded: bool,
     pub narrow: bool,
     pub sleeping: bool,
     pub loading: bool,
     pub shared_with_ai: bool,
     /// A hairline between this tab and the previous one.
     pub separator: bool,
+}
+
+impl TabItem {
+    /// How far from the right edge of the tab its title ends.
+    pub(crate) const fn title_end(&self) -> f32 {
+        title_end(self.crowded, self.sleeping)
+    }
+}
+
+const fn title_end(crowded: bool, sleeping: bool) -> f32 {
+    bar(if crowded {
+        14.0
+    } else if sleeping {
+        // The moon is wider than the cross.
+        34.0
+    } else {
+        30.0
+    })
 }
 
 /// A bookmark or folder on the bookmarks bar.
@@ -368,7 +422,7 @@ pub struct BarItem {
 pub struct StartPage {
     pub clock: Rect,
     pub search: Rect,
-    pub shortcuts: Vec<Rect>,
+    pub shortcuts: Vec<ShortcutTile>,
     pub controls: Rect,
 }
 
@@ -384,6 +438,13 @@ pub struct DockedTab {
     pub icon_only: bool,
     pub overflow: bool,
     pub reading: bool,
+}
+
+impl DockedTab {
+    /// The part of its place that is painted, down to the top of the message box.
+    pub(crate) fn shape(&self) -> Rect {
+        Rect::new(self.rect.x, self.rect.y + 3.0, self.rect.w, 41.0)
+    }
 }
 
 /// One row of the inline open-tab checklist inside the AI panel.
@@ -408,7 +469,7 @@ pub struct AiChip {
 #[derive(Debug, Clone)]
 pub struct AiQuoteView {
     pub rect: Rect,
-    pub quote: String,
+    pub quote: TextBlock,
     pub tab_id: Option<TabId>,
     pub tab_title: String,
     pub icon: Icon,
@@ -430,6 +491,8 @@ pub struct PopoverView {
     pub rows: Vec<Row>,
     pub downloads: Vec<DownloadRowView>,
     pub empty: &'static str,
+    /// The fields and buttons for a shortcut.
+    pub form: Option<ShortcutFormView>,
 }
 
 /// Floating tooltip for toolbar buttons and icon-only docked AI tabs.
@@ -447,6 +510,7 @@ pub struct Scene {
     pub title_bar: Rect,
     pub toolbar: Rect,
     pub address: Rect,
+    /// Back and forward.
     pub nav_pill: Rect,
     pub refresh_rect: Rect,
     pub bookmarks_bar: Option<Rect>,
@@ -455,6 +519,8 @@ pub struct Scene {
     pub retry_button: Option<Rect>,
     pub tab_clip: Rect,
     pub tabs: Vec<TabItem>,
+    /// How far the tab strip has slid to the left.
+    pub tab_scroll: f32,
     pub new_tab: Rect,
     pub bar_items: Vec<BarItem>,
     pub folder_divider: Option<f32>,
@@ -504,6 +570,7 @@ impl Scene {
         let mut scene = place_bands(
             width,
             height,
+            state.scale,
             model.show_bookmarks_bar,
             state.ai_open && !ai_overlay,
         );
@@ -519,7 +586,7 @@ impl Scene {
         scene.place_toolbar(model, state);
         scene.place_bookmarks(model, text);
         if model.on_new_tab_page() {
-            scene.place_start_page(model, state);
+            scene.place_start_page(model, state, text);
         } else if let Some(err) = &model.page_error {
             scene.page_error = Some(err.clone());
             let (cx, cy) = scene.page.center();
@@ -615,8 +682,12 @@ impl Scene {
             let form = self.ai.as_ref().and_then(|ai| ai.connect.as_ref());
             let field = form.and_then(|form| form.fields.iter().find(|f| f.target == target));
             let rect = field.map(|field| field.rect).unwrap_or_default();
-            let x = rect.x + connect::LABEL_WIDTH;
-            return (x, rect.right() - 14.0 - x, READING_TEXT);
+            return form_text(rect);
+        }
+        if target.is_shortcut_field() {
+            let form = self.popover.as_ref().and_then(|p| p.form.as_ref());
+            let field = form.and_then(|form| form.fields.iter().find(|f| f.target == target));
+            return form_text(field.map(|field| field.rect).unwrap_or_default());
         }
         if target == Target::DialogField {
             let field = self.dialog.as_ref().and_then(|dialog| dialog.field);
@@ -625,9 +696,13 @@ impl Scene {
         }
         if target == Target::Search {
             let search = self.start.as_ref().map(|s| s.search).unwrap_or_default();
-            (search.x + 59.0, search.w - 86.0, SEARCH_TEXT)
+            (search.x + 54.0, search.w - 80.0, SEARCH_TEXT)
         } else {
-            (self.address.x + 46.0, self.address.w - 72.0, ADDRESS_TEXT)
+            (
+                self.address.x + bar(46.0),
+                self.address.w - bar(72.0),
+                BAR_ADDRESS,
+            )
         }
     }
 
@@ -715,86 +790,73 @@ impl Scene {
     }
 
     fn place_tabs(&mut self, model: &UiModel, state: &UiState, text: &mut TextEngine) {
-        let bar = self.title_bar;
+        let strip = self.title_bar;
         let mac_controls = model.window_controls == WindowControlsStyle::MacOs;
         let (left, buttons_x) = if mac_controls {
-            (84.0, bar.right() - 10.0)
+            (84.0, strip.right() - 10.0)
         } else {
-            (10.0, bar.right() - WINDOW_BUTTONS_WIDTH)
+            (bar(10.0), strip.right() - WINDOW_BUTTONS_WIDTH)
         };
-        // Room for tabs after the new tab button (30 px plus 10 px gap) and the drag strip.
-        let room = (buttons_x - DRAG_STRIP - 40.0 - left).max(TAB_NARROW_WIDTH);
-        let count = model.tabs.len().max(1);
+        // Room for tabs after the new tab button, the gap before it, and the drag strip.
+        let room = (buttons_x - DRAG_STRIP - bar(40.0) - left).max(TAB_MIN_WIDTH);
+        let count = model.tabs.len().max(1) as f32;
         let active = model
             .tabs
             .iter()
             .position(|t| Some(t.id) == model.active_tab);
 
-        let ideal =
-            (room - TAB_SELECTED_EXTRA - TAB_GAP * (count.saturating_sub(1) as f32)) / count as f32;
-        let narrow_mode = count > 1 && ideal < TAB_NARROW_THRESHOLD;
-        let (inactive_w, selected_w, gap) = if narrow_mode {
-            let sel = TAB_NARROW_SELECTED_WIDTH.min(room);
-            (TAB_NARROW_WIDTH, sel, 0.0)
-        } else {
-            let w = ideal.clamp(TAB_NARROW_WIDTH, TAB_WIDTH);
-            (w, w + TAB_SELECTED_EXTRA, TAB_GAP)
-        };
+        // Every tab is equally wide, so selecting one moves nothing.
+        let held = state.tab_hold.as_ref().map(|hold| hold.fit(count, left));
+        let ideal = (room - TAB_GAP * (count - 1.0)) / count;
+        let width = held.map_or(ideal.clamp(TAB_MIN_WIDTH, TAB_WIDTH), |(width, _)| width);
+        let step = width + TAB_GAP;
+        let (crowded, narrow) = state.tab_hold.as_ref().map_or(
+            (width < TAB_CROWDED_THRESHOLD, width < TAB_NARROW_THRESHOLD),
+            |hold| (hold.crowded, hold.narrow),
+        );
 
-        // Tabs may scroll to the window's edge, but not under the macOS buttons.
         let clip_left = if mac_controls { left - 10.0 } else { 0.0 };
-        self.tab_clip = Rect::new(clip_left, bar.y, left + room + 10.0 - clip_left, bar.h);
+        self.tab_clip = Rect::new(clip_left, strip.y, left + room + 10.0 - clip_left, strip.h);
 
-        let tab_width = |index: usize| {
-            if active == Some(index) {
-                selected_w
-            } else {
-                inactive_w
-            }
-        };
-        let extra_gap = |index: usize| {
-            if narrow_mode
-                && (active == Some(index) || (index + 1 < count && active == Some(index + 1)))
-            {
-                8.0
-            } else {
-                gap
-            }
-        };
-
-        let overflow = active.map_or(0.0, |idx| {
-            let mut end = 0.0;
-            for i in 0..=idx {
-                end += tab_width(i);
-                if i < idx {
-                    end += extra_gap(i);
-                }
-            }
-            (end - room).max(0.0)
+        // With more tabs than fit at minimum width, slide the strip only as far as it takes to show
+        // the active one. A tab that is already visible stays where it is.
+        let scroll = active.map_or(state.tab_scroll, |index| {
+            let start = index as f32 * step;
+            state.tab_scroll.min(start).max(start + width - room)
         });
+        // Tabs that fill the room exactly can come out a hair wider than it.
+        let hidden = count * step - TAB_GAP - room;
+        let scroll = if hidden < 0.01 {
+            0.0
+        } else {
+            scroll.clamp(0.0, hidden)
+        };
+        self.tab_scroll = held.map_or(scroll, |(_, scroll)| scroll);
 
-        let mut x = left - overflow;
+        let mut x = left - self.tab_scroll;
         for (index, tab) in model.tabs.iter().enumerate() {
             let selected = active == Some(index);
-            let w = tab_width(index);
-            let narrow = narrow_mode && !selected;
             let sleeping = model.is_tab_sleeping(tab);
             let loading = model.is_tab_loading(tab.id);
             let shared_with_ai = state.shared_tabs.contains(&tab.id);
-            let rect = Rect::new(x, bar.y + 7.0, w, bar.h - 7.0);
-            let close = (!narrow && !sleeping)
-                .then(|| rect.child(w - if selected { 48.0 } else { 33.0 }, 0.0, 36.0, 41.0));
-            let title_room = if narrow {
-                0.0
-            } else if sleeping {
-                w - 36.0 - 34.0
+            let rect = Rect::new(x, strip.y, width, strip.h);
+            let icon_x = if narrow {
+                (width - bar(16.0)) / 2.0
             } else {
-                close.map_or(w - 8.0, |c| c.x - rect.x + 8.0) - 36.0
+                bar(14.0)
             };
+            let (close_x, close_width) = if crowded {
+                // No wider than it has to be, so that the rest of the tab still selects it.
+                (icon_x - bar(6.0), bar(28.0))
+            } else {
+                (width - bar(38.0), bar(36.0))
+            };
+            let close = rect.child(close_x, 0.0, close_width, rect.h);
             let title = if narrow {
                 String::new()
             } else {
-                text.fit(tab_title(tab), LABEL, title_room.max(0.0))
+                let room = width - bar(36.0) - title_end(crowded, sleeping);
+                text.fit(tab_title(tab), BAR_LABEL, room.max(0.0))
             };
             let mut a11y_label = tab_title(tab).to_string();
             if sleeping {
@@ -809,43 +871,37 @@ impl Scene {
                 close,
                 title,
                 icon: site_icon(&tab.url),
+                icon_x,
                 selected,
+                crowded,
                 narrow,
                 sleeping,
                 loading,
                 shared_with_ai,
-                separator: !narrow_mode && index > 0 && !selected && active != Some(index - 1),
+                separator: !narrow && index > 0 && !selected && active != Some(index - 1),
             });
             self.add(Target::Tab(tab.id), rect, Role::Tab, a11y_label);
             self.set_last(true, Some(selected));
-            if let Some(close) = close {
-                let label = format!("Close {}", tab_title(tab));
-                self.add(Target::CloseTab(tab.id), close, Role::Button, label);
-            }
-            x += w + extra_gap(index);
+            let label = format!("Close {}", tab_title(tab));
+            self.add(Target::CloseTab(tab.id), close, Role::Button, label);
+            x += step;
         }
 
-        let new_tab_x = (x - if count > 0 { gap } else { 0.0 }).min(left + room)
-            + if narrow_mode { 8.0 } else { 10.0 };
-        self.new_tab = Rect::new(
-            new_tab_x.min(buttons_x - DRAG_STRIP - 30.0),
-            bar.y + 11.0,
-            30.0,
-            30.0,
-        );
-        // Tabs scrolled under the new tab button must not be clickable there.
-        let clip_right = self.new_tab.x - 4.0;
+        let new_tab_x = (x - TAB_GAP).min(left + room) + bar(10.0);
+        self.new_tab = Rect::new(new_tab_x, strip.y + bar(9.0), bar(30.0), bar(30.0));
+        // Tabs scrolled under the new tab button or the window buttons must not be clickable there.
+        let new_tab = Rect {
+            y: strip.y,
+            h: strip.h,
+            ..self.new_tab.inset(-5.0)
+        };
+        let clip_right = new_tab.x;
         self.regions.retain_mut(|region| {
-            if matches!(region.target, Some(Target::Tab(_) | Target::CloseTab(_))) {
-                let right = region.rect.right().min(clip_right);
-                region.rect.x = region.rect.x.max(clip_left);
-                region.rect.w = right - region.rect.x;
-                region.rect.w > 0.0
-            } else {
-                true
-            }
+            let right = region.rect.right().min(clip_right);
+            region.rect.x = region.rect.x.max(clip_left);
+            region.rect.w = right - region.rect.x;
+            region.rect.w > 0.0
         });
-        let new_tab = self.new_tab;
         self.add(Target::NewTab, new_tab, Role::Button, "New tab");
 
         let maximize = if model.maximized {
@@ -863,7 +919,12 @@ impl Scene {
             .into_iter()
             .enumerate()
             {
-                let rect = Rect::new(14.0 + index as f32 * 20.0, bar.y + 15.0, 18.0, 18.0);
+                let rect = Rect::new(
+                    14.0 + index as f32 * 20.0,
+                    strip.y + (strip.h - 18.0) / 2.0,
+                    18.0,
+                    18.0,
+                );
                 self.add(target, rect, Role::Button, label);
             }
         } else {
@@ -875,38 +936,44 @@ impl Scene {
             .into_iter()
             .enumerate()
             {
-                let rect = Rect::new(buttons_x + index as f32 * 46.0, bar.y, 46.0, bar.h);
+                let rect = Rect::new(
+                    buttons_x + index as f32 * bar(46.0),
+                    strip.y,
+                    bar(46.0),
+                    strip.h,
+                );
                 self.add(target, rect, Role::Button, label);
             }
         }
     }
 
     fn place_toolbar(&mut self, model: &UiModel, state: &UiState) {
-        let bar = self.toolbar;
+        let row = self.toolbar;
         let active = model.active();
         let on_page = !model.on_new_tab_page();
         let loading = active.is_some_and(|t| model.is_tab_loading(t.id));
 
-        self.nav_pill = bar.child(14.0, 9.0, 88.0, 38.0);
-        self.add(
-            Target::Back,
-            bar.child(14.0, 6.0, 44.0, 44.0),
-            Role::Button,
-            "Back",
-        );
-        self.set_last(active.is_some_and(|t| t.can_go_back), None);
-        self.add(
-            Target::Forward,
-            bar.child(58.0, 6.0, 44.0, 44.0),
-            Role::Button,
-            "Forward",
-        );
-        self.set_last(active.is_some_and(|t| t.can_go_forward), None);
+        let sharp = |length: f32| (length * state.scale).round() / state.scale;
+        let side = sharp(BAR_CONTROL);
+        let top = row.y + sharp((row.h - side) / 2.0);
+        self.nav_pill = Rect::new(sharp(bar(10.0)), top, bar(88.0), side);
+        self.refresh_rect = Rect::new(sharp(bar(106.0)), top, side, side);
+        // Buttons can be hit over the full height of the bar.
+        let button = |x: f32| Rect::new(x, row.y, bar(44.0), row.h);
 
-        self.refresh_rect = bar.child(110.0, 9.0, 38.0, 38.0);
+        let nav = self.nav_pill.x;
+        self.add(Target::Back, button(nav), Role::Button, "Back");
+        self.set_last(active.is_some_and(|t| t.can_go_back), None);
+        let forward = button(nav + bar(44.0));
+        self.add(Target::Forward, forward, Role::Button, "Forward");
+        self.set_last(active.is_some_and(|t| t.can_go_forward), None);
         self.add(
             Target::Reload,
-            bar.child(107.0, 6.0, 44.0, 44.0),
+            Rect {
+                y: row.y,
+                h: row.h,
+                ..self.refresh_rect.inset(bar(-3.0))
+            },
             Role::Button,
             if loading { "Stop" } else { "Refresh" },
         );
@@ -923,7 +990,7 @@ impl Scene {
         let typing_address = state.address_focused();
         if let Some(tab) = active.filter(|tab| on_page && !typing_address && !is_doubtful(tab)) {
             let saved = model.is_bookmarked(&tab.url);
-            let star = Rect::centered(address.right() - 23.0, address.center().1, 40.0, 40.0);
+            let star = Rect::centered(address.right() - bar(23.0), address.center().1, 40.0, row.h);
             let label = if saved {
                 "Remove bookmark"
             } else {
@@ -947,19 +1014,20 @@ impl Scene {
         .into_iter()
         .enumerate()
         {
-            let x = bar.right() - 183.0 + index as f32 * 46.0;
-            let rect = Rect::new(x, bar.y + 6.0, 44.0, 44.0);
-            self.add(target, rect, Role::Button, label);
+            let x = row.right() - bar(183.0) + index as f32 * bar(46.0);
+            self.add(target, button(x), Role::Button, label);
         }
     }
 
     fn place_bookmarks(&mut self, model: &UiModel, text: &mut TextEngine) {
-        let Some(bar) = self.bookmarks_bar else {
+        let Some(row) = self.bookmarks_bar else {
             return;
         };
-        let full_limit = bar.right() - 16.0;
-        let overflow_limit = bar.right() - 56.0;
-        let mut x = bar.x + 16.0;
+        let place = |x: f32, width: f32| Rect::new(x, row.y + bar(1.0), width, bar(30.0));
+        let gap = bar(11.0);
+        let full_limit = row.right() - bar(16.0);
+        let overflow_limit = row.right() - bar(56.0);
+        let mut x = row.x + bar(16.0);
         let mut overflow = Vec::new();
         let mut has_bookmarks = false;
 
@@ -970,26 +1038,26 @@ impl Scene {
         let mut probe_x = x;
         let mut needs_more = false;
         for bm in &bar_bms {
-            let label = text.fit(&bm.title, LABEL, 160.0);
-            let width = 8.0 + 16.0 + 8.0 + text.width(&label, LABEL).ceil() + 8.0;
+            let label = text.fit(&bm.title, BAR_LABEL, bar(160.0));
+            let width = bar(40.0) + text.width(&label, BAR_LABEL).ceil();
             if probe_x + width > full_limit {
                 needs_more = true;
                 break;
             }
-            probe_x += width + 11.0;
+            probe_x += width + gap;
         }
         if !needs_more && !folders.is_empty() {
-            if probe_x > bar.x + 16.0 {
-                probe_x += 12.0;
+            if probe_x > row.x + bar(16.0) {
+                probe_x += bar(12.0);
             }
             for name in &folders {
-                let label = text.fit(name, LABEL, 160.0);
-                let width = 8.0 + 18.0 + 8.0 + text.width(&label, LABEL).ceil() + 8.0;
+                let label = text.fit(name, BAR_LABEL, bar(160.0));
+                let width = bar(42.0) + text.width(&label, BAR_LABEL).ceil();
                 if probe_x + width > full_limit {
                     needs_more = true;
                     break;
                 }
-                probe_x += width + 11.0;
+                probe_x += width + gap;
             }
         }
         let limit = if needs_more {
@@ -999,9 +1067,9 @@ impl Scene {
         };
 
         for (index, bookmark) in bar_bms.iter().enumerate() {
-            let label = text.fit(&bookmark.title, LABEL, 160.0);
-            let width = 8.0 + 16.0 + 8.0 + text.width(&label, LABEL).ceil() + 8.0;
-            let rect = Rect::new(x, bar.y + 2.0, width, 30.0);
+            let label = text.fit(&bookmark.title, BAR_LABEL, bar(160.0));
+            let width = bar(40.0) + text.width(&label, BAR_LABEL).ceil();
+            let rect = place(x, width);
             if rect.right() <= limit {
                 self.bar_items.push(BarItem {
                     rect,
@@ -1010,7 +1078,7 @@ impl Scene {
                     target: Target::Bookmark(index),
                 });
                 has_bookmarks = true;
-                x = rect.right() + 11.0;
+                x = rect.right() + gap;
             } else {
                 overflow.push((
                     "BOOKMARKS".to_string(),
@@ -1022,12 +1090,16 @@ impl Scene {
 
         if !folders.is_empty() {
             let divider_x = x;
-            let mut folder_x = if has_bookmarks { divider_x + 12.0 } else { x };
+            let mut folder_x = if has_bookmarks {
+                divider_x + bar(12.0)
+            } else {
+                x
+            };
             let mut placed_folder = false;
             for (index, name) in folders.iter().enumerate() {
-                let label = text.fit(name, LABEL, 160.0);
-                let width = 8.0 + 18.0 + 8.0 + text.width(&label, LABEL).ceil() + 8.0;
-                let rect = Rect::new(folder_x, bar.y + 2.0, width, 30.0);
+                let label = text.fit(name, BAR_LABEL, bar(160.0));
+                let width = bar(42.0) + text.width(&label, BAR_LABEL).ceil();
+                let rect = place(folder_x, width);
                 if rect.right() <= limit {
                     if has_bookmarks && !placed_folder {
                         self.folder_divider = Some(divider_x);
@@ -1039,7 +1111,7 @@ impl Scene {
                         target: Target::Folder(index),
                     });
                     placed_folder = true;
-                    folder_x = rect.right() + 11.0;
+                    folder_x = rect.right() + gap;
                 } else {
                     for bm in model.bookmarks.iter().filter(|b| b.folder == *name) {
                         overflow.push((name.to_uppercase(), bm.title.clone(), bm.url.clone()));
@@ -1057,20 +1129,36 @@ impl Scene {
         }
 
         if needs_more && !overflow.is_empty() {
-            let more = Rect::new(bar.right() - 52.0, bar.y, 44.0, bar.h);
+            let more = place(row.right() - bar(45.0), bar(44.0));
             self.more_bookmarks = Some(more);
             self.overflow_bookmarks = overflow;
             self.add(Target::MoreBookmarks, more, Role::Button, "More bookmarks");
         }
     }
 
-    fn place_start_page(&mut self, model: &UiModel, state: &UiState) {
+    fn place_start_page(&mut self, model: &UiModel, state: &UiState, text: &mut TextEngine) {
         let page = self.page;
-        // Figma's page is 758 px tall. Taller windows push the block down, shorter ones pull it up.
-        let shift = ((page.h - 758.0) * 0.4).max(-140.0);
+        // Room to breathe above and below the search field, on pages tall enough for it.
+        let air = ((page.h - 600.0) * 0.12).clamp(0.0, 20.0);
         let cx = page.center().0;
-        let search_w = (page.w - 48.0).min(658.0);
-        let search = Rect::new(cx - search_w / 2.0, page.y + 304.0 + shift, search_w, 56.0);
+        let clock_w = text.width(&model.clock, CLOCK_TEXT);
+
+        // The clock, the search field and the shortcuts stand in the middle of the page together.
+        // Short pages move them up, so the shortcuts don't run into the controls at the bottom.
+        let controls = Rect::new(page.right() - 250.0, page.bottom() - 66.0, 230.0, 46.0);
+        let shortcut_h = shortcuts::height(model, state);
+        let (above, below) = (32.0 + air, 32.0 + air);
+        let block = CLOCK_HEIGHT + above + SEARCH_HEIGHT + below + shortcut_h;
+        let top = (page.center().1 - block / 2.0)
+            .min(controls.y - 12.0 - block)
+            .max(page.y + 12.0);
+        // On whole device pixels, so the outline of the field is sharp.
+        let sharp = |at: f32| (at * state.scale).round() / state.scale;
+        let search_y = sharp(top + CLOCK_HEIGHT + above);
+        let clock_y = search_y - above - CLOCK_HEIGHT;
+        let clock = Rect::new(cx - clock_w / 2.0, clock_y, clock_w, CLOCK_HEIGHT);
+        let search_w = (page.w - 48.0).min(SEARCH_WIDTH);
+        let search = Rect::new(cx - search_w / 2.0, search_y, search_w, SEARCH_HEIGHT);
         self.add(
             Target::Search,
             search,
@@ -1078,17 +1166,8 @@ impl Scene {
             model.search_engine.search_placeholder(),
         );
 
-        let pitch = ((page.w - 40.0) / 5.0).min(110.0);
-        let mut shortcuts = Vec::new();
-        for (index, shortcut) in SHORTCUTS.iter().enumerate() {
-            let center = cx + (index as f32 - 2.0) * pitch;
-            let height = if state.minimal_shortcuts { 78.0 } else { 94.0 };
-            let rect = Rect::new(center - 39.0, page.y + 400.0 + shift, 78.0, height);
-            shortcuts.push(rect);
-            self.add(Target::Shortcut(index), rect, Role::Link, shortcut.label);
-        }
+        let shortcuts = self.place_shortcuts((search, search.bottom() + below), model, state, text);
 
-        let controls = Rect::new(page.right() - 284.0, page.bottom() - 63.0, 252.0, 46.0);
         let motion = if state.motion_paused {
             "Play motion"
         } else {
@@ -1096,22 +1175,12 @@ impl Scene {
         };
         let motion_rect = controls.child(0.0, 0.0, 144.0, 46.0);
         self.add(Target::ToggleMotion, motion_rect, Role::Button, motion);
-        let edit_rect = controls.child(144.0, 0.0, 108.0, 46.0);
+        let edit_rect = controls.child(144.0, 0.0, 86.0, 46.0);
         self.add(
             Target::EditStartPage,
             edit_rect,
             Role::Button,
             "Edit new tab page",
-        );
-
-        // The clock only shrinks on pages too narrow for it.
-        let clock_w = clock::width(&model.clock);
-        let scale = ((page.w - 48.0) / clock_w.max(1.0)).clamp(0.0, 1.0);
-        let clock = Rect::new(
-            cx - clock_w * scale / 2.0,
-            page.y + 166.0 + shift + clock::HEIGHT * (1.0 - scale) / 2.0,
-            clock_w * scale,
-            clock::HEIGHT * scale,
         );
 
         self.start = Some(StartPage {
@@ -1140,6 +1209,16 @@ impl Scene {
         }
         let needle = query.to_ascii_lowercase();
 
+        let (x, y, w) = if anchor == Target::Address {
+            (self.address.x, self.toolbar.bottom(), self.address.w)
+        } else {
+            let s = self.start.as_ref().map(|st| st.search).unwrap_or_default();
+            (s.x, s.bottom() + 8.0, s.w)
+        };
+        // As many as fit above the bottom of the window, with the web search as the last one.
+        let room = self.page.bottom() - y - 16.0 - 12.0;
+        let most = (room / ROW_HEIGHT - 1.0).clamp(1.0, 5.0) as usize;
+
         let mut rows = Vec::new();
         let mut seen = Vec::new();
         let mut push_match = |icon: Icon,
@@ -1147,7 +1226,7 @@ impl Scene {
                               address: String,
                               source: &'static str,
                               action: RowAction| {
-            if rows.len() >= 5 || seen.contains(&address) {
+            if rows.len() >= most || seen.contains(&address) {
                 return;
             }
             seen.push(address.clone());
@@ -1252,12 +1331,6 @@ impl Scene {
         let selected_idx = state.selected_suggestion.min(rows.len() - 1);
         rows[selected_idx].selected = true;
 
-        let (x, y, w) = if anchor == Target::Address {
-            (self.address.x, self.toolbar.bottom(), self.address.w)
-        } else {
-            let s = self.start.as_ref().map(|st| st.search).unwrap_or_default();
-            (s.x, s.bottom() + 8.0, s.w)
-        };
         let h = 16.0 + rows.len() as f32 * ROW_HEIGHT;
         let rect = Rect::new(x, y, w, h);
 
@@ -1307,7 +1380,7 @@ impl Scene {
         text: &mut TextEngine,
     ) {
         let (width, height) = self.size;
-        let below_toolbar = self.toolbar.bottom() - 5.0;
+        let below_toolbar = self.toolbar.bottom();
         let center_of = |scene: &Self, target| {
             scene
                 .region(target)
@@ -1319,11 +1392,19 @@ impl Scene {
             return;
         }
 
+        if let PopoverKind::Shortcut(editing) = kind {
+            self.place_shortcut_form(editing, state, text);
+            return;
+        }
+
         // Ad blocker panel (special card layout with header & toggle switch).
         if kind == PopoverKind::Shield {
             let w = 364.0;
             let h = 244.0;
-            let x = (width - 480.0).clamp(8.0, (width - w - 12.0).max(8.0));
+            let end = self
+                .region(Target::Shield)
+                .map_or(width, |r| r.rect.right());
+            let x = (end - w).max(8.0);
             let rect = Rect::new(x, below_toolbar, w, h);
             let origin = (center_of(self, Target::Shield).0, rect.y);
             let close = rect.child(w - 52.0, 8.0, 44.0, 44.0);
@@ -1339,6 +1420,7 @@ impl Scene {
                 rows: Vec::new(),
                 downloads: Vec::new(),
                 empty: "",
+                form: None,
             };
             self.add_popover_surface(&view);
             let label = if state.blocking_paused {
@@ -1364,19 +1446,17 @@ impl Scene {
             } else {
                 8.0 + 44.0 + items.len() as f32 * DOWNLOAD_ROW_HEIGHT + 8.0
             };
-            let anchor_rect = self
+            let end = self
                 .region(Target::Downloads)
-                .map_or(Rect::new(width - 91.0, below_toolbar, 44.0, 44.0), |r| {
-                    r.rect
-                });
-            let x = (anchor_rect.right() - w).clamp(8.0, (width - w - 12.0).max(8.0));
+                .map_or(width, |r| r.rect.right());
+            let x = (end - w).max(8.0);
             let rect = Rect::new(x, below_toolbar, w, h);
             let close = rect.child(w - 52.0, 8.0, 44.0, 44.0);
             let mut downloads = Vec::new();
             let mut view = PopoverView {
                 kind,
                 rect,
-                origin: (anchor_rect.center().0, rect.y),
+                origin: (center_of(self, Target::Downloads).0, rect.y),
                 has_header: true,
                 title: "Downloads".to_string(),
                 subtitle: "",
@@ -1385,6 +1465,7 @@ impl Scene {
                 rows: Vec::new(),
                 downloads: Vec::new(),
                 empty: "Files you save will show up here.",
+                form: None,
             };
             self.add_popover_surface(&view);
             for (index, item) in items.iter().enumerate() {
@@ -1459,9 +1540,10 @@ impl Scene {
             PopoverKind::Assistant => self.region(Target::AiMenu).map(|r| r.rect),
             PopoverKind::Shield => self.region(Target::Shield).map(|r| r.rect),
             PopoverKind::Context(_) => Some(state.menu_anchor),
-            PopoverKind::PageDropdown => None,
+            PopoverKind::PageDropdown | PopoverKind::Shortcut(_) => None,
         }
-        .unwrap_or_else(|| Rect::new(width - 45.0, below_toolbar, 44.0, 44.0));
+        .or_else(|| self.region(Target::Menu).map(|r| r.rect))
+        .unwrap_or_default();
 
         let y = if opens_up {
             if kind == PopoverKind::TabPicker {
@@ -1474,8 +1556,7 @@ impl Scene {
                 (anchor_rect.y - 8.0 - h).max(8.0)
             }
         } else if matches!(kind, PopoverKind::Folder(_) | PopoverKind::MoreBookmarks) {
-            self.bookmarks_bar
-                .map_or(below_toolbar, |b| b.bottom() - 4.0)
+            self.bookmarks_bar.map_or(below_toolbar, |b| b.bottom())
         } else {
             let top = if kind == PopoverKind::Assistant {
                 anchor_rect.bottom()
@@ -1525,6 +1606,7 @@ impl Scene {
             rows: Vec::new(),
             downloads: Vec::new(),
             empty: spec.empty,
+            form: None,
         };
         self.add_popover_surface(&view);
 
@@ -1590,6 +1672,12 @@ impl Scene {
     }
 }
 
+/// Left edge, width, and style of the text in a field that starts with a label.
+pub(crate) fn form_text(field: Rect) -> (f32, f32, TextStyle) {
+    let x = field.x + connect::LABEL_WIDTH;
+    (x, field.right() - 14.0 - x, READING_TEXT)
+}
+
 struct PopoverSpec {
     has_header: bool,
     title: String,
@@ -1628,8 +1716,11 @@ fn popover_spec(
         )
     };
     match kind {
-        // These three are laid out on their own.
-        PopoverKind::Shield | PopoverKind::Downloads | PopoverKind::PageDropdown => PopoverSpec {
+        // These four are laid out on their own.
+        PopoverKind::Shield
+        | PopoverKind::Downloads
+        | PopoverKind::PageDropdown
+        | PopoverKind::Shortcut(_) => PopoverSpec {
             has_header: true,
             title: String::new(),
             subtitle: "",
@@ -1986,31 +2077,38 @@ fn on_page(rect: Rect, page: Rect) -> Option<Rect> {
 }
 
 /// Solve the window's bands and the toolbar's flexible address field with Taffy.
-fn place_bands(width: f32, height: f32, bookmarks: bool, ai: bool) -> Scene {
-    try_place_bands(width, height, bookmarks, ai).unwrap_or_default()
+///
+/// At `scale` device pixels per logical pixel, all edges between bands are between two of them.
+fn place_bands(width: f32, height: f32, scale: f32, bookmarks: bool, ai: bool) -> Scene {
+    try_place_bands(width, height, scale, bookmarks, ai).unwrap_or_default()
 }
 
 fn try_place_bands(
     width: f32,
     height: f32,
+    scale: f32,
     bookmarks: bool,
     ai: bool,
 ) -> Result<Scene, taffy::TaffyError> {
     let mut tree: TaffyTree<()> = TaffyTree::new();
+    // It would round to logical pixels.
+    tree.disable_rounding();
+    let sharp = |length: f32| (length * scale).round() / scale;
+    let field = sharp(bar(40.0));
     let band = |h: f32| Style {
         size: Size {
             width: percent(1.0),
-            height: length(h),
+            height: length(sharp(h)),
         },
         flex_shrink: 0.0,
         ..Style::default()
     };
     // Side groups give up space before the address field does, down to what their buttons need.
     let side = |min: f32| Style {
-        flex_basis: length(266.0),
+        flex_basis: length(sharp(bar(266.0))),
         flex_shrink: 1.0,
         min_size: Size {
-            width: length(min),
+            width: length(sharp(bar(min))),
             height: auto(),
         },
         ..Style::default()
@@ -2024,14 +2122,18 @@ fn try_place_bands(
         flex_shrink: 0.0,
         size: Size {
             width: auto(),
-            height: length(40.0),
+            height: length(field),
+        },
+        margin: taffy::Rect {
+            top: length(sharp(bar(8.0))),
+            ..taffy::Rect::zero()
         },
         ..Style::default()
     })?;
     let right = tree.new_leaf(side(195.0))?;
     let toolbar = tree.new_with_children(
         Style {
-            align_items: AlignItems::CENTER,
+            align_items: AlignItems::FLEX_START,
             ..band(theme::TOOLBAR_HEIGHT)
         },
         &[left, address, right],
@@ -2109,7 +2211,7 @@ fn try_place_bands(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{NEW_TAB_URL, UiModel};
+    use crate::model::{MAX_SHORTCUTS, NEW_TAB_URL, UiModel, default_shortcuts};
     use blitz_runtime::TabSnapshot;
     use blitz_runtime::blitz_core::{AddressState, TabState};
 
@@ -2129,6 +2231,7 @@ mod tests {
                 .collect(),
             active_tab: Some(TabId(1)),
             show_bookmarks_bar: true,
+            shortcuts: default_shortcuts(),
             ..UiModel::default()
         }
     }
@@ -2138,28 +2241,134 @@ mod tests {
     }
 
     #[test]
+    fn everything_in_a_row_of_the_top_bar_is_at_one_height() {
+        let mut model = model(3);
+        model.tabs[1].url = "https://example.com".to_string();
+        model.active_tab = Some(TabId(2));
+        for width in [MIN_WINDOW.0, 1024.0, 1440.0, 1920.0] {
+            let scene = build(width, 900.0, &model, &UiState::default());
+            let region = |target| scene.region(target).expect("button").rect;
+            let row = scene.title_bar.center().1;
+            let titles = [
+                Target::NewTab,
+                Target::Minimize,
+                Target::Maximize,
+                Target::CloseWindow,
+            ];
+            for target in titles {
+                assert!((region(target).center().1 - row).abs() < 0.01, "{target:?}");
+            }
+            let row = scene.toolbar.center().1;
+            assert!((scene.address.center().1 - row).abs() <= 0.5);
+            assert!((scene.nav_pill.center().1 - row).abs() <= 0.5);
+            for target in [
+                Target::Back,
+                Target::Forward,
+                Target::Reload,
+                Target::Star,
+                Target::Shield,
+                Target::Menu,
+            ] {
+                let button = region(target);
+                assert!((button.center().1 - row).abs() <= 0.5, "{target:?}");
+                assert!(button.w >= 39.0, "{target:?} is easy to hit");
+            }
+            // The address field leaves room to the buttons on both sides.
+            assert!(scene.address.x > region(Target::Reload).right());
+            assert!(scene.address.right() < region(Target::Shield).x);
+            assert!(region(Target::Menu).right() <= width);
+        }
+    }
+
+    #[test]
     fn matches_figma_positions_at_the_design_size() {
+        // The bars are a smaller version of the design's. Edges go to the closest whole pixel.
+        let near = |rect: Rect, x: f32, y: f32, w: f32, h: f32| {
+            let off = [
+                rect.x - bar(x),
+                rect.y - bar(y),
+                rect.w - bar(w),
+                rect.h - bar(h),
+            ];
+            assert!(off.iter().all(|off| off.abs() < 1.0), "{rect:?}: {off:?}");
+        };
         let mut state = UiState::default();
+        let size = (bar(1440.0), 900.0);
+        let scene = build(size.0, size.1, &model(6), &state);
+        near(scene.nav_pill, 10.0, 57.0, 88.0, 38.0);
+        near(scene.refresh_rect, 106.0, 57.0, 38.0, 38.0);
+        near(scene.address, 266.0, 56.0, 908.0, 40.0);
+        near(scene.tabs[0].rect, 10.0, 0.0, 197.0, 48.0);
+        near(scene.tabs[1].rect, 211.0, 0.0, 197.0, 48.0);
+        near(scene.tabs[5].rect, 1015.0, 0.0, 197.0, 48.0);
+        near(scene.new_tab, 1222.0, 9.0, 30.0, 30.0);
+
         let scene = build(1440.0, 900.0, &model(6), &state);
-        assert_eq!(scene.address, Rect::new(266.0, 56.0, 908.0, 40.0));
-        assert_eq!(scene.nav_pill, Rect::new(14.0, 57.0, 88.0, 38.0));
-        assert_eq!(scene.refresh_rect, Rect::new(110.0, 57.0, 38.0, 38.0));
-        assert_eq!(scene.page, Rect::new(0.0, 142.0, 1440.0, 758.0));
-        assert_eq!(scene.tabs[0].rect, Rect::new(10.0, 7.0, 207.0, 41.0));
-        assert_eq!(scene.tabs[1].rect.x.to_bits(), 221.0_f32.to_bits());
-        assert_eq!(scene.tabs[5].rect.x.to_bits(), 1017.0_f32.to_bits());
-        assert_eq!(scene.new_tab, Rect::new(1222.0, 11.0, 30.0, 30.0));
+        assert_eq!(scene.page, Rect::new(0.0, 127.0, 1440.0, 773.0));
         let start = scene.start.expect("start page");
-        assert_eq!(start.search, Rect::new(391.0, 446.0, 658.0, 56.0));
-        assert_eq!(start.shortcuts[0], Rect::new(461.0, 542.0, 78.0, 94.0));
-        assert_eq!(start.controls, Rect::new(1156.0, 837.0, 252.0, 46.0));
+        assert_eq!(start.search.x.to_bits(), 440.0_f32.to_bits());
+        assert_eq!(start.controls, Rect::new(1190.0, 834.0, 230.0, 46.0));
 
         state.ai_open = true;
         let scene = build(1440.0, 900.0, &model(6), &state);
         assert_eq!(scene.page.w.to_bits(), 1060.0_f32.to_bits());
         let ai = scene.ai.expect("ai panel");
         assert!(!ai.overlay);
-        assert_eq!(ai.rect, Rect::new(1060.0, 142.0, 380.0, 758.0));
+        assert_eq!(ai.rect, Rect::new(1060.0, 127.0, 380.0, 773.0));
+    }
+
+    #[test]
+    fn the_start_page_is_in_the_middle() {
+        // Tall pages: as much room above the clock as below the shortcuts.
+        for (width, height) in [(1440.0, 900.0), (1536.0, 816.0), (1920.0, 1040.0)] {
+            let scene = build(width, height, &model(2), &UiState::default());
+            let (page, start) = (scene.page, scene.start.expect("start page"));
+            let above = start.clock.y - page.y;
+            let below = page.bottom() - start.shortcuts[0].rect.bottom();
+            assert!((above - below).abs() <= 1.0, "{above} and {below}");
+        }
+        // The smallest window: nothing runs into anything else, or out of the page.
+        let mut state = UiState::default();
+        let mut full = model(2);
+        while full.shortcuts.len() < MAX_SHORTCUTS {
+            full.shortcuts.push(full.shortcuts[0].clone());
+            let scene = build(MIN_WINDOW.0, MIN_WINDOW.1, &full, &state);
+            let start = scene.start.expect("start page");
+            assert!(start.clock.y >= scene.page.y + 12.0);
+            let tiles = &start.shortcuts;
+            let add = tiles.last().expect("a tile").target == Target::AddShortcut;
+            assert_eq!(add, full.shortcuts.len() < MAX_SHORTCUTS);
+            for (index, tile) in tiles.iter().enumerate() {
+                assert!(tile.rect.bottom() < start.controls.y);
+                let (cx, cy) = tile.rect.center();
+                let over = |other: &ShortcutTile| other.rect.contains(cx, cy);
+                assert!(!tiles[index + 1..].iter().any(over));
+            }
+        }
+        // Suggestions end above the bottom of the window, however many match.
+        state.search.set("e");
+        state.search_active = true;
+        for (width, height) in [MIN_WINDOW, (1440.0, 900.0)] {
+            let scene = build(width, height, &model(8), &state);
+            let list = scene.suggestions.expect("suggestions");
+            assert!(list.rect.bottom() <= height, "{:?}", list.rect);
+        }
+    }
+
+    #[test]
+    fn the_edges_of_the_bars_are_sharp_at_every_scale() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let state = UiState {
+                scale,
+                ..UiState::default()
+            };
+            let scene = build(1536.0, 816.0, &model(2), &state);
+            let (address, page) = (scene.address, scene.page);
+            for edge in [scene.toolbar.y, address.y, address.bottom(), page.y] {
+                let pixels = edge * scale;
+                assert!((pixels - pixels.round()).abs() < 0.01, "{edge} at {scale}");
+            }
+        }
     }
 
     #[test]
@@ -2176,13 +2385,44 @@ mod tests {
     }
 
     #[test]
-    fn narrow_window_collapses_inactive_tabs_to_icons() {
-        let scene = build(820.0, 600.0, &model(9), &UiState::default());
-        assert_eq!(scene.address, Rect::new(266.0, 56.0, 288.0, 40.0));
-        assert_eq!(scene.tabs[0].rect.w.to_bits(), 164.0_f32.to_bits());
-        assert!(!scene.tabs[0].narrow);
-        assert!(scene.tabs[1].narrow);
-        assert_eq!(scene.tabs[1].rect.w.to_bits(), 48.0_f32.to_bits());
+    fn narrow_window_collapses_tabs_to_icons() {
+        let scene = build(820.0, 600.0, &model(14), &UiState::default());
+        assert!(scene.address.w > 340.0, "{:?}", scene.address);
+        for tab in &scene.tabs {
+            assert_eq!(tab.rect.w.to_bits(), TAB_MIN_WIDTH.to_bits());
+            assert!(tab.crowded && tab.narrow && tab.title.is_empty());
+            // The rest have scrolled out of reach.
+            if tab.rect.right() > scene.new_tab.x {
+                continue;
+            }
+            // The close button is where the icon is. Both sides of it select the tab.
+            let hit = |x| scene.hit(x, tab.rect.y + 20.0).and_then(|r| r.target);
+            let icon = tab.rect.x + tab.icon_x + bar(8.0);
+            assert!((tab.close.center().0 - icon).abs() < 0.01);
+            assert_eq!(hit(icon), Some(Target::CloseTab(tab.id)));
+            assert_eq!(hit(tab.rect.x + 8.0), Some(Target::Tab(tab.id)));
+            assert_eq!(hit(tab.rect.right() - 8.0), Some(Target::Tab(tab.id)));
+        }
+    }
+
+    #[test]
+    fn selecting_a_visible_tab_moves_nothing() {
+        // Few tabs, shrunken tabs, and more tabs than fit.
+        for count in [6, 14, 60] {
+            let mut model = model(count);
+            let mut state = UiState::default();
+            model.active_tab = Some(TabId(count));
+            let before = build(1000.0, 700.0, &model, &state);
+            state.tab_scroll = before.tab_scroll;
+            for id in count - 5..count {
+                model.active_tab = Some(TabId(id));
+                let after = build(1000.0, 700.0, &model, &state);
+                assert_eq!(after.new_tab, before.new_tab);
+                for (a, b) in after.tabs.iter().zip(&before.tabs) {
+                    assert_eq!(a.rect, b.rect);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2196,7 +2436,7 @@ mod tests {
         let toolbar: Vec<_> = scene
             .regions
             .iter()
-            .filter(|r| r.rect.y >= 48.0 && r.rect.bottom() <= 104.0)
+            .filter(|r| r.rect.y >= scene.toolbar.y && r.rect.bottom() <= scene.toolbar.bottom())
             // The star sits inside the address field on purpose.
             .filter(|r| r.target != Some(Target::Star))
             .collect();
@@ -2207,6 +2447,18 @@ mod tests {
                 assert!(apart, "{} overlaps {}", a.label, b.label);
             }
         }
+    }
+
+    #[test]
+    fn a_sleeping_tab_can_be_closed_where_its_moon_is() {
+        let mut model = model(3);
+        model.tabs[1].state = TabState::Hibernated;
+        model.tabs[1].url = "https://example.com".to_string();
+        let scene = build(1440.0, 900.0, &model, &UiState::default());
+        let tab = &scene.tabs[1];
+        assert!(tab.sleeping && !tab.narrow);
+        let hit = scene.hit(tab.rect.right() - 20.0, tab.rect.y + 20.0);
+        assert_eq!(hit.and_then(|r| r.target), Some(Target::CloseTab(tab.id)));
     }
 
     #[test]

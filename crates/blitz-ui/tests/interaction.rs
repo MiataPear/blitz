@@ -13,7 +13,8 @@ use blitz_ui::{
     ChatEvent, ConnectRequest, ConnectStatus, ContextMenu, CursorStyle, EXPENSES_URL, ExpensesPage,
     Key, MIN_WINDOW, Message, ModelInfo, Modifiers, NEW_TAB_URL, PageCommand, PageDialog,
     PageDropdown, PageItem, PopoverKind, StepState, Target, Task, TaskFile, TaskStatus, Ui,
-    UiCommand, UiModel, VoiceCommand, WindowCommand, access_tree, target_for_node,
+    UiCommand, UiModel, VoiceCommand, WindowCommand, access_tree, default_shortcuts,
+    target_for_node,
 };
 use femtovg::Canvas;
 use femtovg::renderer::Void;
@@ -60,6 +61,7 @@ impl Harness {
                 tabs,
                 active_tab: Some(TabId(1)),
                 show_bookmarks_bar: true,
+                shortcuts: default_shortcuts(),
                 ..UiModel::default()
             },
             now: Instant::now(),
@@ -523,11 +525,16 @@ fn tooltip_waits_500ms_and_switches_instantly_while_warm() {
         .rect
         .center();
     app.ui.pointer_moved(menu_center.0, menu_center.1, shown_at);
-    app.ui.tick(&app.model, shown_at);
-    assert_eq!(
-        app.ui.scene().tooltip.as_ref().map(|t| t.label.as_str()),
-        Some("More options")
-    );
+    // It stays for as long as the pointer does.
+    for later in [0, 200, 310, 490, 510, 5000] {
+        app.ui
+            .tick(&app.model, shown_at + Duration::from_millis(later));
+        assert_eq!(
+            app.ui.scene().tooltip.as_ref().map(|t| t.label.as_str()),
+            Some("More options"),
+            "after {later} ms"
+        );
+    }
 }
 
 #[test]
@@ -590,18 +597,83 @@ fn screen_readers_see_the_same_controls() {
 }
 
 #[test]
-fn the_clock_matches_figma_and_reads_as_plain_text() {
+fn the_clock_is_centred_and_reads_as_plain_text() {
     let mut app = Harness::new(&[NEW_TAB_URL]);
     app.model.clock = "21:08".to_string();
     app.layout();
     let clock = app.ui.scene().start.as_ref().expect("start page").clock;
-    // Figma: 551, 308, 338 x 101.92 in a 1440 x 900 window.
-    for (value, expected) in [(clock.x, 551.0), (clock.y, 308.0), (clock.w, 338.0)] {
-        assert!((value - expected).abs() < 1.0, "{clock:?}");
-    }
+    assert!((clock.center().0 - 720.0).abs() <= 0.5, "{clock:?}");
+    let search = app.ui.scene().region(Target::Search).expect("search").rect;
+    assert!((search.y - clock.bottom() - 52.0).abs() <= 0.5, "{clock:?}");
     let update = access_tree(&app.ui, &app.model, 1.0);
     let read = update.nodes.iter().any(|(_, n)| n.value() == Some("21:08"));
     assert!(read, "the time is read as text");
+}
+
+/// A window that is painted without a GPU.
+struct Window {
+    canvas: Canvas<Void>,
+    artwork: Artwork,
+}
+
+impl Window {
+    fn new(app: &Harness) -> Self {
+        let mut canvas =
+            Canvas::new_with_text_context(Void, app.ui.text_context()).expect("canvas");
+        canvas.set_size(SIZE.0 as u32, SIZE.1 as u32, 1.0);
+        Self {
+            canvas,
+            artwork: Artwork::default(),
+        }
+    }
+
+    /// Paint a frame. Returns whether there was anything new in it.
+    fn paint(&mut self, app: &mut Harness) -> bool {
+        let Self { canvas, artwork } = self;
+        let new = app.ui.paint(canvas, artwork, &app.model, 1.0, app.now);
+        canvas.flush_to_output(());
+        new
+    }
+}
+
+#[test]
+fn only_something_new_is_painted() {
+    let mut app = Harness::new(&["https://servo.org"]);
+    let mut window = Window::new(&app);
+    assert!(window.paint(&mut app));
+    assert!(!window.paint(&mut app));
+
+    let menu = app.ui.scene().region(Target::Menu).expect("menu").rect;
+    let (x, y) = menu.center();
+    assert!(app.ui.pointer_moved(x, y, app.now));
+    assert!(window.paint(&mut app), "the button lights up");
+    assert!(!app.ui.pointer_moved(x + 1.0, y, app.now));
+    assert!(!window.paint(&mut app), "nothing changes on the button");
+    app.now += Duration::from_millis(600);
+    assert!(window.paint(&mut app), "its tooltip shows");
+    assert!(!window.paint(&mut app));
+
+    window.artwork.repaint();
+    assert!(window.paint(&mut app), "the window may have been lost");
+    app.layout();
+    assert!(!window.paint(&mut app), "a new layout looks the same");
+}
+
+#[test]
+fn butterflies_keep_their_pace_while_other_things_move() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    let mut window = Window::new(&app);
+    window.paint(&mut app);
+    let next = app.ui.next_frame(app.now).expect("butterflies fly");
+    for _ in 0..4 {
+        app.now += Duration::from_millis(7);
+        assert!(!window.paint(&mut app), "they rest between two frames");
+        assert_eq!(app.ui.next_frame(app.now), Some(next));
+    }
+    app.now = next;
+    assert!(window.paint(&mut app));
+    let after = app.ui.next_frame(app.now).expect("butterflies fly on");
+    assert_eq!(after - next, Duration::from_millis(50));
 }
 
 #[test]
@@ -621,6 +693,8 @@ fn every_state_paints_without_a_gpu() {
         PopoverKind::Folder(0),
         PopoverKind::MoreBookmarks,
         PopoverKind::EditStartPage,
+        PopoverKind::Shortcut(None),
+        PopoverKind::Shortcut(Some(0)),
         PopoverKind::TabPicker,
         PopoverKind::Assistant,
         PopoverKind::Context(ContextMenu::Tab(TabId(1))),
@@ -721,7 +795,8 @@ fn bolt_is_the_only_name_people_see_or_hear() {
         app.ui.set_ai_open(true, app.now);
         app.layout();
         let ai = app.ui.scene().ai.as_ref().expect("ai panel");
-        let heading = ai.heading.as_ref().expect("introduction").lines.join(" ");
+        let heading = &ai.heading.as_ref().expect("introduction").text;
+        let heading = heading.lines().collect::<Vec<_>>().join(" ");
         assert_eq!(heading, "Meet Bolt, your browsing companion");
         let labels = app.ui.scene().regions.iter().map(|r| r.label.as_str());
         assert!(labels.clone().any(|label| label == "Bolt"));
@@ -945,7 +1020,7 @@ fn voice_problems_are_explained_above_the_chat_bar() {
     assert!(app.ui.state.voice.is_none());
     let ai = app.ui.scene().ai.as_ref().expect("ai panel");
     let note = ai.note.as_ref().expect("a note");
-    assert_eq!(note.lines.join(" "), "No microphone found.");
+    assert!(note.text.lines().eq(["No microphone found."]));
     assert!(note.top < ai.docked_strip.y);
 
     // The next try starts clean, and silence is explained too.
@@ -1789,7 +1864,63 @@ fn bookmark_and_shortcut_menus() {
         }])
     );
     app.right_click(Target::Shortcut(0));
-    assert_eq!(app.rows(), ["Open", "Open in new tab", "Copy address"]);
+    assert_eq!(
+        app.rows(),
+        [
+            "Open",
+            "Open in new tab",
+            "Copy address",
+            "Edit shortcut",
+            "Remove shortcut"
+        ]
+    );
+}
+
+#[test]
+fn shortcuts_are_added_changed_and_removed() {
+    let mut app = Harness::new(&[NEW_TAB_URL]);
+    let set = |app: &mut Harness, commands: Vec<UiCommand>| {
+        let [UiCommand::SetShortcuts(shortcuts)] = commands.as_slice() else {
+            panic!("{commands:?}");
+        };
+        app.model.shortcuts.clone_from(shortcuts);
+        app.layout();
+        let last = shortcuts.last().expect("a shortcut");
+        (shortcuts.len(), last.name.clone(), last.url.clone())
+    };
+    app.click(Target::AddShortcut);
+    assert_eq!(app.ui.focused(), Some(Target::ShortcutName));
+    app.key(Key::Tab, PLAIN);
+    assert_eq!(app.ui.focused(), Some(Target::ShortcutAddress));
+    for wrong in ["servo", "github.com/"] {
+        app.typing(wrong);
+        assert!(app.key(Key::Enter, PLAIN).is_empty(), "{wrong}");
+    }
+    // What was wrong is selected, so typing replaces it. Without a name, the site gives one.
+    app.typing("www.servo.org");
+    let added = app.click(Target::SaveShortcut);
+    let servo = |name: &str, url: &str| (6, name.to_string(), url.to_string());
+    let expected = servo("servo.org", "https://www.servo.org");
+    assert_eq!(set(&mut app, added), expected);
+    assert!(app.ui.state.open_popover().is_none());
+
+    app.right_click(Target::Shortcut(5));
+    assert!(app.choose("Edit shortcut").is_empty());
+    app.typing("Servo");
+    let changed = app.key(Key::Enter, PLAIN);
+    let expected = servo("Servo", "https://www.servo.org");
+    assert_eq!(set(&mut app, changed), expected);
+
+    app.right_click(Target::Shortcut(5));
+    let removed = app.choose("Remove shortcut");
+    assert_eq!(set(&mut app, removed).0, 5);
+
+    app.click(Target::AddShortcut);
+    app.click(Target::AddShortcut);
+    assert!(
+        app.ui.state.open_popover().is_none(),
+        "its button closes it"
+    );
 }
 
 #[test]
@@ -1899,7 +2030,12 @@ fn the_new_tab_page_menu() {
     app.right_click_at(x, y);
     assert_eq!(
         app.rows(),
-        ["Edit new tab page", "Pause motion", "Bookmarks bar"]
+        [
+            "Add shortcut",
+            "Edit new tab page",
+            "Pause motion",
+            "Bookmarks bar"
+        ]
     );
     assert_eq!(
         app.choose("Bookmarks bar"),
@@ -1909,7 +2045,7 @@ fn the_new_tab_page_menu() {
     app.choose("Pause motion");
     assert!(app.ui.state.motion_paused);
     app.right_click_at(x, y);
-    assert_eq!(app.rows()[1], "Play motion");
+    assert_eq!(app.rows()[2], "Play motion");
     app.choose("Edit new tab page");
     assert_eq!(
         app.ui.state.open_popover(),
@@ -1987,7 +2123,7 @@ fn a_right_click_beside_the_selection_moves_the_caret() {
     app.key(Key::End, PLAIN);
     app.key(Key::Left, SHIFT);
     let search = app.ui.scene().region(Target::Search).expect("search").rect;
-    app.right_click_at(search.x + 60.0, search.y + 20.0);
+    app.right_click_at(search.x + 51.0, search.y + 20.0);
     assert_eq!(app.ui.state.search.selected_text(), "");
     assert_eq!(app.ui.state.search.caret(), 0);
 }
@@ -3042,10 +3178,13 @@ fn sharing_says_what_bolt_will_see() {
         let ai = app.ui.scene().ai.as_ref().expect("ai panel");
         let hint = ai.hint.as_ref().expect("a hint");
         assert!(hint.top >= ai.hint_rect.expect("its place").y);
-        let below = hint.top + hint.lines.len() as f32 * 18.0;
+        let below = hint.top + hint.text.ranges.len() as f32 * 18.0;
         assert!(below <= ai.docked_strip.y, "clear of the shared tabs");
         let intro = ai.intro.as_ref().expect("an introduction");
-        (intro.lines.join(" "), hint.lines.join(" "))
+        (
+            intro.text.lines().collect::<Vec<_>>().join(" "),
+            hint.text.lines().collect::<Vec<_>>().join(" "),
+        )
     };
     let mut app = chatting();
     let without = (
@@ -3265,16 +3404,22 @@ fn a_long_card_keeps_its_buttons_and_loses_nothing() {
                 assert!(view.text.h >= 40.0, "{} px: {at}", view.text.h);
                 assert!(view.max_scroll > 0.0, "{at}");
                 if !view.title_scrolls {
-                    let below = view.title.top + view.title.lines.len() as f32 * 21.0;
+                    let below = view.title.top + view.title.text.ranges.len() as f32 * 21.0;
                     assert!(below <= view.text.y + 0.5, "{at}");
                 }
                 // Only the longest title in the smallest window has to scroll too.
                 if !crowded && (title.len() < 100 || height > 600.0) {
                     assert!(!view.title_scrolls, "{at}");
                 }
-                assert_eq!(letters(&view.title.lines.concat()), letters(title));
-                assert_eq!(letters(&view.detail.lines.concat()), letters(&detail));
-                let end = view.detail.top + view.detail.lines.len() as f32 * 21.0;
+                assert_eq!(
+                    letters(&view.title.text.lines().collect::<String>()),
+                    letters(title)
+                );
+                assert_eq!(
+                    letters(&view.detail.text.lines().collect::<String>()),
+                    letters(&detail)
+                );
+                let end = view.detail.top + view.detail.text.ranges.len() as f32 * 21.0;
                 assert!(
                     (end - view.max_scroll - view.text.bottom()).abs() < 1.0,
                     "{at}"
@@ -3731,7 +3876,7 @@ fn a_cut_line_and_words_say_that_a_card_goes_on() {
                     app.ui.pointer_moved(x, y, app.now);
                     // From the top to the end, in uneven steps.
                     for _ in 0..200 {
-                        let last = view.detail.top + view.detail.lines.len() as f32 * 21.0;
+                        let last = view.detail.top + view.detail.text.ranges.len() as f32 * 21.0;
                         let goes_on = last > view.text.bottom() + 0.5;
                         assert_eq!(view.more_below.is_some(), goes_on, "{at}");
                         if goes_on {
@@ -3784,9 +3929,12 @@ fn nothing_in_a_card_can_hide_or_turn_its_words_around() {
         "“Name”: “A\u{200f}da\u{0}”\r\nThis sends\u{2028}a form.\n\n",
     ));
     let view = app.question();
-    assert_eq!(view.title.lines.concat(), "Let it click “yaP”?");
     assert_eq!(
-        view.detail.lines,
+        view.title.text.lines().collect::<String>(),
+        "Let it click “yaP”?"
+    );
+    assert_eq!(
+        view.detail.text.lines().collect::<Vec<_>>(),
         ["“Name”: “Ada”", "This sends", "a form."]
     );
     let allow = app.ui.scene().region(Target::AiApprove(4)).expect("allow");
@@ -4573,4 +4721,34 @@ fn ctrl_i_never_goes_to_an_answer() {
     assert_eq!(app.ui.focused(), Some(Target::Prompt));
     assert_eq!(app.press(Key::Enter, false), nothing());
     assert!(app.asks());
+}
+
+#[test]
+fn bookmarking_a_page_animates_the_star_once() {
+    let mut app = Harness::new(&["https://servo.org/"]);
+    let star = |app: &Harness| {
+        let region = app.ui.scene().region(Target::Star).expect("star");
+        region.selected
+    };
+    assert_eq!(star(&app), Some(false));
+    paint_at(&mut app, 1000);
+
+    let commands = app.key(Key::Char('d'), CTRL);
+    assert!(matches!(
+        commands.as_slice(),
+        [UiCommand::Browser(BrowserCommand::ToggleBookmark { url, .. })] if url == "https://servo.org/"
+    ));
+    app.model.bookmarks = vec![Bookmark {
+        id: 1,
+        url: "https://servo.org/".to_string(),
+        title: String::new(),
+        folder: "default".to_string(),
+        created_at: 0,
+    }];
+    app.now = Instant::now();
+    app.layout();
+    assert_eq!(star(&app), Some(true));
+    assert!(paint_at(&mut app, 0).is_some());
+    let done = paint_at(&mut app, 300);
+    assert!(done.is_none(), "filled in under 300 ms");
 }

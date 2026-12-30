@@ -19,22 +19,22 @@ pub(super) const fn can_paint(is_visible: bool, size: (u32, u32)) -> bool {
 
 /// When the event loop wakes up if nothing happens before, and whether to paint now. `due` is when
 /// tasks, pages or the clock need it, whether anybody can see them or not. `frame` is when the
-/// interface needs its next frame, and `page_frame` when a moving page does. Neither ever comes while
-/// the window can't paint, so waiting for one would keep the loop awake.
+/// interface or a moving page needs its next frame. It never comes while the window can't paint, so
+/// waiting for one would keep the loop awake.
 pub(super) fn wake_up(
     due: Instant,
     frame: Option<Instant>,
-    page_frame: Option<Instant>,
     can_paint: bool,
     now: Instant,
 ) -> (Instant, bool) {
     if !can_paint {
         return (due, false);
     }
-    let paints_now = frame.is_some_and(|at| at <= now);
-    let frames = [frame.filter(|_| !paints_now), page_frame];
-    let wake = frames.into_iter().flatten().fold(due, Instant::min);
-    (wake, paints_now)
+    match frame {
+        Some(at) if at <= now => (due, true),
+        Some(at) => (due.min(at), false),
+        None => (due, false),
+    }
 }
 
 /// Whoever shows Blitz.

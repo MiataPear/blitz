@@ -24,6 +24,8 @@ mod servo_gl {
     use winit::event_loop::ActiveEventLoop;
     use winit::window::{Window, WindowAttributes};
 
+    use crate::shaders;
+
     const GL_VERTEX_SHADER: u32 = 0x8B31;
     const GL_FRAGMENT_SHADER: u32 = 0x8B30;
     const GL_COMPILE_STATUS: u32 = 0x8B81;
@@ -110,12 +112,15 @@ void main() {\n\
 
             let renderer = {
                 let (device, context) = window_context.surfman_details();
-                // SAFETY: `window_context` is current on this thread and outlives `canvas`.
+                // SAFETY: `window_context` is current on this thread and outlives `canvas`, the only
+                // canvas here.
                 unsafe {
-                    OpenGl::new_from_function_cstr(|name| {
+                    let renderer = OpenGl::new_from_function_cstr(shaders::stand_in(|name| {
                         name.to_str()
                             .map_or(std::ptr::null(), |s| device.get_proc_address(&context, s))
-                    })?
+                    }))?;
+                    shaders::start();
+                    renderer
                 }
             };
             let canvas = Canvas::new_with_text_context(renderer, text)?;
@@ -274,6 +279,12 @@ void main() {\n\
             Some((rgba.width(), rgba.height(), rgb))
         }
 
+        /// Size of the surface behind a window of this size.
+        #[allow(clippy::unused_self)]
+        pub const fn surface_size(&self, width: u32, height: u32) -> (u32, u32) {
+            (width, height)
+        }
+
         pub fn resize(&self, width: u32, height: u32) {
             if width > 0 && height > 0 {
                 let _ = self.window_context.make_current();
@@ -282,8 +293,8 @@ void main() {\n\
             }
         }
 
-        #[allow(clippy::unnecessary_wraps)] // Matches glutin fallback signature.
         pub fn present(&self) -> Result<(), Box<dyn Error>> {
+            shaders::check()?;
             self.window_context.present();
             Ok(())
         }
@@ -293,25 +304,34 @@ void main() {\n\
 #[cfg(not(feature = "servo-backend"))]
 mod glutin_gl {
     use std::error::Error;
+    use std::ffi::CStr;
     use std::num::NonZeroU32;
 
     use femtovg::renderer::OpenGl;
     use femtovg::{Canvas, RenderTarget};
-    use glutin::config::{Config, ConfigTemplateBuilder, GlConfig};
+    #[cfg(not(windows))]
+    use glutin::config::GlConfig;
+    use glutin::config::{Config, ConfigTemplateBuilder};
     use glutin::context::{ContextApi, ContextAttributesBuilder, PossiblyCurrentContext};
     use glutin::display::{GetGlDisplay, GlDisplay};
     use glutin::prelude::{GlSurface, NotCurrentGlContext};
     use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
-    use glutin_winit::{DisplayBuilder, GlWindow};
+    use glutin_winit::GlWindow;
     use raw_window_handle::HasWindowHandle;
+    #[cfg(windows)]
+    use winit::dpi::PhysicalSize;
     use winit::event_loop::ActiveEventLoop;
     use winit::window::{Window, WindowAttributes};
+
+    use crate::shaders;
 
     /// The GPU objects behind a window. Field order matters: the canvas must drop before the context.
     pub struct Gpu {
         pub canvas: Canvas<OpenGl>,
         surface: Surface<WindowSurface>,
         context: PossiblyCurrentContext,
+        #[cfg(windows)]
+        view: Window,
     }
 
     impl Gpu {
@@ -323,19 +343,21 @@ mod glutin_gl {
         ) -> Result<(Window, Self), Box<dyn Error>> {
             // FemtoVG antialiases on its own and needs a stencil buffer, so skip multisampling.
             let template = ConfigTemplateBuilder::new().with_stencil_size(8);
-            let (window, config) = DisplayBuilder::new()
-                .with_window_attributes(Some(attributes))
-                .build(event_loop, template, pick_config)?;
-            let window = window.ok_or("the display did not provide a window")?;
-            let handle = window.window_handle()?.as_raw();
+            #[cfg(windows)]
+            let (window, view, config) = open(event_loop, attributes, template)?;
+            #[cfg(not(windows))]
+            let (window, config) = open(event_loop, attributes, template)?;
+            #[cfg(not(windows))]
+            let view = &window;
+            let handle = view.window_handle()?.as_raw();
             let display = config.display();
 
             let desktop = ContextAttributesBuilder::new().build(Some(handle));
             let embedded = ContextAttributesBuilder::new()
                 .with_context_api(ContextApi::Gles(None))
                 .build(Some(handle));
-            // SAFETY: `handle` comes from `window`, which outlives the context (the app drops `Gpu`
-            // first).
+            // SAFETY: `handle` comes from a window that outlives the context: the app drops `Gpu` before
+            // its window, and `Gpu` drops its view last.
             let context = unsafe {
                 display
                     .create_context(&config, &desktop)
@@ -343,16 +365,21 @@ mod glutin_gl {
             };
 
             let surface_attributes =
-                window.build_surface_attributes(SurfaceAttributesBuilder::default())?;
+                view.build_surface_attributes(SurfaceAttributesBuilder::default())?;
             // SAFETY: the attributes were built from the same live window.
             let surface = unsafe { display.create_window_surface(&config, &surface_attributes)? };
             let context = context.make_current(&surface)?;
             // Vsync is a preference; drivers that refuse it still work.
             let _ = surface.set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::MIN));
 
-            // SAFETY: the context is current on this thread, so the loaded pointers match it.
-            let renderer =
-                unsafe { OpenGl::new_from_function_cstr(|name| display.get_proc_address(name))? };
+            // SAFETY: the context is current on this thread, so the loaded pointers match it. There
+            // is no other canvas.
+            let renderer = unsafe {
+                let find = |name: &CStr| display.get_proc_address(name);
+                let renderer = OpenGl::new_from_function_cstr(shaders::stand_in(find))?;
+                shaders::start();
+                renderer
+            };
             let canvas = Canvas::new_with_text_context(renderer, text)?;
             Ok((
                 window,
@@ -360,6 +387,8 @@ mod glutin_gl {
                     canvas,
                     surface,
                     context,
+                    #[cfg(windows)]
+                    view,
                 },
             ))
         }
@@ -378,6 +407,35 @@ mod glutin_gl {
         #[allow(clippy::unused_self)]
         pub const fn composite_chrome(&self, _width: u32, _height: u32) {}
 
+        /// Size of the surface behind a window of this size, which shows the top left of it.
+        #[cfg(windows)]
+        pub fn surface_size(&self, _width: u32, _height: u32) -> (u32, u32) {
+            self.view.inner_size().into()
+        }
+
+        #[cfg(not(windows))]
+        #[allow(clippy::unused_self)]
+        pub const fn surface_size(&self, width: u32, height: u32) -> (u32, u32) {
+            (width, height)
+        }
+
+        #[cfg(windows)]
+        pub fn resize(&self, width: u32, height: u32) {
+            let size = self.view.inner_size();
+            if width <= size.width && height <= size.height {
+                return;
+            }
+            // Only a window that spans several screens gets here.
+            let (width, height) = (width.max(size.width), height.max(size.height));
+            let _ = self
+                .view
+                .request_inner_size(PhysicalSize::new(width, height));
+            if let (Some(width), Some(height)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
+                self.surface.resize(&self.context, width, height);
+            }
+        }
+
+        #[cfg(not(windows))]
         pub fn resize(&self, width: u32, height: u32) {
             if let (Some(width), Some(height)) = (NonZeroU32::new(width), NonZeroU32::new(height)) {
                 self.surface.resize(&self.context, width, height);
@@ -385,16 +443,78 @@ mod glutin_gl {
         }
 
         pub fn present(&self) -> Result<(), Box<dyn Error>> {
+            shaders::check()?;
             self.surface.swap_buffers(&self.context)?;
             Ok(())
         }
     }
 
-    /// Prefer the configuration with the fewest samples: extra ones only cost memory.
-    fn pick_config(configs: Box<dyn Iterator<Item = Config> + '_>) -> Config {
-        configs
-            .min_by_key(GlConfig::num_samples)
-            .expect("the display offers at least one OpenGL configuration")
+    /// Create a window, the view that fills it, and choose how OpenGL draws in that.
+    ///
+    /// Drivers take up to half a second to show the first frame after a change of size. So the view
+    /// is a window inside the window that is as big as the biggest screen and keeps that size. What
+    /// does not fit in the window is cut off at the right and the bottom.
+    ///
+    /// `DisplayBuilder` would first start the driver for a hidden window, only to look up functions
+    /// that Blitz does without. That takes as long as starting it for the real one: about 0.4 s.
+    #[cfg(windows)]
+    fn open(
+        event_loop: &ActiveEventLoop,
+        attributes: WindowAttributes,
+        template: ConfigTemplateBuilder,
+    ) -> Result<(Window, Window, Config), Box<dyn Error>> {
+        use glutin::display::{Display, DisplayApiPreference};
+        use raw_window_handle::HasDisplayHandle;
+        use winit::dpi::PhysicalPosition;
+        use winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
+
+        let window = event_loop.create_window(attributes)?;
+        let screens = event_loop.available_monitors().map(|screen| screen.size());
+        let size = screens.fold(window.inner_size(), |size, screen| {
+            PhysicalSize::new(size.width.max(screen.width), size.height.max(screen.height))
+        });
+        let attributes = Window::default_attributes()
+            .with_inner_size(size)
+            .with_position(PhysicalPosition::new(0, 0))
+            .with_decorations(false)
+            .with_active(false)
+            .with_drag_and_drop(false);
+        let parent = window.window_handle()?.as_raw();
+        // SAFETY: the handle comes from `window`, which outlives the view.
+        let attributes = unsafe { attributes.with_parent_window(Some(parent)) };
+        let view = event_loop.create_window(attributes)?;
+        // The mouse and the keyboard are for the window.
+        view.set_enable(false);
+
+        let handle = view.window_handle()?.as_raw();
+        let template = template.compatible_with_native_window(handle).build();
+        // SAFETY: the event loop and the window are alive, and stay so while the config is used.
+        let config = unsafe {
+            let handle = event_loop.display_handle()?.as_raw();
+            let display = Display::new(handle, DisplayApiPreference::Wgl(None))?;
+            display.find_configs(template)?.next()
+        };
+        let config = config.ok_or("the display does not offer OpenGL")?;
+        Ok((window, view, config))
+    }
+
+    /// Create a window and choose how OpenGL draws in it.
+    #[cfg(not(windows))]
+    fn open(
+        event_loop: &ActiveEventLoop,
+        attributes: WindowAttributes,
+        template: ConfigTemplateBuilder,
+    ) -> Result<(Window, Config), Box<dyn Error>> {
+        let (window, config) = glutin_winit::DisplayBuilder::new()
+            .with_window_attributes(Some(attributes))
+            .build(event_loop, template, |configs| {
+                // Extra samples only cost memory.
+                configs
+                    .min_by_key(GlConfig::num_samples)
+                    .expect("the display offers at least one OpenGL configuration")
+            })?;
+        let window = window.ok_or("the display did not provide a window")?;
+        Ok((window, config))
     }
 }
 

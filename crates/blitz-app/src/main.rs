@@ -11,8 +11,10 @@ mod demo;
 mod gl;
 #[cfg(feature = "servo-backend")]
 mod input;
+mod pace;
 #[cfg(feature = "capture")]
 mod picker;
+mod shaders;
 
 use std::error::Error;
 

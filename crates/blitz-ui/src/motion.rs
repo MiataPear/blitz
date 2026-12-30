@@ -11,6 +11,10 @@ pub const ENTER: Duration = Duration::from_millis(180);
 pub const EXIT: Duration = Duration::from_millis(140);
 /// Elements travelling between two visible positions.
 pub const MOVE: Duration = Duration::from_millis(220);
+/// Tabs making room for a new one, or closing the gap an old one left.
+pub const TAB_SLIDE: Duration = Duration::from_millis(260);
+/// Highlights and lines in the tab strip following the pointer.
+pub const HOVER: Duration = Duration::from_millis(160);
 /// The mic stretching into the voice pill and back.
 pub const VOICE_MORPH: Duration = Duration::from_millis(280);
 /// Toolbar press feedback.
@@ -39,6 +43,8 @@ pub const TAB_ARC_PEAK_SCALE: f32 = 1.30;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Easing {
     Out,
+    /// Slows down more evenly than `Out`, for movement the eye should be able to follow.
+    Glide,
     InOut,
 }
 
@@ -48,6 +54,7 @@ impl Easing {
     pub fn apply(self, t: f32) -> f32 {
         match self {
             Self::Out => cubic_bezier(0.23, 1.0, 0.32, 1.0, t),
+            Self::Glide => cubic_bezier(0.215, 0.61, 0.355, 1.0, t),
             Self::InOut => cubic_bezier(0.645, 0.045, 0.355, 1.0, t),
         }
     }

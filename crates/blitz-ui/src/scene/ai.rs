@@ -1,5 +1,7 @@
 //! Layout of Bolt's side panel: introduction, conversation, tasks, and the chat bar.
 
+use std::rc::Rc;
+
 use accesskit::Role;
 
 use super::chats::{ChatList, can_list_chats};
@@ -12,7 +14,7 @@ use crate::agent::{Task, TaskStatus};
 use crate::geometry::Rect;
 use crate::model::{NEW_TAB_URL, UiModel, host, site_icon, tab_title};
 use crate::state::{AiNotice, AiStatus, UiState};
-use crate::text::{TextEngine, TextStyle};
+use crate::text::{TextEngine, TextStyle, Wrapped};
 use crate::theme;
 use crate::voice::VoicePhase;
 
@@ -34,11 +36,10 @@ const CHIP_LABEL_WIDTH: f32 = 150.0;
 /// Rows of attachments shown before they scroll.
 const CHIP_ROWS_SHOWN: usize = 2;
 
-const INTRO_BUTTERFLY: f32 = 6.25;
-const PERCHED_BUTTERFLY: f32 = 4.0;
-/// Size of the small butterfly.
-const PERCHED_WIDTH: f32 = 31.0 * 0.6 * PERCHED_BUTTERFLY;
-const PERCHED_HEIGHT: f32 = 12.0 * 1.04 * PERCHED_BUTTERFLY;
+/// Height and width of the butterfly above the heading.
+const INTRO_BUTTERFLY: f32 = 80.0;
+/// Height and width of the one that works beside the chat bar.
+const PERCHED_BUTTERFLY: f32 = 52.0;
 
 /// Space around the text of the approval card: above it, and below it with the buttons.
 const CARD_TOP: f32 = 14.0;
@@ -72,7 +73,14 @@ fn cut_height(content: f32, room: f32) -> f32 {
 pub struct TextBlock {
     pub x: f32,
     pub top: f32,
-    pub lines: Vec<String>,
+    pub text: Rc<Wrapped>,
+}
+
+impl TextBlock {
+    /// Number of lines.
+    pub(super) fn rows(&self) -> usize {
+        self.text.ranges.len()
+    }
 }
 
 /// A text button in the panel header.
@@ -83,7 +91,7 @@ pub struct HeaderButton {
     pub label: &'static str,
 }
 
-/// Where the butterfly sits, and its character size.
+/// Where the butterfly sits, and its height, which is also its width.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ButterflyView {
     pub cx: f32,
@@ -93,11 +101,21 @@ pub struct ButterflyView {
     pub in_conversation: bool,
 }
 
-/// Precomputed positions for one conversation message inside the AI panel.
+/// Everything one message shows in the conversation.
 #[derive(Debug, Clone, Default)]
 pub struct AiMessageLayout {
+    /// From where to where it reaches.
     pub top: f32,
+    pub bottom: f32,
+    /// The person wrote it, so it is in a bubble at the right.
+    pub from_user: bool,
+    pub text: TextBlock,
+    /// Names of files sent with it.
+    pub files: Option<String>,
     pub quote: Option<AiQuoteView>,
+    pub follow_up: Option<TextBlock>,
+    /// A reminder that the answer may be wrong, above the buttons.
+    pub reminder: Option<(&'static str, f32)>,
     pub copy_rect: Option<Rect>,
     pub retry_rect: Option<Rect>,
 }
@@ -107,8 +125,8 @@ pub struct AiMessageLayout {
 pub struct AiNoticeView {
     pub rect: Rect,
     pub title: String,
-    pub body: String,
-    pub actions: Vec<(Rect, String)>,
+    pub body: TextBlock,
+    pub actions: Vec<(Rect, &'static str)>,
 }
 
 /// Positions of one task in the conversation. Texts come from the task itself.
@@ -209,19 +227,15 @@ pub struct AiPanel {
 /// Room for the question above the tab checklist.
 const QUESTION_HEIGHT: f32 = 26.0;
 
-/// Wrap `text` into owned lines.
+/// Wrap `content` to `width`.
 pub(super) fn block(
     text: &mut TextEngine,
     content: &str,
     style: TextStyle,
     (x, top, width): (f32, f32, f32),
 ) -> TextBlock {
-    let lines = text
-        .wrap(content, style, width)
-        .into_iter()
-        .map(|range| content[range].trim_end().to_string())
-        .collect();
-    TextBlock { x, top, lines }
+    let text = text.wrap(content, style, width);
+    TextBlock { x, top, text }
 }
 
 /// What the chat bar is for right now.
@@ -285,7 +299,7 @@ impl AiPanel {
         let box_w = self.rect.w - 2.0 * PADDING;
         let prompt_w = box_w - 54.0 - 96.0;
         let lines = text.wrap(&state.prompt.display(), PROMPT_TEXT, prompt_w);
-        let bar_h = lines.len().clamp(1, 5) as f32 * READING_LINE + 35.0;
+        let bar_h = lines.ranges.len().clamp(1, 5) as f32 * READING_LINE + 35.0;
 
         // Lay chips out in rows first, to know how many rows there are.
         let mut places = Vec::new();
@@ -360,6 +374,12 @@ impl AiPanel {
         );
     }
 
+    /// The shape of the first shared tab, which is outlined together with the chat bar.
+    pub(crate) fn joined_tab(&self) -> Option<Rect> {
+        let first = self.docked_tabs.first()?;
+        first.tab_id.map(|_| first.shape())
+    }
+
     /// Shared tabs sitting on top of the chat bar.
     fn place_docked_tabs(&mut self, model: &UiModel, state: &UiState, text: &mut TextEngine) {
         let panel = self;
@@ -367,7 +387,8 @@ impl AiPanel {
         // The perched butterfly needs the right end of the strip, so tabs shrink to icons.
         let perched = !state.tasks.is_empty();
         let shown_at_most = if perched { 4 } else { 5 };
-        let mut dx = panel.docked_strip.x + 10.0;
+        // The first tab's foot reaches 10 px out, to where the chat bar's round corner ends.
+        let mut dx = panel.docked_strip.x + crate::theme::RADIUS_COMPOSER + 10.0;
         let dy = panel.docked_strip.y;
         let shared = &state.shared_tabs;
         match shared.len() {
@@ -406,11 +427,11 @@ impl AiPanel {
                 panel.add_tab = Some(Rect::new(dx, dy, 44.0, 44.0));
             }
             2 if !perched => {
-                let w = 143.0;
+                let w = 134.0;
                 for &id in shared {
                     if let Some(tab) = model.tab(id) {
                         let title = tab_title(tab);
-                        let fitted = text.fit(title, LABEL, 79.0);
+                        let fitted = text.fit(title, LABEL, 70.0);
                         panel.docked_tabs.push(DockedTab {
                             rect: Rect::new(dx, dy, w, 44.0),
                             tab_id: Some(id),
@@ -482,10 +503,10 @@ impl AiPanel {
         let limit = self.header.bottom();
         let mut top = bottom;
         let mut title = block(text, heading, PANEL_HEADING, (x, 0.0, w));
-        let title_h = title.lines.len() as f32 * HEADING_LINE;
+        let title_h = title.rows() as f32 * HEADING_LINE;
         if let Some(body) = body {
             let mut intro = block(text, body, READING_TEXT, (x, 0.0, w));
-            let at = top - intro.lines.len() as f32 * READING_LINE;
+            let at = top - intro.rows() as f32 * READING_LINE;
             // Without room for everything, the heading matters more.
             if at - 8.0 - title_h >= limit {
                 intro.top = at;
@@ -499,11 +520,10 @@ impl AiPanel {
         }
         title.top = top;
         self.heading = Some(title);
-        let height = 12.0 * 1.04 * INTRO_BUTTERFLY;
-        top -= 20.0 + height;
+        top -= 20.0 + INTRO_BUTTERFLY;
         if top >= limit {
             self.butterfly = Some(ButterflyView {
-                cx: x + 58.0,
+                cx: x + INTRO_BUTTERFLY / 2.0,
                 top,
                 size: INTRO_BUTTERFLY,
                 in_conversation: false,
@@ -533,7 +553,7 @@ impl AiPanel {
             };
             let at = (rect.x + PADDING, 0.0, rect.w - 2.0 * PADDING);
             let mut hint = block(text, hint, CAPTION_TEXT, at);
-            hint.top = hint_y + 29.0 - hint.lines.len() as f32 * 9.0;
+            hint.top = hint_y + 29.0 - hint.rows() as f32 * 9.0;
             self.hint = Some(hint);
         } else {
             let mut cx = rect.x + PADDING;
@@ -630,13 +650,13 @@ impl AiPanel {
         if state.ai_status.is_composing() {
             // The butterfly stands beside the status, which moves to its middle.
             self.butterfly = Some(ButterflyView {
-                cx: self.conversation.x + PERCHED_WIDTH / 2.0,
+                cx: self.conversation.x + PERCHED_BUTTERFLY / 2.0,
                 top: y - 32.0,
                 size: PERCHED_BUTTERFLY,
                 in_conversation: true,
             });
-            self.status_y = Some(y - 32.0 + (PERCHED_HEIGHT - READING_LINE) / 2.0);
-            y += PERCHED_HEIGHT - 16.0;
+            self.status_y = Some(y - 32.0 + (PERCHED_BUTTERFLY - READING_LINE) / 2.0);
+            y += PERCHED_BUTTERFLY - 16.0;
         }
         for notice in &state.ai_notices {
             y = self.place_notice(notice, text, y);
@@ -655,25 +675,31 @@ impl AiPanel {
         let message = &state.conversation[index];
         let mut layout = AiMessageLayout {
             top,
+            from_user: message.from_user,
             ..AiMessageLayout::default()
         };
         let mut y = top;
         if message.from_user {
-            let lines = text.wrap(&message.text, MESSAGE_TEXT, BUBBLE_TEXT_WIDTH);
-            y += lines.len() as f32 * READING_LINE + 20.0 + 16.0;
+            // How far the bubble reaches to the left is only measured if it can be seen.
+            let at = (area.x, y + 10.0, BUBBLE_TEXT_WIDTH);
+            layout.text = block(text, &message.text, MESSAGE_TEXT, at);
+            y += layout.text.rows() as f32 * READING_LINE + 20.0 + 16.0;
             if !message.attachments.is_empty() {
+                let names = format!("With {}", message.attachments.join(", "));
+                layout.files = Some(text.fit(&names, CAPTION_TEXT, area.w - 24.0));
                 y += 24.0;
             }
         } else {
-            let lines = text.wrap(&message.text, MESSAGE_TEXT, area.w);
-            y += lines.len() as f32 * READING_LINE + 16.0;
+            layout.text = block(text, &message.text, MESSAGE_TEXT, (area.x, y, area.w));
+            y += layout.text.rows() as f32 * READING_LINE + 16.0;
 
             if let Some(quote) = &message.quote {
-                let qlines = text.wrap(&quote.quote, READING_TEXT, area.w - 32.0);
-                let card_h = 14.0 + qlines.len() as f32 * READING_LINE + 10.0 + 16.0 + 12.0;
+                let at = (area.x + 16.0, y + 14.0, area.w - 32.0);
+                let words = block(text, &quote.quote, READING_TEXT, at);
+                let card_h = 14.0 + words.rows() as f32 * READING_LINE + 10.0 + 16.0 + 12.0;
                 layout.quote = Some(AiQuoteView {
                     rect: Rect::new(area.x, y, area.w, card_h),
-                    quote: quote.quote.clone(),
+                    quote: words,
                     tab_id: quote.tab_id,
                     tab_title: quote.tab_title.clone(),
                     icon: site_icon(&quote.url),
@@ -682,11 +708,18 @@ impl AiPanel {
             }
 
             if let Some(follow) = &message.follow_up {
-                let flines = text.wrap(follow, MESSAGE_TEXT, area.w);
-                y += flines.len() as f32 * READING_LINE + 16.0;
+                let follow = block(text, follow, MESSAGE_TEXT, (area.x, y, area.w));
+                y += follow.rows() as f32 * READING_LINE + 16.0;
+                layout.follow_up = Some(follow);
             }
 
             if message.show_actions {
+                let reminder = if message.quote.is_some() {
+                    "AI can get things wrong. Check the page."
+                } else {
+                    "AI can get things wrong."
+                };
+                layout.reminder = Some((reminder, y));
                 y += 18.0;
                 let copy_rect = Rect::new(area.x - 12.0, y, 84.0, 44.0);
                 layout.copy_rect = Some(copy_rect);
@@ -697,6 +730,7 @@ impl AiPanel {
                 y += 52.0;
             }
         }
+        layout.bottom = y;
         self.message_layouts.push(layout);
         y
     }
@@ -727,7 +761,7 @@ impl AiPanel {
         if let Some(result) = &task.result {
             y += 4.0;
             let result = block(text, result, MESSAGE_TEXT, (area.x, y, area.w));
-            y += result.lines.len() as f32 * READING_LINE;
+            y += result.rows() as f32 * READING_LINE;
             view.result = Some(result);
         }
         self.tasks.push(view);
@@ -736,7 +770,7 @@ impl AiPanel {
 
     fn place_notice(&mut self, notice: &AiNotice, text: &mut TextEngine, y: f32) -> f32 {
         let area = self.conversation;
-        let (title, body, actions): (String, &str, &[&str]) = match notice {
+        let (title, body, actions): (String, &str, &[&'static str]) = match notice {
             AiNotice::TabClosed { title, .. } => (
                 format!("You closed {title}"),
                 "Bolt answered from the tab that is still open.",
@@ -766,22 +800,23 @@ impl AiPanel {
                 &["Try again"],
             ),
         };
-        let body_lines = text.wrap(body, READING_TEXT, area.w - 32.0);
-        let card_h = 14.0 + 21.0 + body_lines.len() as f32 * READING_LINE + 44.0 + 8.0;
+        let at = (area.x + 16.0, y + 38.0, area.w - 32.0);
+        let body = block(text, body, READING_TEXT, at);
+        let card_h = 14.0 + 21.0 + body.rows() as f32 * READING_LINE + 44.0 + 8.0;
         let card = Rect::new(area.x, y, area.w, card_h);
         let mut ax = card.x + 16.0;
         let ay = card.bottom() - 32.0;
         let mut action_views = Vec::new();
-        for action in actions {
+        for &action in actions {
             let aw = text.width(action, LABEL).ceil();
             let hit = Rect::new(ax - 6.0, ay - 12.0, aw + 12.0, 40.0);
-            action_views.push((hit, (*action).to_string()));
+            action_views.push((hit, action));
             ax += aw + 20.0;
         }
         self.notice_views.push(AiNoticeView {
             rect: card,
             title,
-            body: body.to_string(),
+            body,
             actions: action_views,
         });
         y + card_h + 12.0
@@ -796,9 +831,9 @@ impl AiPanel {
         let Some(card) = &state.card else {
             return bottom;
         };
-        let title_lines = card.title.len() as f32 * READING_LINE;
+        let title_lines = card.title.ranges.len() as f32 * READING_LINE;
         let title_h = title_lines + TITLE_GAP;
-        let detail_h = card.detail.len() as f32 * READING_LINE;
+        let detail_h = card.detail.ranges.len() as f32 * READING_LINE;
         let least = title_h + detail_h.min(MIN_DETAIL);
         let limit = self.header.bottom() + 8.0 + CARD_TOP + CARD_BOTTOM;
         if bottom - limit < least {
@@ -844,10 +879,10 @@ impl AiPanel {
         } else {
             area.y - scroll
         };
-        let lines = |top: f32, lines: &[String]| TextBlock {
+        let lines = |top: f32, text: &Rc<Wrapped>| TextBlock {
             x: area.x,
             top,
-            lines: lines.to_vec(),
+            text: Rc::clone(text),
         };
 
         let decline_w = (text.width("Not yet", BODY_TEXT) + 32.0).ceil();
@@ -929,9 +964,9 @@ impl Scene {
         panel.place_docked_tabs(model, state, text);
         bottom = bottom.min(panel.docked_strip.y);
         if !state.tasks.is_empty() {
-            let top = panel.composer.y - PERCHED_HEIGHT + 3.0;
+            let top = panel.composer.y - PERCHED_BUTTERFLY + 1.0;
             panel.butterfly = Some(ButterflyView {
-                cx: panel.composer.right() - 14.0 - PERCHED_WIDTH / 2.0,
+                cx: panel.composer.right() - 14.0 - PERCHED_BUTTERFLY / 2.0,
                 top,
                 size: PERCHED_BUTTERFLY,
                 in_conversation: false,
@@ -941,7 +976,7 @@ impl Scene {
         if let Some(note) = &state.composer_note {
             let at = (panel.composer.x, 0.0, panel.composer.w);
             let mut note = block(text, note, CAPTION_TEXT, at);
-            bottom -= note.lines.len() as f32 * 18.0 + 8.0;
+            bottom -= note.rows() as f32 * 18.0 + 8.0;
             note.top = bottom;
             panel.note = Some(note);
         }
@@ -1045,7 +1080,7 @@ impl Scene {
                         Target::AiNoticeAction(notice_idx, action_idx),
                         rect,
                         Role::Button,
-                        label.clone(),
+                        *label,
                     );
                 }
             }

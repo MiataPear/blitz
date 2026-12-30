@@ -1,11 +1,12 @@
 //! The agents' cursors, name tags, and item outlines on a page.
 
-use femtovg::{Color, LineJoin, Paint, Path, Renderer};
+use femtovg::{Color, Path};
 
 use crate::agent::CursorStyle;
 use crate::cursor::PageCursor;
 use crate::geometry::Rect;
 use crate::paint::Painter;
+use crate::paint::list::Ink;
 use crate::scene::LABEL;
 use crate::theme::with_alpha;
 
@@ -54,7 +55,7 @@ pub(crate) fn half_cursor_path(x: f32, y: f32, scale: f32) -> Path {
     path
 }
 
-impl<R: Renderer> Painter<'_, R> {
+impl Painter<'_> {
     /// Every agent's cursor on the page being shown, above its content.
     pub(crate) fn page_cursors(&mut self) {
         let Some(active_tab) = self.model.active_tab else {
@@ -71,9 +72,8 @@ impl<R: Renderer> Painter<'_, R> {
         let page = self.scene.page;
         let still = self.ui.state.reduced_motion;
 
-        self.canvas.save();
-        self.canvas
-            .intersect_scissor(view.x, view.y, view.w, view.h);
+        self.list.save();
+        self.list.clip(view);
         for cursor in self.ui.state.cursors.clone() {
             if cursor.tab != active_tab {
                 continue;
@@ -95,8 +95,8 @@ impl<R: Renderer> Painter<'_, R> {
             let to = PageCursor::tip(element);
             let to = (to.0 - page.x, to.1 - page.y);
             let (x, y) = cursor.position(to, still, self.now);
-            self.canvas.save();
-            self.canvas.set_global_alpha(cursor.opacity(self.now));
+            self.list.save();
+            self.list.set_alpha(cursor.opacity(self.now));
             if still || cursor.arrived(self.now) {
                 let (dark_w, inner_w) = match agent.cursor {
                     CursorStyle::Solid => (2.0, 1.5),
@@ -127,9 +127,9 @@ impl<R: Renderer> Painter<'_, R> {
             }
             let tip = (page.x + x, page.y + y);
             self.page_cursor(tip, &agent.name, agent.cursor, &cursor, view);
-            self.canvas.restore();
+            self.list.restore();
         }
-        self.canvas.restore();
+        self.list.restore();
     }
 
     /// Solid dark with white rim, outlined white with dark rim, or half-filled with dark rim:
@@ -146,40 +146,34 @@ impl<R: Renderer> Painter<'_, R> {
             .click(self.now)
             .filter(|_| !self.ui.state.reduced_motion)
         {
-            let mut path = Path::new();
-            path.circle(x, y, 4.0 + 16.0 * ring);
             let fade = 1.0 - ring;
-            let halo = Paint::color(with_alpha(PAPER, 0.55 * fade)).with_line_width(4.0);
-            self.canvas.stroke_path(&path, &halo);
-            let paint = Paint::color(with_alpha(INK, 0.7 * fade)).with_line_width(2.0);
-            self.canvas.stroke_path(&path, &paint);
+            for ink in [
+                Ink::line(with_alpha(PAPER, 0.55 * fade), 4.0),
+                Ink::line(with_alpha(INK, 0.7 * fade), 2.0),
+            ] {
+                self.list.circle(x, y, 4.0 + 16.0 * ring, ink);
+            }
         }
         let (tag_fill, tag_text, rim) = match style {
             CursorStyle::Solid => (INK, PAPER, PAPER),
             CursorStyle::Outlined => (PAPER, INK, INK),
             CursorStyle::Half => (MID, PAPER, INK),
         };
-        let path = cursor_path(x, y, 1.35);
-        let stroke = |color, width| {
-            Paint::color(color)
-                .with_line_width(width)
-                .with_line_join(LineJoin::Round)
+        let fill = if style == CursorStyle::Solid {
+            INK
+        } else {
+            PAPER
         };
         // A light halo keeps the dark rim visible on dark pages.
-        self.canvas.stroke_path(&path, &stroke(PAPER, 5.0));
-        self.canvas.stroke_path(&path, &stroke(rim, 3.0));
-        match style {
-            CursorStyle::Solid => {
-                self.canvas.fill_path(&path, &Paint::color(INK));
-            }
-            CursorStyle::Outlined => {
-                self.canvas.fill_path(&path, &Paint::color(PAPER));
-            }
-            CursorStyle::Half => {
-                self.canvas.fill_path(&path, &Paint::color(PAPER));
-                let left = half_cursor_path(x, y, 1.35);
-                self.canvas.fill_path(&left, &Paint::color(INK));
-            }
+        for ink in [
+            Ink::line(PAPER, 5.0).round_corners(),
+            Ink::line(rim, 3.0).round_corners(),
+            Ink::Fill(fill),
+        ] {
+            self.list.path(cursor_path(x, y, 1.35), ink);
+        }
+        if style == CursorStyle::Half {
+            self.list.path(half_cursor_path(x, y, 1.35), Ink::Fill(INK));
         }
 
         let mut label = self.ui.text.fit(name, LABEL, MAX_NAME);

@@ -18,7 +18,7 @@ const STATUS_LINES: usize = 3;
 
 /// One labelled field.
 #[derive(Debug, Clone)]
-pub struct ConnectField {
+pub struct FormField {
     pub target: Target,
     pub rect: Rect,
     pub label: &'static str,
@@ -28,7 +28,7 @@ pub struct ConnectField {
 /// The connect form's positions.
 #[derive(Debug, Clone)]
 pub struct ConnectView {
-    pub fields: [ConnectField; 3],
+    pub fields: [FormField; 3],
     /// Missing while a connection is being checked.
     pub connect: Option<Rect>,
     pub cancel: Option<Rect>,
@@ -56,7 +56,7 @@ impl ConnectView {
         };
         let indent = if checking { 26.0 } else { 0.0 };
         let mut status = block(text, status, CAPTION_TEXT, (x + indent, 0.0, w - indent));
-        status.top = bottom - status.lines.len().max(STATUS_LINES) as f32 * LINE;
+        status.top = bottom - status.rows().max(STATUS_LINES) as f32 * LINE;
 
         let buttons = status.top - 8.0 - FIELD;
         let button = |text: &mut TextEngine, label, x| {
@@ -90,7 +90,7 @@ impl ConnectView {
         let fields = fields.map(|(target, label, placeholder)| {
             let rect = Rect::new(x, top + row * (FIELD + FIELD_GAP), w, FIELD);
             row += 1.0;
-            ConnectField {
+            FormField {
                 target,
                 rect,
                 label,

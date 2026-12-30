@@ -390,6 +390,7 @@ impl Scene {
             .min(width - 2.0 * PADDING);
         let (rect, origin) = self.beside(dropdown.at, w, room + 2.0 * PADDING);
         let mut view = PopoverView {
+            form: None,
             kind: PopoverKind::PageDropdown,
             rect,
             origin,

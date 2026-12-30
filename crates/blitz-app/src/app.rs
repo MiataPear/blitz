@@ -39,9 +39,12 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 use self::agents::{Bolt, Runner};
 use self::pass::Host;
 use crate::backend::Backend;
+#[cfg(feature = "capture")]
+use crate::capture::Capture;
 use crate::gl::Gpu;
 #[cfg(feature = "servo-backend")]
 use crate::input;
+use crate::pace::Pace;
 
 /// Width of the invisible resize border on windows that draw their own frame.
 const RESIZE_BORDER: f32 = 5.0;
@@ -134,15 +137,18 @@ pub struct App {
     pointer_in_page: bool,
     /// A press that began on the page: it gets the moves and the release wherever they happen.
     page_drag: bool,
+    cursor: CursorIcon,
     clicks: Option<Clicks>,
-    last_frame: Instant,
+    pace: Pace,
     next_minute: Instant,
     next_hibernation: Instant,
     visible: bool,
+    /// The last frame showed a live web page.
+    live_page: bool,
     viewport: Option<ViewportRect>,
     error: Option<Box<dyn Error>>,
     #[cfg(feature = "capture")]
-    pub capture: Option<crate::capture::Capture>,
+    pub capture: Option<Capture>,
     #[cfg(feature = "capture")]
     live_capture_ready: Option<Instant>,
     #[cfg(feature = "capture")]
@@ -177,11 +183,13 @@ impl App {
             pointer: (-1.0, -1.0),
             pointer_in_page: false,
             page_drag: false,
+            cursor: CursorIcon::Default,
             clicks: None,
-            last_frame: now,
+            pace: Pace::new(now),
             next_minute: now,
             next_hibernation: now + HIBERNATION_SWEEP_INTERVAL,
             visible: true,
+            live_page: false,
             viewport: None,
             error: None,
             #[cfg(feature = "capture")]
@@ -239,8 +247,9 @@ impl App {
         let time = chrono::Local::now();
         self.backend.model.clock = format!("{:02}:{:02}", time.hour(), time.minute());
         self.backend.model.now_unix_secs = time.timestamp();
-        let left = 60 - u64::from(time.second().min(59));
-        self.next_minute = now + Duration::from_secs(left);
+        let left = Duration::from_secs(60 - u64::from(time.second().min(59)));
+        let begun = Duration::from_millis(time.timestamp_subsec_millis().min(999).into());
+        self.next_minute = now + left.saturating_sub(begun);
     }
 
     /// Run scheduled clock and tab-hibernation ticks even when input/engine wakes arrive early.
@@ -258,19 +267,46 @@ impl App {
         changed
     }
 
-    /// Release transient UI, GPU, and engine caches whenever the OS occludes the window.
-    fn handle_occluded(&mut self, occluded: bool) {
-        self.visible = !occluded;
-        if occluded && let Some(shell) = self.shell.as_mut() {
-            self.ui.trim_memory();
-            shell.artwork.release_start_page(&mut shell.gpu.canvas);
-            shell.gpu.release_chrome_target();
-            self.backend.reclaim_memory();
+    /// Draw now, not when the next frame is due. While the window is being moved or resized,
+    /// nothing else is drawn.
+    fn redraw(&mut self) {
+        if let Some(shell) = &self.shell {
+            self.pace.ask();
+            shell.window.request_redraw();
         }
-        self.refresh();
     }
 
-    fn update_cursor(&self) {
+    /// Draw everything again. What the window showed may be gone.
+    fn repaint(&mut self) {
+        if let Some(shell) = &mut self.shell {
+            shell.artwork.repaint();
+        }
+        self.redraw();
+    }
+
+    /// Keep up with the screen the window is on.
+    fn follow_screen(&mut self) {
+        let window = self.shell.as_ref().map(|shell| &shell.window);
+        let screen = window.and_then(Window::current_monitor);
+        self.pace
+            .follow(screen.and_then(|screen| screen.refresh_rate_millihertz()));
+    }
+
+    /// Draw nothing and hold little memory while the window can't be seen.
+    fn set_visible(&mut self, visible: bool) {
+        let before = std::mem::replace(&mut self.visible, visible);
+        if visible || !before {
+            return;
+        }
+        self.ui.trim_memory();
+        if let Some(shell) = &mut self.shell {
+            shell.artwork.release(&mut shell.gpu.canvas);
+            shell.gpu.release_chrome_target();
+        }
+        self.backend.reclaim_memory();
+    }
+
+    fn update_cursor(&mut self) {
         let Some(shell) = &self.shell else {
             return;
         };
@@ -289,7 +325,25 @@ impl App {
             }
             None => CursorIcon::Default,
         };
-        shell.window.set_cursor(cursor);
+        if self.cursor != cursor {
+            self.cursor = cursor;
+            shell.window.set_cursor(cursor);
+        }
+    }
+
+    /// When to draw again, unless something happens before that.
+    fn next_frame(&self) -> Option<Instant> {
+        let last = self.pace.last();
+        let due = [
+            self.ui.next_frame(last),
+            #[cfg(feature = "servo-backend")]
+            self.backend
+                .is_engine_animating()
+                .then(|| last + ENGINE_ANIMATION_FRAME),
+            #[cfg(feature = "capture")]
+            self.live_capture_ready.or(self.live_capture_deadline),
+        ];
+        self.pace.next(due.into_iter().flatten().min())
     }
 
     fn paint(&mut self, event_loop: &ActiveEventLoop) {
@@ -298,18 +352,27 @@ impl App {
             return;
         };
         let size = shell.window.inner_size();
-        if size.width == 0 || size.height == 0 {
+        if size.width == 0 || size.height == 0 || shell.window.is_minimized() == Some(true) {
             return;
         }
         let now = Instant::now();
+        let ours = self.pace.start(now);
+        #[cfg(feature = "capture")]
+        let ours = ours && !self.capture.as_ref().is_some_and(Capture::saves_a_picture);
+        if !ours {
+            shell.artwork.repaint();
+        }
         self.ui.tick(&self.backend.model, now);
         let live_page = self.ui.scene().shows_web_page() && self.backend.has_live_webview();
 
         // 1. Render Blitz chrome & popovers (or Start Page) into FemtoVG's target.
         let target = shell.gpu.chrome_target(size.width, size.height);
+        let surface = shell.gpu.surface_size(size.width, size.height);
         let canvas = &mut shell.gpu.canvas;
-        canvas.set_size(size.width, size.height, scale);
-        self.ui.paint_to(
+        if (canvas.width(), canvas.height()) != surface {
+            canvas.set_size(surface.0, surface.1, scale);
+        }
+        let changed = self.ui.paint_to(
             canvas,
             &mut shell.artwork,
             &self.backend.model,
@@ -317,7 +380,13 @@ impl App {
             now,
             target,
         );
-        canvas.flush();
+        if changed {
+            canvas.flush();
+        }
+        let live_before = std::mem::replace(&mut self.live_page, live_page);
+        if !(changed || live_page || live_before) {
+            return; // The window already shows this.
+        }
 
         // 2. Composite live Servo page (when active) and FemtoVG chrome onto the window FBO.
         let painted = live_page && self.backend.paint_active_webview();
@@ -333,7 +402,6 @@ impl App {
             ));
         }
         shell.gpu.composite_chrome(size.width, size.height);
-        self.last_frame = now;
 
         #[cfg(feature = "capture")]
         if let Some(capture) = &self.capture {
@@ -353,7 +421,7 @@ impl App {
                     .read_composited_rgb(size.width, size.height)
                     .and_then(|(w, h, rgb)| capture.save_rgb(w, h, &rgb));
                 #[cfg(not(feature = "servo-backend"))]
-                let result = capture.save(&mut shell.gpu.canvas);
+                let result = capture.save(&mut shell.gpu.canvas, (size.width, size.height));
                 if let Some(result) = result {
                     self.error = result.err();
                     event_loop.exit();
@@ -398,6 +466,7 @@ impl App {
                     }
                 }
                 UiCommand::ShowBookmarksBar(show) => self.backend.show_bookmarks_bar(show),
+                UiCommand::SetShortcuts(shortcuts) => self.backend.set_shortcuts(shortcuts),
                 UiCommand::SetSearchEngine(engine) => self.backend.set_search_engine(engine),
                 UiCommand::CancelDownload(id) => {
                     eprintln!("blitz: cancel download {id} (not connected yet)");
@@ -644,8 +713,28 @@ impl App {
         }
 
         self.update_cursor();
-        if changed && let Some(shell) = &self.shell {
-            shell.window.request_redraw();
+        if self.ui.wants_layout() {
+            self.refresh();
+        } else if changed {
+            self.pace.want();
+        }
+    }
+
+    fn pointer_left(&mut self) {
+        self.ui.pointer_left();
+        if self.pointer_in_page {
+            self.pointer_in_page = false;
+            #[cfg(feature = "servo-backend")]
+            self.backend.send_page_input(
+                blitz_runtime::blitz_engine::servo::InputEvent::MouseLeftViewport(
+                    blitz_runtime::blitz_engine::servo::MouseLeftViewportEvent::default(),
+                ),
+            );
+        }
+        if self.ui.wants_layout() {
+            self.refresh();
+        } else {
+            self.pace.want();
         }
     }
 
@@ -1048,10 +1137,8 @@ impl Host for App {
         if sync.cursor.is_some() {
             self.update_cursor();
         }
-        if sync.frame_ready
-            && let Some(shell) = &self.shell
-        {
-            shell.window.request_redraw();
+        if sync.frame_ready {
+            self.redraw();
         }
     }
 
@@ -1063,13 +1150,14 @@ impl Host for App {
             return;
         };
         let size = shell.window.inner_size();
-        if size.width == 0 || size.height == 0 {
+        if size.width == 0 || size.height == 0 || shell.window.is_minimized() == Some(true) {
             return;
         }
         self.bolt().choose_dialog();
         let model = &self.backend.model;
         let (width, height) = (size.width as f32 / scale, size.height as f32 / scale);
         let had_dialog = self.ui.scene().dialog.is_some();
+        self.ui.set_scale(scale);
         self.ui.layout(width, height, model);
         let dialog_changed = self.ui.scene().dialog.is_some() != had_dialog;
         if self.bolt().settle_dropdown() || dialog_changed {
@@ -1089,7 +1177,7 @@ impl Host for App {
             self.ime_allowed = ime_allowed;
             shell.window.set_ime_allowed(ime_allowed);
         }
-        shell.window.request_redraw();
+        self.pace.want();
 
         let page = self.ui.scene().page;
         let physical = |value: f32| (value * scale).round() as u32;
@@ -1116,9 +1204,6 @@ impl ApplicationHandler<UserEvent> for App {
                 self.refresh();
             } else {
                 self.sync_engine();
-                if let Some(shell) = &self.shell {
-                    shell.window.request_redraw();
-                }
             }
         }
     }
@@ -1127,6 +1212,8 @@ impl ApplicationHandler<UserEvent> for App {
         if self.shell.is_some() {
             return;
         }
+        // The graphics driver takes a while to start, and needs only this thread for that.
+        blitz_ui::warm_up();
         let (width, height) = self.backend.window_size();
         let attributes = Window::default_attributes()
             .with_title("Blitz")
@@ -1200,13 +1287,14 @@ impl ApplicationHandler<UserEvent> for App {
                 #[cfg(not(feature = "servo-backend"))]
                 let _ = scale;
 
+                self.follow_screen();
                 self.refresh();
 
                 #[cfg(feature = "capture")]
                 if let Some(url) = self
                     .capture
                     .as_ref()
-                    .and_then(crate::capture::Capture::live_url)
+                    .and_then(Capture::live_url)
                     .map(str::to_owned)
                     && let Some(tab_id) = self.backend.model.active_tab
                 {
@@ -1267,9 +1355,7 @@ impl ApplicationHandler<UserEvent> for App {
                     // Wait 1.5s after first Servo frame so async fonts/images/JS settle cleanly.
                     self.live_capture_ready = Some(Instant::now() + Duration::from_millis(1500));
                 }
-                if let Some(shell) = &self.shell {
-                    shell.window.request_redraw();
-                }
+                self.redraw();
                 return;
             }
         };
@@ -1282,23 +1368,40 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(shell) = self.shell.as_mut() else {
             return;
         };
+        if id != shell.window.id() {
+            // The view inside the window. It only shows what is drawn for the window.
+            return;
+        }
         shell.access.process_event(&shell.window, &event);
         let now = Instant::now();
         match event {
             WindowEvent::CloseRequested => self.quit(event_loop),
             WindowEvent::Resized(PhysicalSize { width, height }) => {
+                // Windows has no other sign that a window is minimized. It says so with a tiny size,
+                // which is not worth a new layout.
+                let minimized = shell.window.is_minimized() == Some(true);
+                if minimized || width == 0 || height == 0 {
+                    self.set_visible(false);
+                    return;
+                }
                 shell.gpu.resize(width, height);
                 self.backend.model.maximized = shell.window.is_maximized();
+                self.set_visible(true);
+                self.follow_screen();
                 self.refresh();
+                self.redraw();
             }
+            WindowEvent::Moved(_) => self.follow_screen(),
             WindowEvent::ScaleFactorChanged { .. } => {
                 let scale = self.scale();
                 self.backend.set_scale_factor(scale);
+                self.follow_screen();
                 self.refresh();
+                self.redraw();
             }
             WindowEvent::RedrawRequested => self.paint(event_loop),
             WindowEvent::Focused(focused) => {
@@ -1310,25 +1413,20 @@ impl ApplicationHandler<UserEvent> for App {
                 self.backend
                     .set_page_focused(focused && self.page_owns_keyboard());
                 self.refresh();
+                if focused {
+                    self.follow_screen();
+                    // Some drivers lose images while the computer sleeps.
+                    self.repaint();
+                }
             }
-            WindowEvent::Occluded(occluded) => self.handle_occluded(occluded),
+            WindowEvent::Occluded(occluded) => {
+                self.set_visible(!occluded);
+                self.refresh();
+                self.redraw();
+            }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position),
-            WindowEvent::CursorLeft { .. } => {
-                self.ui.pointer_left();
-                if self.pointer_in_page {
-                    self.pointer_in_page = false;
-                    #[cfg(feature = "servo-backend")]
-                    self.backend.send_page_input(
-                        blitz_runtime::blitz_engine::servo::InputEvent::MouseLeftViewport(
-                            blitz_runtime::blitz_engine::servo::MouseLeftViewportEvent::default(),
-                        ),
-                    );
-                }
-                if let Some(shell) = &self.shell {
-                    shell.window.request_redraw();
-                }
-            }
+            WindowEvent::CursorLeft { .. } => self.pointer_left(),
             WindowEvent::MouseInput { state, button, .. } => match state {
                 ElementState::Pressed => self.pointer_pressed(button, event_loop),
                 ElementState::Released => self.pointer_released(button, event_loop),
@@ -1354,19 +1452,11 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(at) = self.bolt().wakes_at() {
             wake = wake.min(at);
         }
-        let frame = self.ui.next_frame(self.last_frame);
-        #[cfg(feature = "servo-backend")]
-        let page_frame = self
-            .backend
-            .is_engine_animating()
-            .then(|| self.last_frame + ENGINE_ANIMATION_FRAME);
-        #[cfg(not(feature = "servo-backend"))]
-        let page_frame = None;
         let (at, paints_now) =
-            pass::wake_up(wake, frame, page_frame, self.can_paint(), Instant::now());
+            pass::wake_up(wake, self.next_frame(), self.can_paint(), Instant::now());
         wake = at;
-        if paints_now && let Some(shell) = &self.shell {
-            shell.window.request_redraw();
+        if paints_now {
+            self.redraw();
         }
         #[cfg(feature = "capture")]
         if let Some(target) = self.live_capture_ready.or(self.live_capture_deadline) {

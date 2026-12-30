@@ -1,6 +1,6 @@
 //! The sample expenses page.
 
-use femtovg::{Color, Renderer};
+use femtovg::Color;
 
 use crate::cursor::PageCursor;
 use crate::expenses::{ExpensesPage, dollars};
@@ -19,7 +19,7 @@ const RULE: Color = grey(0.85);
 const TINT: Color = grey(0.96);
 const MARKED: Color = grey(0.91);
 
-impl<R: Renderer> Painter<'_, R> {
+impl Painter<'_> {
     pub(crate) fn expenses_page(&mut self, view: &ExpensesView, page: &ExpensesPage) {
         self.rect(self.scene.page, PAPER);
         let (x, top) = (view.content.x, view.divider);

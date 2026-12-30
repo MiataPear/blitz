@@ -8,222 +8,79 @@ mod composer;
 mod connect;
 mod cursors;
 mod expenses;
+mod kept;
+mod list;
 mod page;
 mod page_controls;
 mod popovers;
+mod wallpaper;
 
 use std::time::Instant;
 
-use femtovg::{
-    Canvas, Color, ImageFlags, ImageId, LineCap, Paint, Path, PixelFormat, RenderTarget, Renderer,
-};
+use femtovg::{Canvas, Color, RenderTarget, Renderer};
 
-use crate::geometry::{Corner, Rect, rounded_rect, rounded_rect_corners};
+use crate::geometry::{Corner, Rect};
 use crate::icons::{Icon, IconSet};
 use crate::model::UiModel;
+use crate::paint::kept::{Kept, Place};
+use crate::paint::list::{DrawList, Ink, Shadow};
+use crate::paint::wallpaper::GlyphSheet;
 use crate::scene::{BODY_TEXT, LABEL, Scene, Target, TooltipView};
 use crate::state::Ui;
-use crate::text::{Face, TextStyle};
+use crate::text::{TextEngine, TextStyle};
 use crate::theme::{self, with_alpha};
 
-pub(crate) const BUTTERFLY: [&str; 12] = [
-    ".::..                     ..::.",
-    " :+*##*:.             .:*##*+: ",
-    " .+%@@@%#+.   . .   .+#%@@@%+. ",
-    "  *#%@@%#%#:  / \\  :#%#%@@%#*  ",
-    "  .:##%#++*#:/   \\:#*++#%##:.  ",
-    "    .+**+==+#| # |#+==+**+.    ",
-    "    .-==++*#%| # |%#*++==-.    ",
-    "   :#%###**+#| # |#+**###%#:   ",
-    "  .+%@@%#**: | # | :**#%@@%+.  ",
-    "   =#%%#**.  .   .  .**#%%#=   ",
-    "   .**#*:             :*#**.   ",
-    "    :+.                 .+:    ",
-];
-pub(crate) const BUTTERFLY_COLUMNS: f32 = 31.0;
-/// Columns 13 to 18 are the body; the wings fold towards them.
-pub(crate) const BODY_COLUMNS: (f32, f32) = (13.0, 18.0);
 /// IBM Plex Mono advances 0.6 em per character, and Figma sets the art at 1.04 line height.
 pub(crate) const CELL: (f32, f32) = (0.6, 1.04);
 
-pub(crate) struct Butterfly {
-    pub(crate) size: f32,
-    /// Centre on the 1440 x 758 start page.
-    pub(crate) center: (f32, f32),
-    pub(crate) degrees: f32,
-    pub(crate) opacity: f32,
-}
-
-const fn butterfly(size: f32, center: (f32, f32), degrees: f32, opacity: f32) -> Butterfly {
-    Butterfly {
-        size,
-        center,
-        degrees,
-        opacity,
-    }
-}
-
-/// Positions from the "ASCII wallpaper / still" layer.
-pub(crate) const BUTTERFLIES: [Butterfly; 7] = [
-    butterfly(18.3, (172.5, 198.6), -17.0, 0.93),
-    butterfly(13.44, (1190.6, 157.2), 21.0, 0.85),
-    butterfly(11.04, (1075.9, 676.7), -19.0, 0.62),
-    butterfly(8.75, (220.5, 655.2), 15.0, 0.57),
-    butterfly(6.25, (589.4, 78.8), 15.0, 0.24),
-    butterfly(8.1, (1402.1, 446.7), -17.0, 0.30),
-    butterfly(4.0, (95.4, 435.2), -14.0, 0.31),
-];
-
-/// Cached ASCII clock texture rendered once per minute at the active display scale.
-#[derive(Debug)]
-pub(crate) struct ClockImage {
-    pub(crate) time: String,
-    pub(crate) scale: f32,
-    pub(crate) image: ImageId,
-}
-
-/// GPU resources that belong to one canvas: icons and pre-rendered start page art.
+/// GPU resources that belong to one canvas: icons, pre-rendered start page art and the last frame.
 #[derive(Debug, Default)]
 pub struct Artwork {
     pub(crate) icons: IconSet,
-    pub(crate) butterflies: Vec<ImageId>,
-    butterfly_scale: f32,
-    pub(crate) clock: Option<ClockImage>,
+    pub(crate) glyphs: Option<GlyphSheet>,
+    kept: Kept,
 }
 
 impl Artwork {
-    /// Free the wallpaper's textures while nothing shows them.
+    /// Free the wallpaper's characters when the window is occluded or on a live page.
     pub fn release_wallpaper<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
-        for image in self.butterflies.drain(..) {
-            canvas.delete_image(image);
+        if let Some(glyphs) = self.glyphs.take() {
+            canvas.delete_image(glyphs.image);
         }
     }
 
-    /// Free the cached start page clock.
-    fn release_clock<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
-        if let Some(clock) = self.clock.take() {
-            canvas.delete_image(clock.image);
-        }
+    /// Draw all of the next frame, because what was painted before may be gone.
+    pub const fn repaint(&mut self) {
+        self.kept.forget();
     }
 
-    /// Free everything that only the start page shows.
-    pub fn release_start_page<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
+    /// Free every image that can be drawn again, for as long as the window can't be seen.
+    pub fn release<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
         self.release_wallpaper(canvas);
-        self.release_clock(canvas);
+        self.kept.release(canvas);
     }
 
-    /// Render each butterfly once, upright, at 1.5 times the display resolution.
+    /// Render the wallpaper's characters once, and fit the butterflies to the page.
     fn prepare<R: Renderer>(&mut self, canvas: &mut Canvas<R>, ui: &mut Ui, scale: f32) {
-        let scale = (scale * 1.5).min(3.0);
-        if self.butterflies.len() == BUTTERFLIES.len()
-            && self.butterfly_scale.to_bits() == scale.to_bits()
-        {
-            return;
-        }
-        self.release_wallpaper(canvas);
-        self.butterfly_scale = scale;
-        for art in &BUTTERFLIES {
-            let width = (BUTTERFLY_COLUMNS * CELL.0 * art.size * scale).ceil() as usize;
-            let height = (BUTTERFLY.len() as f32 * CELL.1 * art.size * scale).ceil() as usize;
-            let flags = ImageFlags::FLIP_Y | ImageFlags::PREMULTIPLIED;
-            let Ok(image) = canvas.create_image_empty(width, height, PixelFormat::Rgba8, flags)
-            else {
-                return;
-            };
-            canvas.save();
-            canvas.reset();
-            canvas.set_render_target(RenderTarget::Image(image));
-            canvas.clear_rect(
-                0,
-                0,
-                width as u32,
-                height as u32,
-                Color::rgbaf(0.0, 0.0, 0.0, 0.0),
-            );
-            canvas.scale(scale, scale);
-            let style = TextStyle::new(Face::Mono, art.size);
-            let offset = (art.size * CELL.1 - style.line_height()) / 2.0;
-            for (row, line) in BUTTERFLY.iter().enumerate() {
-                let top = row as f32 * art.size * CELL.1 + offset;
-                ui.text
-                    .draw(canvas, line, style, theme::DECOR_BUTTERFLY, 0.0, top);
-            }
-            canvas.set_render_target(RenderTarget::Screen);
-            canvas.restore();
-            self.butterflies.push(image);
-        }
-    }
-
-    /// Render the ASCII clock once per minute to a texture (avoiding ~600 glyph draws per frame).
-    fn prepare_clock<R: Renderer>(
-        &mut self,
-        canvas: &mut Canvas<R>,
-        ui: &mut Ui,
-        time: &str,
-        rect: Rect,
-        scale: f32,
-    ) {
-        let art_scale = rect.w / crate::clock::width(time).max(1.0);
-        let tex_scale = (scale * art_scale).max(0.5);
-        if self
-            .clock
+        if !self
+            .glyphs
             .as_ref()
-            .is_some_and(|c| c.time == time && c.scale.to_bits() == tex_scale.to_bits())
+            .is_some_and(|glyphs| glyphs.fits(scale))
         {
-            return;
+            self.release_wallpaper(canvas);
+            self.glyphs = GlyphSheet::new(canvas, &mut ui.text, scale);
         }
-        self.release_clock(canvas);
-        let base_w = crate::clock::width(time);
-        if base_w <= 0.0 {
-            return;
+        if let Some(glyphs) = &self.glyphs {
+            let page = ui.scene.page;
+            ui.flock.resize((page.w, page.h), glyphs.cell());
         }
-        let width = ((base_w + 4.0) * tex_scale).ceil() as usize;
-        let height = (crate::clock::HEIGHT * tex_scale).ceil() as usize;
-        if width == 0 || height == 0 {
-            return;
-        }
-        let flags = ImageFlags::FLIP_Y | ImageFlags::PREMULTIPLIED;
-        let Ok(image) = canvas.create_image_empty(width, height, PixelFormat::Rgba8, flags) else {
-            return;
-        };
-        canvas.save();
-        canvas.reset();
-        canvas.set_render_target(RenderTarget::Image(image));
-        canvas.clear_rect(
-            0,
-            0,
-            width as u32,
-            height as u32,
-            Color::rgbaf(0.0, 0.0, 0.0, 0.0),
-        );
-        canvas.scale(tex_scale, tex_scale);
-        let style = crate::clock::DIGIT_TEXT;
-        let lift = (crate::clock::ROW_HEIGHT - style.line_height().round()) / 2.0;
-        let mut x = 0.0;
-        for digit in crate::clock::digits(time) {
-            for (row, letters) in digit.rows.iter().enumerate() {
-                if !letters.is_empty() {
-                    let top = digit.top + row as f32 * crate::clock::ROW_HEIGHT + lift;
-                    let left = x + digit.left;
-                    ui.text
-                        .draw(canvas, letters, style, theme::TEXT_CLOCK, left, top);
-                }
-            }
-            x += digit.width;
-        }
-        canvas.set_render_target(RenderTarget::Screen);
-        canvas.restore();
-        self.clock = Some(ClockImage {
-            time: time.to_string(),
-            scale: tex_scale,
-            image,
-        });
     }
 }
 
 impl Ui {
-    /// Paint a frame to the screen. The canvas must already be sized to the window in physical
-    /// pixels.
+    /// Paint a frame directly to the screen framebuffer.
+    ///
+    /// Returns whether there is anything new to show.
     pub fn paint<R: Renderer>(
         &mut self,
         canvas: &mut Canvas<R>,
@@ -231,11 +88,19 @@ impl Ui {
         model: &UiModel,
         scale: f32,
         now: Instant,
-    ) {
-        self.paint_to(canvas, artwork, model, scale, now, RenderTarget::Screen);
+    ) -> bool {
+        self.paint_to(canvas, artwork, model, scale, now, RenderTarget::Screen)
     }
 
-    /// Paint a frame into `target`, such as a texture that is laid over a live web page.
+    /// Paint a frame into an explicit `FemtoVG` [`RenderTarget`], sized and scaled like `canvas`.
+    /// If that is bigger than the window, the frame goes to its top left.
+    ///
+    /// Returns `false` when the frame would look like the last one. Nothing has to be shown then,
+    /// and `canvas` has nothing to flush. An image keeps what was painted before, so only what
+    /// changed is drawn on it. The screen is always painted in full.
+    ///
+    /// When the live web engine paints the page area, clears to transparent `(0,0,0,0)` so
+    /// Blitz chrome and popovers alpha-composite cleanly over the live web viewport.
     pub fn paint_to<R: Renderer>(
         &mut self,
         canvas: &mut Canvas<R>,
@@ -244,40 +109,65 @@ impl Ui {
         scale: f32,
         now: Instant,
         target: RenderTarget,
-    ) {
+    ) -> bool {
+        self.text.tidy();
         self.advance_wallpaper(now);
         self.advance_butterfly(now);
         self.tick(model, now);
+        self.advance_tab_slide(now);
         self.sync_cursors(now);
         if !self.popover_motion.is_active(now) {
             self.closing = None;
         }
-        if let Some(clock) = self.scene.start.as_ref().map(|start| start.clock) {
+        let pixels = |length: f32, most: u32| ((length * scale).round() as u32).min(most);
+        let surface = (canvas.width(), canvas.height());
+        let (width, height) = self.scene.size;
+        let size = (pixels(width, surface.0), pixels(height, surface.1));
+        let mut moved = false;
+        if let Some(start) = self.scene.start.clone() {
             if self.state.wallpaper {
                 artwork.prepare(canvas, self, scale);
             } else {
                 artwork.release_wallpaper(canvas);
             }
-            artwork.prepare_clock(canvas, self, &model.clock, clock, scale);
+            if let Some(glyphs) = &mut artwork.glyphs {
+                moved = glyphs.arrange(&mut self.flock, self.scene.page, &start);
+            }
         } else {
-            artwork.release_start_page(canvas);
+            artwork.release_wallpaper(canvas);
         }
 
-        let (width, height) = (canvas.width(), canvas.height());
-        canvas.set_render_target(target);
-        canvas.reset();
+        let list = self.record(artwork, model, size, scale, now);
         // The engine's page lies underneath and shows through wherever nothing is drawn.
-        let background = if model.engine_paints_page && self.scene.shows_web_page() {
-            Color::rgba(0, 0, 0, 0)
-        } else {
-            theme::SURFACE_PAGE
+        let transparent_page = model.engine_paints_page && self.scene.shows_web_page();
+        let place = Place {
+            target,
+            size,
+            surface,
+            scale,
+            background: if transparent_page || artwork.glyphs.is_some() {
+                Color::rgba(0, 0, 0, 0)
+            } else {
+                theme::SURFACE_PAGE
+            },
+            wallpaper: artwork.glyphs.is_some(),
         };
-        canvas.clear_rect(0, 0, width, height, background);
-        canvas.scale(scale, scale);
+        artwork.show(canvas, &mut self.text, list, place, moved)
+    }
 
+    /// Everything in the frame at `now`, except for the wallpaper.
+    fn record(
+        &mut self,
+        artwork: &mut Artwork,
+        model: &UiModel,
+        size: (u32, u32),
+        scale: f32,
+        now: Instant,
+    ) -> DrawList {
+        let mut list = artwork.kept.blank(size, scale);
         let scene = std::mem::take(&mut self.scene);
         Painter {
-            canvas,
+            list: &mut list,
             art: artwork,
             ui: self,
             model,
@@ -286,11 +176,58 @@ impl Ui {
         }
         .frame();
         self.scene = scene;
+        list
     }
 }
 
-pub(crate) struct Painter<'a, R: Renderer> {
-    pub(crate) canvas: &'a mut Canvas<R>,
+impl Artwork {
+    /// Bring `place` up to date with `list`, which goes in front of the wallpaper. `moved` tells
+    /// whether that changed. Returns whether anything did.
+    fn show<R: Renderer>(
+        &mut self,
+        canvas: &mut Canvas<R>,
+        text: &mut TextEngine,
+        list: DrawList,
+        place: Place,
+        moved: bool,
+    ) -> bool {
+        let areas = self.kept.turn(list, place);
+        if areas.is_empty() && !moved {
+            return false;
+        }
+
+        // The driver keeps a whole processor core busy from the first call of a frame until some
+        // time after the last one, so nothing may talk to it before this point.
+        let (width, height) = place.surface;
+        canvas.set_size(width, height, place.scale);
+        canvas.reset();
+        if place.target != RenderTarget::Screen && !place.wallpaper {
+            self.kept.release_image(canvas);
+            canvas.set_render_target(place.target);
+            self.kept.draw(canvas, &self.icons, text, &areas);
+            return true;
+        }
+
+        // The screen forgets what was on it, and the wallpaper moves behind the rest of the frame.
+        // An image of our own keeps that rest.
+        let image = self.kept.image(canvas, &self.icons, text, &areas);
+        canvas.set_render_target(place.target);
+        if let Some(glyphs) = &self.glyphs {
+            canvas.clear_rect(0, 0, width, height, theme::SURFACE_PAGE);
+            glyphs.draw(canvas);
+        } else {
+            canvas.clear_rect(0, 0, width, height, place.background);
+        }
+        match image {
+            Some(image) => kept::copy(canvas, image, place.size),
+            None => self.kept.draw_over(canvas, &self.icons, text),
+        }
+        true
+    }
+}
+
+pub(crate) struct Painter<'a> {
+    pub(crate) list: &'a mut DrawList,
     pub(crate) art: &'a Artwork,
     pub(crate) ui: &'a mut Ui,
     pub(crate) model: &'a UiModel,
@@ -298,7 +235,7 @@ pub(crate) struct Painter<'a, R: Renderer> {
     pub(crate) now: Instant,
 }
 
-impl<R: Renderer> Painter<'_, R> {
+impl Painter<'_> {
     fn frame(&mut self) {
         self.page();
         if let Some(dialog) = &self.scene.dialog {
@@ -332,14 +269,11 @@ impl<R: Renderer> Painter<'_, R> {
     // --- Primitives ----------------------------------------------------------------------------
 
     pub(crate) fn rect(&mut self, rect: Rect, color: Color) {
-        let mut path = Path::new();
-        path.rect(rect.x, rect.y, rect.w, rect.h);
-        self.canvas.fill_path(&path, &Paint::color(color));
+        self.list.rect(rect, color);
     }
 
     pub(crate) fn shape(&mut self, rect: Rect, radius: f32, corner: Corner, fill: Color) {
-        let path = rounded_rect(rect, radius, corner);
-        self.canvas.fill_path(&path, &Paint::color(fill));
+        self.shape_corners(rect, [radius; 4], corner, fill);
     }
 
     pub(crate) fn shape_corners(
@@ -349,8 +283,7 @@ impl<R: Renderer> Painter<'_, R> {
         corner: Corner,
         fill: Color,
     ) {
-        let path = rounded_rect_corners(rect, radii, corner);
-        self.canvas.fill_path(&path, &Paint::color(fill));
+        self.list.rounded(rect, radii, corner, Ink::Fill(fill));
     }
 
     /// A border drawn inside the edge, like Figma's inside strokes.
@@ -363,24 +296,9 @@ impl<R: Renderer> Painter<'_, R> {
         width: f32,
     ) {
         let half = width / 2.0;
-        let path = rounded_rect(rect.inset(half), (radius - half).max(0.0), corner);
-        let paint = Paint::color(color).with_line_width(width);
-        self.canvas.stroke_path(&path, &paint);
-    }
-
-    pub(crate) fn border_corners(
-        &mut self,
-        rect: Rect,
-        radii: [f32; 4],
-        corner: Corner,
-        color: Color,
-        width: f32,
-    ) {
-        let half = width / 2.0;
-        let adjusted = radii.map(|r| (r - half).max(0.0));
-        let path = rounded_rect_corners(rect.inset(half), adjusted, corner);
-        let paint = Paint::color(color).with_line_width(width);
-        self.canvas.stroke_path(&path, &paint);
+        let radii = [(radius - half).max(0.0); 4];
+        self.list
+            .rounded(rect.inset(half), radii, corner, Ink::line(color, width));
     }
 
     /// A control's background, with smoothed corners.
@@ -411,19 +329,11 @@ impl<R: Renderer> Painter<'_, R> {
     }
 
     pub(crate) fn circle(&mut self, cx: f32, cy: f32, r: f32, color: Color) {
-        let mut path = Path::new();
-        path.circle(cx, cy, r);
-        self.canvas.fill_path(&path, &Paint::color(color));
+        self.list.circle(cx, cy, r, Ink::Fill(color));
     }
 
     pub(crate) fn line(&mut self, points: [(f32, f32); 2], width: f32, color: Color) {
-        let mut path = Path::new();
-        path.move_to(points[0].0, points[0].1);
-        path.line_to(points[1].0, points[1].1);
-        let paint = Paint::color(color)
-            .with_line_width(width)
-            .with_line_cap(LineCap::Butt);
-        self.canvas.stroke_path(&path, &paint);
+        self.list.line(points, Ink::line(color, width));
     }
 
     pub(crate) fn cross(&mut self, cx: f32, cy: f32, half: f32, width: f32, color: Color) {
@@ -447,7 +357,11 @@ impl<R: Renderer> Painter<'_, R> {
         x: f32,
         top: f32,
     ) -> f32 {
-        self.ui.text.draw(self.canvas, text, style, color, x, top)
+        let transform = self.list.transform();
+        let line = self.ui.text.place(text, style, (x, top), transform);
+        let width = line.width();
+        self.list.text(line, color);
+        width
     }
 
     pub(crate) fn text_centered(
@@ -463,7 +377,7 @@ impl<R: Renderer> Painter<'_, R> {
     }
 
     pub(crate) fn icon(&mut self, icon: Icon, rect: Rect, tint: Option<Color>) {
-        self.art.icons.draw(self.canvas, icon, rect, tint);
+        self.list.icon(&self.art.icons, icon, rect, tint);
     }
 
     pub(crate) fn icon_rotated(
@@ -473,9 +387,13 @@ impl<R: Renderer> Painter<'_, R> {
         radians: f32,
         tint: Option<Color>,
     ) {
-        self.art
-            .icons
-            .draw_rotated(self.canvas, icon, rect, radians, tint);
+        let (cx, cy) = rect.center();
+        self.list.save();
+        self.list.translate(cx, cy);
+        self.list.rotate(radians);
+        self.list.translate(-cx, -cy);
+        self.icon(icon, rect, tint);
+        self.list.restore();
     }
 
     pub(crate) fn site_icon(&mut self, icon: Icon, x: f32, y: f32) {
@@ -483,11 +401,13 @@ impl<R: Renderer> Painter<'_, R> {
         self.icon(icon, rect, None);
     }
 
-    pub(crate) fn sparkle(&mut self, x: f32, y: f32, tint: Option<Color>) {
-        let main = Rect::new(x + 1.833, y + 3.667, 15.583, 16.5);
-        self.icon(Icon::SparkleMain, main, tint);
-        let small = Rect::new(x + 15.583, y + 0.917, 5.5, 5.5);
-        self.icon(Icon::SparkleSecondary, small, tint);
+    /// Bolt's two sparkles, in a square like that of every other icon.
+    pub(crate) fn sparkle(&mut self, rect: Rect, tint: Option<Color>) {
+        let unit = rect.w / 24.0;
+        let part =
+            |x: f32, y: f32, w: f32, h: f32| rect.child(x * unit, y * unit, w * unit, h * unit);
+        self.icon(Icon::SparkleMain, part(2.0, 4.0, 17.0, 18.0), tint);
+        self.icon(Icon::SparkleSecondary, part(17.0, 1.0, 6.0, 6.0), tint);
     }
 
     pub(crate) fn spinner_angle(&self) -> f32 {
@@ -497,15 +417,6 @@ impl<R: Renderer> Painter<'_, R> {
         // One full rotation per second while loading/reading.
         let since = self.now.saturating_duration_since(self.ui.started);
         since.subsec_millis() as f32 / 1000.0 * std::f32::consts::TAU
-    }
-
-    pub(crate) fn static_butterfly(&mut self, cx: f32, top: f32, color: Color) {
-        let style = TextStyle::new(Face::Mono, 6.25);
-        let total_w = BUTTERFLY_COLUMNS * CELL.0 * 6.25;
-        let x = cx - total_w / 2.0;
-        for (row, line) in BUTTERFLY.iter().enumerate() {
-            self.text(line, style, color, x, top + row as f32 * 6.5);
-        }
     }
 
     // --- Shared Figma components ---------------------------------------------------------------
@@ -630,24 +541,18 @@ impl<R: Renderer> Painter<'_, R> {
 
     pub(crate) fn drop_shadow(&mut self, rect: Rect, radius: f32, feather: f32, alpha: f32) {
         let spread = feather + 10.0;
-        let mut path = Path::new();
-        path.rect(
-            rect.x - spread,
-            rect.y - spread,
-            rect.w + spread * 2.0,
-            rect.h + spread * 2.0 + 10.0,
-        );
-        let paint = Paint::box_gradient(
-            rect.x,
-            rect.y + 10.0,
-            rect.w,
-            rect.h,
+        self.list.shadow(Shadow {
+            from: rect.child(0.0, 10.0, rect.w, rect.h),
+            area: rect.child(
+                -spread,
+                -spread,
+                rect.w + spread * 2.0,
+                rect.h + spread * 2.0 + 10.0,
+            ),
             radius,
             feather,
-            Color::rgbaf(0.0, 0.0, 0.0, alpha),
-            Color::rgbaf(0.0, 0.0, 0.0, 0.0),
-        );
-        self.canvas.fill_path(&path, &paint);
+            color: Color::rgbaf(0.0, 0.0, 0.0, alpha),
+        });
     }
 
     // --- Interaction helpers -------------------------------------------------------------------
@@ -666,12 +571,12 @@ impl<R: Renderer> Painter<'_, R> {
 
     /// Run `draw` scaled around a point, for press feedback that leaves the hit area alone.
     pub(crate) fn scaled(&mut self, center: (f32, f32), scale: f32, draw: impl FnOnce(&mut Self)) {
-        self.canvas.save();
-        self.canvas.translate(center.0, center.1);
-        self.canvas.scale(scale, scale);
-        self.canvas.translate(-center.0, -center.1);
+        self.list.save();
+        self.list.translate(center.0, center.1);
+        self.list.scale(scale, scale);
+        self.list.translate(-center.0, -center.1);
         draw(self);
-        self.canvas.restore();
+        self.list.restore();
     }
 
     pub(crate) fn press_scale(&self, target: Target) -> f32 {
@@ -694,26 +599,45 @@ impl<R: Renderer> Painter<'_, R> {
             return;
         };
         if let Some(region) = self.scene.region(target) {
-            let radius = match target {
-                Target::Tab(_) => theme::RADIUS_TAB_HOVER,
-                Target::Row(_) | Target::AiTabCheck(_) | Target::AiSuggestion(_) => {
-                    theme::RADIUS_ROW
+            let all = region.rect.inset(1.0);
+            let (rect, radius) = match target {
+                Target::Tab(_) => {
+                    let highlight = self.tab_highlight(region.rect);
+                    (highlight.inset(-2.0), theme::RADIUS_ROW)
                 }
-                Target::Send => 18.0,
-                Target::PagePause => 15.0,
-                _ => theme::RADIUS_CARD,
+                // Just inside the button.
+                Target::Back
+                | Target::Forward
+                | Target::Reload
+                | Target::Shield
+                | Target::Ai
+                | Target::Downloads
+                | Target::Menu => {
+                    let (cx, cy) = region.rect.center();
+                    (Rect::centered(cx, cy, 30.0, 30.0), theme::RADIUS_ROW)
+                }
+                Target::NewTab => (self.scene.new_tab.inset(-2.0), 14.0),
+                Target::Row(_) | Target::AiTabCheck(_) | Target::AiSuggestion(_) => {
+                    (all, theme::RADIUS_ROW)
+                }
+                Target::Send => (all, 18.0),
+                Target::PagePause => (all, 15.0),
+                _ => (all, theme::RADIUS_CARD),
             };
-            let rect = region.rect.inset(1.0);
             self.border(rect, radius, Corner::Round, theme::ACCENT_MAIN, 2.0);
         }
     }
 
     fn window_outline(&mut self) {
         let (w, h) = self.scene.size;
-        let mut path = Path::new();
-        path.rounded_rect(0.5, 0.5, w - 1.0, h - 1.0, theme::RADIUS_WINDOW - 0.5);
-        self.canvas
-            .stroke_path(&path, &Paint::color(theme::STROKE_WINDOW));
+        let window = Rect::new(0.0, 0.0, w, h);
+        self.border(
+            window,
+            theme::RADIUS_WINDOW,
+            Corner::Round,
+            theme::STROKE_WINDOW,
+            1.0,
+        );
     }
 
     /// Editable single-line text with optional inline completion ("Suggested ending").
@@ -724,7 +648,18 @@ impl<R: Renderer> Painter<'_, R> {
         top: f32,
         caret_h: f32,
     ) {
-        let (left, room, style) = self.scene.field_text(target);
+        let place = self.scene.field_text(target);
+        self.field_line(target, placeholder, place, (top, caret_h));
+    }
+
+    /// The same, for text with this left edge, width and style.
+    pub(crate) fn field_line(
+        &mut self,
+        target: Target,
+        placeholder: &str,
+        (left, room, style): (f32, f32, TextStyle),
+        (top, caret_h): (f32, f32),
+    ) {
         let field = self.ui.shown_field(target);
         let focused = self.ui.editing() == Some(target);
         let shown = field.display();
@@ -746,9 +681,9 @@ impl<R: Renderer> Painter<'_, R> {
         } else {
             0.0
         };
-        self.canvas.save();
-        self.canvas
-            .intersect_scissor(left - 1.0, top - 6.0, room + 2.0, caret_h + 14.0);
+        self.list.save();
+        self.list
+            .clip(Rect::new(left - 1.0, top - 6.0, room + 2.0, caret_h + 14.0));
         let selection = field.selection();
         if focused && !selection.is_empty() && field.preedit().is_empty() {
             let from = line.caret_x(selection.start);
@@ -775,6 +710,6 @@ impl<R: Renderer> Painter<'_, R> {
             let bar = Rect::new(left + caret - scroll, top - 1.0, 1.5, caret_h);
             self.rect(bar, theme::ACCENT_MAIN);
         }
-        self.canvas.restore();
+        self.list.restore();
     }
 }
