@@ -353,11 +353,15 @@ fn is_read_only_nav(name: &str) -> bool {
     if name.contains('\u{202e}') {
         return false;
     }
-    let words = words_of(&fold(name));
+    let folded = fold(name);
+    let words: Vec<&str> = folded
+        .split(|c| !is_letter(c))
+        .filter(|word| !word.is_empty())
+        .collect();
     if words.is_empty() {
         return false;
     }
-    let core = if words.len() > 1 && READ_ONLY_PREFIXES.contains(&words[0].as_str()) {
+    let core = if words.len() > 1 && READ_ONLY_PREFIXES.contains(&words[0]) {
         &words[1..]
     } else {
         &words[..]
@@ -1751,6 +1755,8 @@ mod tests {
             "Add payment methods",
             "Delete order history",
             "Order history now",
+            "Order 123 history",
+            "Order history 99",
         ] {
             assert!(is_consequential(must_ask), "must still ask: {must_ask}");
         }

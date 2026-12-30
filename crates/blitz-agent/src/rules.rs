@@ -96,9 +96,11 @@ pub fn on_item_on_page(
     if effect != Effect::Nothing {
         if (submits(item, action) || item.submits == Submits::Search)
             && let Some(action_url) = seen.form_action.as_deref().filter(|url| !url.is_empty())
-            && let Verdict::Ask(reason) = on_address(action_url, known)
         {
-            return Verdict::Ask(reason);
+            match on_address(action_url, known) {
+                Verdict::Allow => {}
+                other => return other,
+            }
         }
         if submits(item, action) {
             return Verdict::Ask(Reason::Submits);
@@ -969,5 +971,25 @@ mod tests {
         let mut search_ok = item(Button, "Go", Submits::Search);
         search_ok.form_action = Some("https://example.com/search".to_string());
         assert_eq!(judge(&search_ok, &Click), Verdict::Allow);
+
+        // I3: Refuse invalid/credentialed form_action URLs for both Search and Form.
+        for bad in [
+            "https://user:pass@example.com/search",
+            "javascript:alert(1)",
+            "data:text/html,x",
+        ] {
+            let mut search_bad = item(Button, "Go", Submits::Search);
+            search_bad.form_action = Some(bad.to_string());
+            assert!(
+                matches!(judge(&search_bad, &Click), Verdict::Refuse(_)),
+                "search {bad}"
+            );
+            let mut form_bad = item(Button, "Continue", Submits::Form);
+            form_bad.form_action = Some(bad.to_string());
+            assert!(
+                matches!(judge(&form_bad, &Click), Verdict::Refuse(_)),
+                "form {bad}"
+            );
+        }
     }
 }

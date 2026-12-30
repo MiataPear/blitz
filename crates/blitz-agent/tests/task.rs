@@ -2355,6 +2355,22 @@ fn card_shows_visible_name_truncation_and_bare_form_target() {
 }
 
 #[test]
+fn card_shows_consequential_part_of_long_visible_name_when_name_is_long_and_harmless() {
+    let mut play = Play::reading();
+    play.page.items[0].name = "Continue reading this very long harmless button description that says nothing risky at all".into();
+    play.page.items[0].visible_name = Some(format!(
+        "{} buy now",
+        "Read more about this item before continuing ".repeat(3)
+    ));
+    let out = play.run("click", &json!({"item": 1}));
+    let (_, detail) = cards(&out).remove(0);
+    assert!(
+        detail.contains("buy now"),
+        "expected consequential part of visible_name in card detail: {detail}"
+    );
+}
+
+#[test]
 fn a_card_shows_the_word_that_it_asks_about() {
     let long = format!(
         "{} and then delete my account",

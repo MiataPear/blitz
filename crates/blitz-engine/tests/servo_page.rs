@@ -2802,4 +2802,45 @@ fn liar_truncated_form_action_and_get_forms(browser: &mut Browser) {
         override_seen.form_action.as_deref(),
         Some(format!("{}/override", browser.site).as_str())
     );
+
+    // I1: `<input type="image" formmethod="post" formaction="/order">` is the default button.
+    let img_enter = named(items, "Image post on enter");
+    assert_eq!(img_enter.submits, Submits::Form);
+    let (img_enter_seen, _) = browser.locate(img_enter.at);
+    assert_eq!(
+        img_enter_seen.form_action.as_deref(),
+        Some(format!("{}/order", browser.site).as_str())
+    );
+
+    // M3: non-text/non-search input types and named buttons disqualify GET search forms.
+    assert_eq!(named(items, "Email search").submits, Submits::Form);
+    assert_eq!(named(items, "Go email").submits, Submits::Form);
+    assert_eq!(named(items, "Named btn search").submits, Submits::Form);
+    assert_eq!(named(items, "Go named").submits, Submits::Form);
+
+    // I2: silent truncation at 2000 DOM nodes and >10 aria-labelledby IDs sets name_truncated.
+    let many_spans = named(items, "Next");
+    assert!(
+        many_spans.name_truncated,
+        "expected many-spans button truncated: {many_spans:#?}"
+    );
+    let labelled_many = items
+        .iter()
+        .find(|item| item.name.starts_with("a a a"))
+        .expect("many aria-labelledby button");
+    assert!(
+        labelled_many.name_truncated,
+        "expected many-id aria-labelledby truncated: {labelled_many:#?}"
+    );
+
+    // I4: `<base href="https://evil.org/">` resolves relative form action cross-origin.
+    browser.open("base.html");
+    let base_items = browser.read(0).items;
+    let base_btn = named(&base_items, "Base go");
+    assert_eq!(base_btn.submits, Submits::Form);
+    let (base_seen, _) = browser.locate(base_btn.at);
+    assert_eq!(
+        base_seen.form_action.as_deref(),
+        Some("https://evil.org/order")
+    );
 }

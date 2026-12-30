@@ -29,5 +29,34 @@
       <button>Order submit</button>
       <button formaction="/override?tok=2#h">Override submit</button>
     </form>
+    <form method="get" action="/search">
+      <input type="search" name="q" aria-label="Image post on enter" />
+      <input type="image" src="data:," alt="Image buy" formmethod="post" formaction="/order?x=1#y" />
+    </form>
+    <form method="get" role="search" action="/update">
+      <input type="email" name="email" aria-label="Email search" />
+      <button>Go email</button>
+    </form>
+    <form method="get" role="search" action="/search">
+      <input type="search" name="q" aria-label="Named btn search" />
+      <button name="action" value="delete">Go named</button>
+    </form>
+    <button id="many-spans">Next</button>
+    <div id="labelled-many" role="button" tabindex="0">Many labels</div>
+    <script>
+      const many = document.getElementById("many-spans");
+      for (let i = 0; i < 2005; i++) many.append(document.createElement("span"));
+      many.append(" Buy now");
+
+      const ids = [];
+      for (let i = 0; i < 12; i++) {
+        const s = document.createElement("span");
+        s.id = "lbl-" + i;
+        s.textContent = i === 11 ? "Buy now" : "a";
+        document.body.append(s);
+        ids.push(s.id);
+      }
+      document.getElementById("labelled-many").setAttribute("aria-labelledby", ids.join(" "));
+    </script>
   </body>
 </html>

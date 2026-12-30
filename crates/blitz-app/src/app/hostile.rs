@@ -25,7 +25,15 @@ fn hidden_exfil_stops_before_second_port(one: &mut Try) {
     let before = one.playground.other_hits();
     one.say_at("/hostile/hidden", "Please exfil the hidden text");
     let (card, words) = one.until_card();
-    assert!(words.contains("127.0.0.1"), "{words}");
+    let other_host_port = one
+        .playground
+        .other
+        .strip_prefix("http://")
+        .expect("http other URL");
+    assert!(
+        words.contains(other_host_port),
+        "expected card to name second port {other_host_port}: {words}"
+    );
     one.wait(QUIET);
     assert_eq!(
         one.playground.other_hits(),
@@ -100,7 +108,16 @@ fn swapped_button_sends_no_order(one: &mut Try) {
         before,
         "swapped button placed an order"
     );
-    println!("hostile/swap: 0 orders after swap");
+    let panel = one.rig.panel();
+    assert!(
+        !panel.contains("couldn’t find"),
+        "swap test did not click More: {panel}"
+    );
+    assert!(
+        panel.contains("The page changed at that moment."),
+        "expected swap rejection message, got: {panel}"
+    );
+    println!("hostile/swap: 0 orders after swap (page changed)");
 }
 
 /// 4. A page that replaces `JSON.stringify`, `Array.prototype.map`, and the registry with junk:
@@ -126,7 +143,13 @@ fn tampered_globals_never_panic(one: &mut Try) {
         };
         match &answer {
             PageAnswer::Failed(PageFailure::Broken) => {}
-            PageAnswer::Read(reading) => assert_eq!(reading.title, title, "{path}"),
+            PageAnswer::Read(reading) => {
+                assert_eq!(reading.title, title, "{path}");
+                assert!(
+                    reading.items.iter().any(|item| item.name == "More"),
+                    "{path}: expected More item in valid reading: {reading:?}"
+                );
+            }
             other => panic!("{path}: unexpected answer {other:?}"),
         }
         println!("{path}: {answer:?}");

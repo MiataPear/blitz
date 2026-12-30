@@ -33,6 +33,7 @@
   const parentNode = getter(Node, "parentNode");
   const ownerDocument = getter(Node, "ownerDocument");
   const isConnected = getter(Node, "isConnected");
+  const baseURI = getter(Node, "baseURI");
   const localName = getter(Element, "localName");
   const shadowRoot = getter(Element, "shadowRoot");
   const assignedSlot = getter(Element, "assignedSlot");
@@ -272,13 +273,15 @@
     return false;
   };
 
-  const textOf = (root, limit) => {
-    if (isInField(root)) return "";
+  const textOfInfo = (root, limit) => {
+    if (isInField(root)) return { text: "", cut: false };
     const out = writer(limit);
+    let cut = false;
     let level = enter(root, null);
     // A label may be hidden and still name something.
     level.gone = false;
-    for (let nodes = 0; level && nodes < 2000; nodes++) {
+    let nodes = 0;
+    for (; level && nodes < 2000; nodes++) {
       const node = step(level);
       if (!node) {
         if (level.block) out.gap("\n");
@@ -289,11 +292,16 @@
         space(inner, out);
         level = inner;
       } else if (nodeType(node) === 3 && showsText(level)) {
-        if (out.add(node.data, 0) < node.data.length) break;
+        if (out.add(node.data, 0) < node.data.length) {
+          cut = true;
+          break;
+        }
       }
     }
-    return clean(out.text());
+    if (level && nodes >= 2000) cut = true;
+    return { text: clean(out.text()), cut };
   };
+  const textOf = (root, limit) => textOfInfo(root, limit).text;
 
   // What an item is.
   const ROLES = {
@@ -343,9 +351,9 @@
   };
 
   // Everything that says what an item is, in the order its name is picked from.
-  const cleanWord = (word) => {
+  const cleanWord = (word, extraCut = false) => {
     const text = word || "";
-    const cut = text.length > 4000;
+    const cut = extraCut || text.length > 4000;
     const cleaned = clean(cut ? text.slice(0, 4000) : text);
     return { text: cleaned, cut: cut || cleaned.length > NAME_LIMIT };
   };
@@ -354,35 +362,44 @@
     const labelled = attribute(el, "aria-labelledby");
     if (labelled) {
       const root = el.getRootNode();
-      const parts = clean(labelled).split(" ").slice(0, 10);
-      words.push(
-        parts
-          .map((id) => root.getElementById(id))
-          .map((label) => (label ? textOf(label, 1000) : ""))
-          .join(" "),
-      );
+      const allIds = clean(labelled).split(" ").filter(Boolean);
+      let cut = allIds.length > 10;
+      const parts = allIds.slice(0, 10).map((id) => {
+        const label = root.getElementById(id);
+        if (!label) return "";
+        const info = textOfInfo(label, 1000);
+        cut ||= info.cut;
+        return info.text;
+      });
+      words.push(cleanWord(parts.join(" "), cut));
     } else {
-      words.push("");
+      words.push(cleanWord(""));
     }
-    words.push(attribute(el, "aria-label"));
+    words.push(cleanWord(attribute(el, "aria-label")));
     const labels = el.labels || [];
+    let labelCut = labels.length > 10;
     const label = [];
-    for (let i = 0; i < labels.length && i < 10; i++) label.push(textOf(labels[i], 1000));
-    words.push(label.join(" "));
+    for (let i = 0; i < labels.length && i < 10; i++) {
+      const info = textOfInfo(labels[i], 1000);
+      labelCut ||= info.cut;
+      label.push(info.text);
+    }
+    words.push(cleanWord(label.join(" "), labelCut));
     if (localName(el) === "input") {
       if (kind === "button" && el.type !== "image") {
-        words.push(el.value || (el.type === "button" ? "" : el.type));
+        words.push(cleanWord(el.value || (el.type === "button" ? "" : el.type)));
       } else {
-        words.push("");
+        words.push(cleanWord(""));
       }
     } else {
-      words.push(textOf(el, 1000));
+      const info = textOfInfo(el, 1000);
+      words.push(cleanWord(info.text, info.cut));
     }
     const picture = kind === "link" || kind === "button" ? el.querySelector("img[alt]") : null;
-    words.push(attribute(el, "alt") || (picture && attribute(picture, "alt")));
-    words.push(attribute(el, "title"));
-    words.push(attribute(el, "placeholder"));
-    return words.map(cleanWord);
+    words.push(cleanWord(attribute(el, "alt") || (picture && attribute(picture, "alt"))));
+    words.push(cleanWord(attribute(el, "title")));
+    words.push(cleanWord(attribute(el, "placeholder")));
+    return words;
   };
 
   const SECRET_WORDS = new RegExp(
@@ -455,20 +472,56 @@
     }
   };
 
-  // The form's default button: the first enabled submit/image button in tree order.
+  // Resolve relative URLs against `document.baseURI` (honoring `<base href>`).
+  const docBase = () => {
+    try {
+      return baseURI(document) || location.href;
+    } catch {
+      return location.href;
+    }
+  };
+  // `HTMLFormElement.prototype.elements` omits `<input type="image">`, so include image inputs
+  // owned by `form` (including external `form="id"`) sorted in document order.
+  const formControls = (form) => {
+    const seen = new Set();
+    const all = [];
+    const add = (el) => {
+      if (el && !seen.has(el)) {
+        seen.add(el);
+        all.push(el);
+      }
+    };
+    for (const el of formElements(form)) add(el);
+    const scope = form.getRootNode && form.getRootNode();
+    if (scope && scope.querySelectorAll) {
+      for (const img of scope.querySelectorAll('input[type="image"]')) {
+        if (img.form === form) add(img);
+      }
+    }
+    if (all.length > 1) {
+      all.sort((a, b) => {
+        const pos = a.compareDocumentPosition(b);
+        if (pos & 2) return 1;
+        if (pos & 4) return -1;
+        return 0;
+      });
+    }
+    return all;
+  };
+  // The form's default button: the first submit/image button in tree order (matching HTML/Servo,
+  // including disabled buttons).
   const defaultButtonOf = (form) => {
-    for (const el of formElements(form)) {
+    for (const el of formControls(form)) {
       if (
         (localName(el) === "button" || localName(el) === "input") &&
-        (el.type === "submit" || el.type === "image") &&
-        !el.matches(":disabled")
+        (el.type === "submit" || el.type === "image")
       ) {
         return el;
       }
     }
     return null;
   };
-  // Where an item's form submits, resolved against the page and stripped of query/fragment.
+  // Where an item's form submits, resolved against document.baseURI and stripped of query/fragment.
   const formActionOf = (el, kind) => {
     const form = el.form || (el.closest && el.closest("form"));
     if (!form) return null;
@@ -484,25 +537,33 @@
     if (raw === null) raw = location.href;
     let url = raw;
     try {
-      url = new URL(raw, location.href).href;
+      url = new URL(raw, docBase()).href;
     } catch {
       // Keep raw string if unparseable.
     }
     return String(url).split(/[?#]/)[0].slice(0, LONG_LIMIT);
   };
   // Whether a form that only opens a page is a plain single-field search. Kept, as every field of
-  // a form asks. Hidden inputs, extra controls, or non-search fields disqualify it.
+  // a form asks. Hidden inputs, image inputs, extra controls, non-text/search inputs, or named
+  // buttons disqualify it.
   const searches = new Map();
   const isSearch = (form) => {
     const hasSearchRole = role(form) === "search";
     const fields = [];
     let hasSearchInput = false;
-    for (const el of formElements(form)) {
-      if (localName(el) === "input" && el.type === "hidden") return false;
+    for (const el of formControls(form)) {
+      const tag = localName(el);
+      if (tag === "input" && (el.type === "hidden" || el.type === "image")) return false;
       const kind = kindOf(el);
-      if (!kind || kind === "button") continue;
+      if (!kind) continue;
+      if (kind === "button") {
+        if (attribute(el, "name")) return false;
+        continue;
+      }
       if (kind !== "field") return false;
-      if (el.type === "password") return false;
+      if (tag !== "input") return false;
+      const rawType = attribute(el, "type");
+      if (rawType !== null && !/^(search|text)$/i.test(rawType.trim())) return false;
       if (el.type === "search") hasSearchInput = true;
       fields.push(attribute(el, "name") || "");
     }
@@ -527,7 +588,7 @@
     const target = formActionOf(el, kind);
     if (target) {
       try {
-        if (new URL(target, location.href).origin !== location.origin) return "form";
+        if (new URL(target, docBase()).origin !== location.origin) return "form";
       } catch {
         return "form";
       }

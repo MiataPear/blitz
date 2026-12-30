@@ -155,14 +155,7 @@ pub(crate) fn act(
             ));
         }
         Reason::Words(_) => {
-            let part = match action {
-                PageAction::Choose(option) => asked_part(option, MAX_VALUE),
-                _ => asked_part(&item.name, MAX_NAME).or_else(|| {
-                    item.visible_name
-                        .as_deref()
-                        .and_then(|v| asked_part(v, MAX_NAME))
-                }),
-            };
+            let part = asked_item_part(item, action);
             detail.extend(part.map(|part| format!("It also says: {}", quoted(&part, MAX_PART))));
         }
         _ => {}
@@ -217,11 +210,31 @@ pub(crate) fn act(
     card(format!("Let {agent} {deed} on {site}?"), &detail)
 }
 
+/// The part of an item's name (or visible text, or chosen option) that says what the card asks about.
+fn asked_item_part(item: &Item, action: &PageAction) -> Option<String> {
+    if let PageAction::Choose(option) = action {
+        return asked_part(option, MAX_VALUE);
+    }
+    let (name_match, name_tail) = asked_part_or_tail(&item.name, MAX_NAME);
+    let (vis_match, vis_tail) = item
+        .visible_name
+        .as_deref()
+        .map_or((None, None), |v| asked_part_or_tail(v, MAX_NAME));
+    name_match.or(vis_match).or(name_tail).or(vis_tail)
+}
+
 /// The part of a name that says what the card asks about, if it is cut off after `most`.
 fn asked_part(name: &str, most: usize) -> Option<String> {
+    let (matched, tail) = asked_part_or_tail(name, most);
+    matched.or(tail)
+}
+
+/// Splits a truncated-name lookup into `(consequential_match, fallback_tail)` so a consequential
+/// word in `visible_name` is never shadowed by a harmless tail of `item.name`.
+fn asked_part_or_tail(name: &str, most: usize) -> (Option<String>, Option<String>) {
     let name: Vec<char> = shown(name, usize::MAX).chars().collect();
     if name.len() <= most {
-        return None;
+        return (None, None);
     }
     // Without the halves of words at its ends: "payroll" isn't "pay".
     let part = |start: usize, end: usize| -> String {
@@ -242,13 +255,19 @@ fn asked_part(name: &str, most: usize) -> Option<String> {
         part.iter().collect()
     };
     if is_consequential(&part(0, most)) {
-        return None;
+        return (None, None);
     }
-    (0..name.len())
+    let matched = (0..name.len())
         .step_by(MAX_PART / 2)
         .map(|start| part(start, start + MAX_PART))
-        .find(|part| is_consequential(part))
-        .or_else(|| Some(part(name.len().saturating_sub(MAX_PART), name.len())))
+        .find(|part| is_consequential(part));
+    if matched.is_some() {
+        return (matched, None);
+    }
+    (
+        None,
+        Some(part(name.len().saturating_sub(MAX_PART), name.len())),
+    )
 }
 
 /// Ask about using the page that is in place, whose site is new to the task.
