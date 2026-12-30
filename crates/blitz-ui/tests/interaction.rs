@@ -3768,3 +3768,176 @@ fn shared_tabs_make_way_for_a_card_in_a_crowded_panel() {
     assert!(ai.butterfly.is_none());
     assert!((ai.composer.y - 8.0 - card.bottom()).abs() < 0.5);
 }
+
+/// The node that assistive technology finds at a point: the last one first, children before their
+/// parent, as `AccessKit` does it.
+fn node_at(tree: &accesskit::TreeUpdate, x: f32, y: f32) -> Option<accesskit::NodeId> {
+    fn find(
+        tree: &accesskit::TreeUpdate,
+        id: accesskit::NodeId,
+        at: (f64, f64),
+    ) -> Option<accesskit::NodeId> {
+        let node = &tree.nodes.iter().find(|(one, _)| *one == id)?.1;
+        let mut children = node.children().iter().rev();
+        children
+            .find_map(|child| find(tree, *child, at))
+            .or_else(|| {
+                let bounds = node.bounds()?;
+                let inside = (bounds.x0..bounds.x1).contains(&at.0)
+                    && (bounds.y0..bounds.y1).contains(&at.1);
+                inside.then_some(id)
+            })
+    }
+    let root = tree.tree.as_ref().expect("a whole tree").root;
+    find(tree, root, (f64::from(x), f64::from(y)))
+}
+
+#[test]
+fn every_control_of_the_panel_is_found_by_where_it_is() {
+    type Stage = fn() -> Harness;
+    fn asking() -> Harness {
+        let mut app = real_task();
+        app.event(card(4, "Let it click “A”?", &"More to read.\n".repeat(60)));
+        app
+    }
+    let stages: [(&str, Stage, &[Target]); 8] = [
+        ("start", with_pages, &[Target::AiTabCheck(TabId(1))]),
+        (
+            "chat",
+            || {
+                let mut app = with_chats(3);
+                app.send("What is tea?");
+                app.says("A drink.");
+                app.chat_event(ChatEvent::Finished);
+                app
+            },
+            &[Target::AiNewChat, Target::AiChats, Target::AiCopy(1)],
+        ),
+        (
+            "saved chats",
+            || {
+                let mut app = with_chats(3);
+                app.click(Target::AiChats);
+                app
+            },
+            &[Target::AiChat(1), Target::AiDeleteChat(1)],
+        ),
+        ("running", real_task, &[Target::AiPause, Target::AddTab]),
+        (
+            "paused",
+            || {
+                let mut app = real_task();
+                app.click(Target::AiPause);
+                app
+            },
+            &[Target::AiPause, Target::AiStop],
+        ),
+        (
+            "card",
+            asking,
+            &[Target::AiPause, Target::AiApprove(4), Target::AiDecline(4)],
+        ),
+        (
+            "answered by keyboard",
+            || {
+                let mut app = asking();
+                app.focus(Target::AiDecline(4));
+                app.press(Key::Enter, false);
+                app
+            },
+            &[Target::AiPause, Target::AiStop],
+        ),
+        (
+            "connect",
+            || {
+                let mut app = Harness::new(&["https://servo.org"]);
+                app.click(Target::Ai);
+                app
+            },
+            &[Target::ConnectAddress, Target::Connect],
+        ),
+    ];
+    for (name, stage, expected) in stages {
+        let mut app = stage();
+        for (width, height) in [SIZE, MIN_WINDOW] {
+            app.ui.layout(width, height, &app.model);
+            let tree = access_tree(&app.ui, &app.model, 1.0);
+            let scene = app.ui.scene();
+            let panel = scene.ai.as_ref().expect("ai panel").rect;
+            let mut found = Vec::new();
+            for region in &scene.regions {
+                let (x, y) = region.rect.center();
+                let Some(target) = region.target.filter(|t| *t != Target::AiPanel) else {
+                    continue;
+                };
+                if !panel.contains(x, y) {
+                    continue;
+                }
+                let id = node_at(&tree, x, y);
+                let node = tree.nodes.iter().find(|(one, _)| Some(*one) == id);
+                let label = node.and_then(|(_, node)| node.label());
+                assert_eq!(label, Some(region.label.as_str()), "{name}, {target:?}");
+                found.push(target);
+            }
+            assert!(found.contains(&Target::CloseAi), "{name}");
+            if (width, height) == SIZE {
+                for target in expected {
+                    assert!(found.contains(target), "{name}, {target:?}");
+                }
+            }
+        }
+        if name == "answered by keyboard" {
+            // It can still have the focus, and be said.
+            let tree = access_tree(&app.ui, &app.model, 1.0);
+            let focus = tree.nodes.iter().find(|(id, _)| *id == tree.focus);
+            let focus = &focus.expect("the focus is in the tree").1;
+            assert_eq!(focus.label(), Some("Bolt"));
+            assert!(focus.supports_action(accesskit::Action::Focus));
+        }
+    }
+}
+
+#[test]
+fn a_pop_up_gets_the_keyboard_after_an_answer_but_not_the_key() {
+    let kinds = [
+        (DialogKind::Confirm, Target::DialogOk),
+        (prompt("Ada"), Target::DialogField),
+    ];
+    for (kind, first) in kinds {
+        for key in [Key::Enter, Key::Space] {
+            for before in [false, true] {
+                let mut app = real_task();
+                app.event(card(4, "Let it click “A”?", ""));
+                app.focus(Target::AiApprove(4));
+                if before {
+                    app.raise(3, kind.clone(), "Sure?");
+                    assert_eq!(app.ui.focused(), Some(Target::AiApprove(4)));
+                }
+                assert!(matches!(app.press(key, false), Went::ToBlitz(c) if c.len() == 1));
+                if !before {
+                    assert_eq!(app.ui.focused(), Some(Target::AiPanel));
+                    app.raise(3, kind.clone(), "Sure?");
+                }
+                assert_eq!(app.ui.focused(), Some(first));
+
+                // However long the key stays down.
+                app.look();
+                assert_eq!(app.press(key, true), Went::Nowhere);
+                assert!(app.dialog_is_open());
+                assert!(app.ui.key_released(key));
+                let answer = (first == Target::DialogField).then(|| "Ada".to_string());
+                assert_eq!(
+                    app.press(Key::Enter, false),
+                    Went::ToBlitz(answered(DialogAnswer::Ok(answer)))
+                );
+            }
+        }
+    }
+
+    // A menu is still in front of it.
+    let mut app = real_task();
+    app.focus(Target::AiPanel);
+    app.click(Target::AiMenu);
+    app.raise(3, DialogKind::Confirm, "Sure?");
+    assert_eq!(app.ui.focused(), Some(Target::AiPanel));
+}

@@ -123,9 +123,14 @@ fn bounds(rect: Rect, scale: f64) -> AccessRect {
 fn describe(ui: &Ui, region: &Region, target: Target, scale: f64) -> Node {
     let mut node = Node::new(region.role);
     node.set_label(region.label.clone());
-    node.set_bounds(bounds(region.rect, scale));
+    // The panel itself only holds the focus. With bounds, it would cover its own controls for
+    // anyone who explores by touch or pointer.
+    let is_panel = target == Target::AiPanel;
+    if !is_panel {
+        node.set_bounds(bounds(region.rect, scale));
+    }
     if region.enabled {
-        if target != Target::AiPanel {
+        if !is_panel {
             node.add_action(Action::Click);
         }
         node.add_action(Action::Focus);

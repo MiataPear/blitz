@@ -304,9 +304,11 @@ impl Ui {
         }
     }
 
-    /// Give the pop-up the keyboard, unless something of Blitz's own has it.
+    /// Give the pop-up the keyboard, unless something of Blitz's own has it. Bolt's panel itself only
+    /// keeps it from the page.
     pub(super) fn focus_dialog(&mut self) {
-        if self.focus.is_some() || self.state.popover.is_some() {
+        let is_taken = self.focus.is_some_and(|target| target != Target::AiPanel);
+        if is_taken || self.state.popover.is_some() {
             return;
         }
         let Some(dialog) = &mut self.state.dialog else {
