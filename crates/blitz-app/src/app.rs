@@ -1000,6 +1000,16 @@ impl Host for App {
         }
     }
 
+    fn paints_page(&self) -> bool {
+        // A minimized window has no size, and paints nothing.
+        self.visible
+            && self.page_is_live()
+            && self.shell.as_ref().is_some_and(|shell| {
+                let size = shell.window.inner_size();
+                size.width > 0 && size.height > 0
+            })
+    }
+
     fn show_page(&mut self, sync: &EngineSync) {
         if sync.cursor.is_some() {
             self.update_cursor();

@@ -638,6 +638,14 @@ impl Bolt<'_> {
 
     // --- Pages ---------------------------------------------------------------------------------
 
+    /// Take the page's new frame for a task when no window will. Servo keeps every frame that
+    /// nobody takes, and reports it over and over. Without a task the page may as well rest.
+    pub(super) fn take_frame(&self) {
+        if !self.runner.tasks.is_empty() {
+            let _ = self.backend.paint_active_webview();
+        }
+    }
+
     /// Take in what the engine reported.
     pub(super) fn take_in(&mut self, sync: &mut EngineSync) {
         let before = self.backend.front();

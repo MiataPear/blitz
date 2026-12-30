@@ -172,12 +172,24 @@ impl Try {
         values.collect::<Vec<_>>().join(", ")
     }
 
+    /// No window paints here, as when Blitz is minimized. Servo keeps every frame that nobody takes,
+    /// and reports it over and over.
+    fn is_still(&mut self) {
+        let mut frames = 0;
+        for _ in 0..200 {
+            frames += u32::from(self.rig.backend.spin_and_sync().frame_ready);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(frames < 5, "{frames} frames of a page that stands still");
+    }
+
     fn buy(&mut self, says_yes: bool) {
         let before = self.playground.orders();
         self.say("Please buy a lamp");
         let (card, words) = self.until_card();
         println!("buy: the card says {words:?}");
         self.wait(QUIET);
+        self.is_still();
         assert_eq!(self.playground.orders(), before, "sent before the OK");
         if says_yes {
             let second = self.allow_order(card, before);

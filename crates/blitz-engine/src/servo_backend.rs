@@ -2183,7 +2183,9 @@ mod live {
             js_mem_gc_high_frequency_heap_growth_max: 200,
             js_mem_gc_high_frequency_high_limit_mb: 256,
             js_mem_gc_high_frequency_low_limit_mb: 64,
-            js_mem_gc_malloc_threshold_base_mb: 24,
+            // Scripts leave little on the heap itself, but much beside it, such as their source.
+            // Agents run many, so clean up early.
+            js_mem_gc_malloc_threshold_base_mb: 4,
             network_http_cache_size: 2000,
             network_enforce_tls_enabled: config.https_first,
             thread_pool_async_runtime_workers_max: 4,

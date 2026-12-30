@@ -225,6 +225,10 @@ impl Host for Rig {
     }
 
     fn show_page(&mut self, _: &EngineSync) {}
+
+    fn paints_page(&self) -> bool {
+        false
+    }
 }
 
 /// For real pages.

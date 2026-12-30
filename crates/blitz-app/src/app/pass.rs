@@ -22,12 +22,18 @@ pub(super) trait Host {
     /// Show what is new of the page alone.
     fn show_page(&mut self, sync: &EngineSync);
 
+    /// Whether a new frame of the page gets painted for the person to see.
+    fn paints_page(&self) -> bool;
+
     /// Pump the engine, and show or pass on what it has to say.
     fn sync_engine(&mut self) {
         let mut sync = self.bolt().backend.spin_and_sync();
         if sync.ui_changed {
             // First, so that what the page asks for is placed on what is on screen now.
             self.refresh();
+        }
+        if sync.frame_ready && !self.paints_page() {
+            self.bolt().take_frame();
         }
         let has_news = !sync.page.is_empty();
         self.bolt().take_in(&mut sync);
