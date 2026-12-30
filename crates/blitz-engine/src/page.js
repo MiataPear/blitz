@@ -402,32 +402,105 @@
     return words;
   };
 
-  const SECRET_WORDS = new RegExp(
-    "(^| )(card ?numbers?|cvc|cvv|security ?codes?|pass ?codes?|pins?|verification ?codes?|" +
-      "pass ?words?|passwd|pwd|pass ?phrases?)[0-9]*( |$)",
-  );
+  // The words for secrets, which `page.rs` puts here from the list in `blitz_core::secrets`. That
+  // has the same rules in Rust, so change both together.
+  const SECRETS = "THE SECRETS";
+  const unseen = /[\p{Default_Ignorable_Code_Point}\p{Co}]/gu;
+  const wordsIn = (text) =>
+    text
+      .normalize("NFKC")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/\p{M}+/gu, "")
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter(Boolean);
+  // Names in code with spaces between their words: "cardNo" is "card No".
+  const apart = (text) => text.replace(/([a-z0-9])(?=[A-Z])|([A-Z])(?=[A-Z][a-z])/g, "$1$2 ");
+  // Made when the first field asks. Entries go without their spaces, with how many words they have.
+  let lookups = null;
+  const lookup = () => {
+    if (lookups) return lookups;
+    const table = (entries) => new Map(
+      entries.map((entry) => {
+        const words = wordsIn(entry);
+        return [words.join(""), words.length];
+      }),
+    );
+    const twins = new Map(
+      SECRETS.twins.flatMap(([latin, others]) => Array.from(others, (other) => [other, latin])),
+    );
+    lookups = {
+      twins,
+      any: table(SECRETS.entries.map(([entry]) => entry)),
+      card: table(SECRETS.entries.filter(([, isCard]) => isCard).map(([entry]) => entry)),
+      expiry: table(SECRETS.expiry),
+    };
+    return lookups;
+  };
+  // Whether some words in a row of `text` are one of `entries`, written with spaces or without, and
+  // also as in "password2" and "cardNumbers".
+  const hasEntry = (text, entries) => {
+    const most = Math.max(...entries.values());
+    return [text, apart(text)].some((text) => {
+      const words = wordsIn(text);
+      return words.some((_, at) => {
+        let run = "";
+        for (let count = 1; count <= most && at + count <= words.length; count++) {
+          run += words[at + count - 1];
+          const bare = run.replace(/[0-9]+$/, "");
+          const known = [run, bare, bare.replace(/s$/, "")];
+          if (known.some((run) => count <= (entries.get(run) ?? 0))) return true;
+        }
+        return false;
+      });
+    });
+  };
+  // What a field is called in every place that can say it, each also with letters that only look
+  // Latin made Latin, and backwards if it turns its text around.
+  const callsOf = (el, words) =>
+    [attribute(el, "name"), attribute(el, "id"), ...words.map((word) => word.text)].flatMap(
+      (word) => {
+        const text = (word || "").slice(0, 1000);
+        const ways = text.includes("\u202e") ? [text, Array.from(text).reverse().join("")] : [text];
+        return ways.flatMap((way) => {
+          const seen = way.replace(unseen, "").normalize("NFKC");
+          const latin = Array.from(seen, (c) => lookup().twins.get(c) ?? c).join("");
+          return latin === seen ? [seen] : [seen, latin];
+        });
+      },
+    );
+  const fillsIn = (el) =>
+    clean(attribute(el, "autocomplete") || "").toLowerCase().split(" ");
+  // Whether a card is asked for next to `el`: in its form, or on the page if it is in none.
+  const isByCard = (el) => {
+    const fields = el.form ? formElements(el.form) : el.getRootNode().querySelectorAll("input");
+    return Array.from(fields).slice(0, FIELD_LIMIT).some((field) => {
+      const kind = field !== el && kindOf(field);
+      return (
+        (kind === "field" || kind === "area") &&
+        (fillsIn(field).some((word) => word.startsWith("cc-")) ||
+          callsOf(field, wordsOf(field, kind)).some((call) => hasEntry(call, lookup().card)))
+      );
+    });
+  };
   const isSecret = (state, el, kind, words) => {
     if (kind !== "field" && kind !== "area" && kind !== "dropdown") return false;
     if (state.secrets.has(el)) return true;
-    const secret =
+    let secret =
       el.type === "password" ||
-      clean(attribute(el, "autocomplete") || "")
-        .toLowerCase()
-        .split(" ")
-        .some((word) =>
-          /^(cc-.*|one-time-code|current-password|new-password)$/.test(word),
-        ) ||
-      [attribute(el, "name"), attribute(el, "id"), ...words.map((word) => word.text)].some(
-        (word) =>
-          SECRET_WORDS.test(
-            (word || "")
-              .slice(0, 1000)
-              .replace(/([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])/g, "$1$3 $2$4")
-              .toLowerCase()
-              .replace(/[^\p{L}\p{N}]+/gu, " ")
-              .trim(),
-          ),
+      fillsIn(el).some((word) =>
+        /^(cc-.*|one-time-code|current-password|new-password)$/.test(word),
       );
+    if (!secret) {
+      const calls = callsOf(el, words);
+      secret =
+        calls.some(
+          (call) =>
+            SECRETS.anywhere.some((entry) => call.toLowerCase().includes(entry)) ||
+            hasEntry(call, lookup().any),
+        ) ||
+        (calls.some((call) => hasEntry(call, lookup().expiry)) && isByCard(el));
+    }
     if (secret) state.secrets.add(el);
     return secret;
   };

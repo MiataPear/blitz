@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod page;
+pub mod secrets;
 pub mod tabs;
 
 pub use cache::{BoundedCache, MemoryFootprint};

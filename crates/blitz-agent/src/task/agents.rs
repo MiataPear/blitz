@@ -18,6 +18,12 @@ use crate::talk::{Text, tab_line};
 use crate::tools::{StepMark, Tool, definitions, parse};
 use crate::turn::{Turn, Work};
 
+/// Why an agent's words were kept from the person.
+const NO_SECRETS: &str = "never ask the user for passwords, card details, security codes, PINs, \
+    one-time codes, or API keys in chat, because replies are sent to the model. If the user needs \
+    to enter one on the page, tell them to type it directly into the page (not in chat) using \
+    finish, or continue without asking here.";
+
 impl Task {
     pub(super) fn move_agent(&mut self, index: usize, now: Instant) -> bool {
         let is_paused = self.is_paused;
@@ -146,9 +152,18 @@ impl Task {
                 None,
             );
         }
-        if !line.is_empty() {
-            self.out.push(Output::Show(Shown::Said(line)));
+        if line.is_empty() {
+            return;
         }
+        if asks_for_secret(text) {
+            agent.talk.note(
+                &Text::ours(format!("Not shown to the user: {NO_SECRETS}")),
+                None,
+            );
+            return;
+        }
+        let line = format!("{} says: {line}", agent.name);
+        self.out.push(Output::Show(Shown::Said(line)));
     }
 
     pub(super) fn reply_failed(&mut self, index: usize, why: &str, again: bool, now: Instant) {
@@ -379,12 +394,7 @@ impl Task {
             );
         }
         if asks_for_secret(question) {
-            let text = Text::ours(
-                "Not asked: never ask the user for passwords, card details, security codes, PINs, \
-                 one-time codes, or API keys in chat, because replies are sent to the model. If \
-                 the user needs to enter one on the page, tell them to type it directly into the \
-                 page (not in chat) using finish, or continue without asking here.",
-            );
+            let text = Text::ours(format!("Not asked: {NO_SECRETS}"));
             return self.answer(index, Went::Failed, &text, None);
         }
         let Some(agent) = self.agents.get_mut(index) else {

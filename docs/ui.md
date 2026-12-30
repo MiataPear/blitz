@@ -169,7 +169,9 @@ as `Input`. `Bolt` there borrows all it needs from the app, so tests can run it 
   at most 24,000 characters at a time. No pictures, cookies or page source.
 - What came of each action, and your answers to agents' questions.
 - Never the value of a secret field, such as a password or card number: the page script reports only
-  that there is one. Agents can't type into those either, nor ask you for what belongs there.
+  that there is one. Agents can't type into those either, nor ask you for what belongs there. The
+  words that make a field secret are in one list, `blitz-core/src/secrets.rs`. The page script gets
+  it from there, and `page.rs` goes by it again.
 
 ### The page script
 

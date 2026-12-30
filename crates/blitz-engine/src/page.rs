@@ -4,13 +4,25 @@
 //! here again, and an answer of the wrong shape is [`PageFailure::Broken`].
 
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::LazyLock;
 
 use blitz_core::page::{
     Item, ItemKind, ItemRef, PageFailure, PageReading, PageRect, Seen, Submits,
 };
+use blitz_core::secrets::{CARD_EXPIRY, SECRET_SUBSTRINGS, TWINS, field_entries, is_secret_field};
 use serde_json::{Value, json};
 
-const SCRIPT: &str = include_str!("page.js");
+/// The script, with the words for secrets that [`is_secret_field`] also goes by.
+static SCRIPT: LazyLock<String> = LazyLock::new(|| {
+    let entries: Vec<_> = field_entries().collect();
+    let twins: Vec<_> = TWINS.iter().collect();
+    let secrets = json!({
+        "entries": entries, "expiry": CARD_EXPIRY, "anywhere": SECRET_SUBSTRINGS, "twins": twins,
+    });
+    include_str!("page.js")
+        .trim_end()
+        .replacen("\"THE SECRETS\"", &secrets.to_string(), 1)
+});
 
 /// The longest answer taken from a page, in bytes.
 const MAX_ANSWER: usize = 2 * 1024 * 1024;
@@ -35,7 +47,7 @@ pub fn script(call: &str, argument: &Value) -> String {
         .to_string()
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
-    format!("{}({call}, {argument})", SCRIPT.trim_end())
+    format!("{}({call}, {argument})", *SCRIPT)
 }
 
 /// A number for a page that has none yet. Hard to guess, so that a page can't pass for another one.
@@ -97,7 +109,15 @@ pub fn located(value: &Value) -> Result<(Seen, PageRect), PageFailure> {
     let form = list(value, "form", MAX_FIELDS)?
         .iter()
         .map(|entry| match entry.as_array().map(Vec::as_slice) {
-            Some([name, value]) => Ok((string(name, MAX_NAME)?, string(value, MAX_LONG)?)),
+            Some([name, value]) => {
+                let (name, value) = (string(name, MAX_NAME)?, string(value, MAX_LONG)?);
+                // A tick box can be called "Show password", and says only whether it is ticked.
+                let is_harmless = ["", "checked", "unchecked"].contains(&value.as_str());
+                if !is_harmless && is_secret_field(&name) {
+                    return Ok((name, "hidden".to_string()));
+                }
+                Ok((name, value))
+            }
             _ => Err(PageFailure::Broken),
         })
         .collect::<Result<_, _>>()?;
@@ -190,7 +210,7 @@ fn item(value: &Value, document: u64) -> Result<Item, PageFailure> {
         Some("form") => Submits::Form,
         _ => return Err(PageFailure::Broken),
     };
-    let secret = field(value, "secret")?
+    let says_secret = field(value, "secret")?
         .as_bool()
         .ok_or(PageFailure::Broken)?;
     let content = optional(value, "value")?;
@@ -207,6 +227,18 @@ fn item(value: &Value, document: u64) -> Result<Item, PageFailure> {
         .ok_or(PageFailure::Broken)?
         || name_cut
         || visible_cut;
+    // The page can answer for the script, so its word counts only for secret, never for harmless.
+    let holds_text = matches!(kind, ItemKind::Field | ItemKind::Area | ItemKind::Dropdown);
+    let secret = says_secret
+        || holds_text
+            && [Some(&name), visible_name.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|name| is_secret_field(name));
+    let options = list(value, "options", MAX_OPTIONS)?
+        .iter()
+        .map(|option| string(option, MAX_NAME))
+        .collect::<Result<_, _>>()?;
     Ok(Item {
         at: ItemRef {
             document,
@@ -217,10 +249,7 @@ fn item(value: &Value, document: u64) -> Result<Item, PageFailure> {
         visible_name,
         name_truncated,
         value: if secret { None } else { content },
-        options: list(value, "options", MAX_OPTIONS)?
-            .iter()
-            .map(|option| string(option, MAX_NAME))
-            .collect::<Result<_, _>>()?,
+        options: if secret { Vec::new() } else { options },
         secret,
         submits,
         destination: optional(value, "destination")?,
@@ -293,6 +322,7 @@ fn place(value: &Value, name: &str) -> Result<f32, PageFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blitz_core::secrets::{CARD_EXPIRY, SECRET_SUBSTRINGS, field_entries};
     use serde_json::json;
 
     fn entry(number: &Value) -> Value {
@@ -316,7 +346,7 @@ mod tests {
         let hostile = "\"); alert(1); //\u{2028}</script>";
         let script = script("find", &json!(hostile));
         let argument = script
-            .strip_prefix(SCRIPT.trim_end())
+            .strip_prefix(SCRIPT.as_str())
             .and_then(|call| call.strip_prefix("(\"find\", "))
             .and_then(|call| call.strip_suffix(')'))
             .expect("the script, then one call");
@@ -362,6 +392,60 @@ mod tests {
         secret["items"][0]["secret"] = json!(true);
         let reading = reading(&secret).expect("a reading");
         assert_eq!(reading.items[0].value, None);
+    }
+
+    #[test]
+    fn a_field_with_a_secret_name_is_secret_whatever_the_page_says() {
+        for (key, name) in [("name", "One-time code"), ("visible_name", "Card no.")] {
+            let mut lying = page(&json!([entry(&json!(1))]));
+            lying["items"][0][key] = json!(name);
+            let item = reading(&lying).expect("a reading").items.remove(0);
+            assert_eq!((item.secret, item.value), (true, None), "{name}");
+        }
+        // A button or tick box holds nothing.
+        for kind in ["button", "checkbox", "radio", "link"] {
+            let mut page = page(&json!([entry(&json!(1))]));
+            page["items"][0]["kind"] = json!(kind);
+            page["items"][0]["name"] = json!("Forgot password");
+            assert!(
+                !reading(&page).expect("a reading").items[0].secret,
+                "{kind}"
+            );
+        }
+        let form = json!([
+            ["Name", "Ada"],
+            ["Password", "hunter2"],
+            ["Show password", "checked"],
+            ["PIN", ""],
+        ]);
+        let answer = json!({
+            "document": 7, "item": entry(&json!(3)), "form": form,
+            "rect": { "x": 0, "y": 0, "w": 1, "h": 1 },
+        });
+        let (seen, _) = located(&answer).expect("a place");
+        let values: Vec<_> = seen.form.iter().map(|(_, value)| value.as_str()).collect();
+        assert_eq!(values, ["Ada", "hidden", "checked", ""]);
+    }
+
+    #[test]
+    fn the_script_has_the_one_list_of_secrets() {
+        let argument = json!({});
+        let script = script("read", &argument);
+        for entry in field_entries()
+            .map(|(entry, _)| entry)
+            .chain(CARD_EXPIRY.iter().copied())
+        {
+            assert!(
+                script.contains(&format!("\"{entry}\"")),
+                "{entry} is missing"
+            );
+        }
+        for entry in SECRET_SUBSTRINGS {
+            assert!(
+                script.contains(&format!("\"{entry}\"")),
+                "{entry} is missing"
+            );
+        }
     }
 
     #[test]

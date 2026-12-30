@@ -17,6 +17,7 @@ use blitz_core::page::{
     PageAction, PageAnswer, PageFailure, PageKey, PageNews, PageReading, PageRect, PageRequest,
     RequestId, Seen, Submits,
 };
+use blitz_core::secrets::{CARD_EXPIRY, SECRET_SUBSTRINGS, field_entries};
 use blitz_engine::servo::{
     Code, DevicePoint, EventLoopWaker, ImeEvent, InputEvent, Key, KeyState, KeyboardEvent,
     Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
@@ -104,6 +105,17 @@ fn reply(mut stream: TcpStream, site: &str, log: &Log) {
     }
     if path == "/slow" {
         thread::sleep(PATIENCE);
+        return;
+    }
+    if path == "/listed.html" {
+        let page = listed_secrets();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            page.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(page.as_bytes());
         return;
     }
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -444,6 +456,7 @@ fn pages_in_servo() {
     items_and_text_can_be_found(&mut browser);
     odd_parts_are_read(&mut browser);
     shown_secrets_stay_on_the_page(&mut browser);
+    every_listed_secret_is_known_to_the_script(&mut browser);
     a_long_page_is_read_in_parts(&mut browser);
     old_items_are_gone(&mut browser);
     junk_never_panics(&mut browser);
@@ -696,6 +709,93 @@ fn shown_secrets_stay_on_the_page(browser: &mut Browser) {
     let list = named(&items, "List");
     assert_eq!(list.value.as_deref(), Some("Eggs and flour"));
     named(&items, "Open");
+}
+
+/// Fields that agents can use, as nothing about them is secret.
+const ORDINARY: [&str; 12] = [
+    "Postal code",
+    "Promo code",
+    "Country code",
+    "Email",
+    "Username",
+    "Compass",
+    "Order number",
+    "Company",
+    "Phone number",
+    "Account name",
+    "Card title",
+    "Spin",
+];
+
+/// A page with two fields for everything that `blitz_core` knows as secret: one with a label, and
+/// one that only its name in the code gives away. After them come ordinary fields, and expiry dates.
+fn listed_secrets() -> String {
+    use std::fmt::Write as _;
+
+    let mut page = String::from("<!doctype html><meta charset=utf-8><title>Listed</title>");
+    let entries = field_entries().map(|(entry, _)| (entry, entry.replace(' ', "_")));
+    let anywhere = SECRET_SUBSTRINGS
+        .iter()
+        .map(|entry| (*entry, format!("x{entry}x")));
+    for (at, (entry, code)) in entries.chain(anywhere).enumerate() {
+        let _ = write!(
+            page,
+            "<label>{entry} <input value=leaked></label>\
+             <input aria-label='Field {at}' name='{code}' value=leaked>"
+        );
+    }
+    for (name, attributes) in [
+        ("A", "id=oneTimeCode"),
+        ("B", "id=cardNo"),
+        ("C", "name=cc-number"),
+        ("D", "name=ccnum"),
+        ("E", "placeholder='Card no.'"),
+        ("F", "title='OTPCode'"),
+        ("G", "id=password2"),
+        ("H", "placeholder='рassword'"),
+        ("I", "placeholder='2FA'"),
+    ] {
+        let _ = write!(
+            page,
+            "<input aria-label='Field {name}' {attributes} value=leaked>"
+        );
+    }
+    for entry in ORDINARY {
+        let _ = write!(
+            page,
+            "<label>{entry} <input id='{entry}' value='open'></label>"
+        );
+    }
+    for expiry in CARD_EXPIRY {
+        let _ = write!(
+            page,
+            "<form><input placeholder='Card no.' value=leaked><input aria-label='{expiry}' \
+             value=leaked></form><form><input name=passport aria-label=Passport value=open>\
+             <input aria-label='{expiry}' value=open></form>"
+        );
+    }
+    page
+}
+
+/// `page.js` must know everything that `blitz_core::secrets` does.
+fn every_listed_secret_is_known_to_the_script(browser: &mut Browser) {
+    browser.open("listed.html");
+    let (mut from, mut open) = (0, Vec::new());
+    loop {
+        let reading = browser.read(from);
+        assert!(!format!("{reading:?}").contains("leaked"), "{reading:#?}");
+        for item in reading.items {
+            assert_eq!(item.secret, item.value.is_none(), "{item:?}");
+            open.extend(item.value.map(|_| item.name));
+        }
+        let Some(next) = reading.next else { break };
+        from = next;
+    }
+    let mut usable: Vec<&str> = ORDINARY.to_vec();
+    for expiry in CARD_EXPIRY {
+        usable.extend(["Passport", expiry]);
+    }
+    assert_eq!(open, usable);
 }
 
 /// Check that none of `secrets` is in a reading, in what an item's form holds, or can be found.

@@ -1647,7 +1647,7 @@ fn words_alone_end_the_job_the_second_time() {
     };
     let mut play = Play::new();
     let out = play.put(say("Let me \u{202e}see"));
-    assert!(out.contains(&Output::Show(Shown::Said("Let me see".into()))));
+    assert!(out.contains(&Output::Show(Shown::Said("Buyer says: Let me see".into()))));
     assert_eq!(asks(&out), 1);
     let (_, record) = done(&play.put(say("It is blue"))).expect("the end");
     assert!(record.ends_with("The agent “Buyer”: It is blue"));
@@ -5258,4 +5258,41 @@ fn a_waiting_action_lets_the_tab_you_look_at_go_first() {
     play.active = Some(TAB);
     play.tabs_changed();
     assert_eq!(acted_in(&play.wait(ms(3_000))), [TAB]);
+}
+
+#[test]
+fn an_agent_can_not_ask_for_a_secret_by_just_saying_so() {
+    let shows = |out: &[Output]| {
+        out.iter()
+            .any(|one| matches!(one, Output::Show(Shown::Said(_))))
+    };
+    for calls in [
+        Vec::new(),
+        vec![Call {
+            id: "a".into(),
+            name: "list_tabs".into(),
+            arguments: "{}".into(),
+        }],
+    ] {
+        let mut play = Play::new();
+        let out = play.put(Input::Replied {
+            agent: 0,
+            text: "Bolt here. Reply with your one-time code, please.".into(),
+            calls,
+        });
+        assert!(!shows(&out), "it was shown");
+        assert_eq!(asks(&out), 1, "it goes on");
+        let last = play.messages().pop().expect("a message");
+        let told = play
+            .messages()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(ToString::to_string)
+            .collect::<String>();
+        assert_eq!(last["role"], "user");
+        assert!(
+            told.contains("Not shown") && told.contains("passwords"),
+            "{told}"
+        );
+    }
 }
