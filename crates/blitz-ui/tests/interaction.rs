@@ -4040,3 +4040,457 @@ fn a_pop_up_can_be_reached_from_the_panel() {
     let mut app = beside_a_pop_up();
     assert_eq!(app.click(Target::DialogOk), ok());
 }
+
+fn three_agent_task(urls: &[&str]) -> Harness {
+    let mut app = Harness::new(urls);
+    app.model.ai_connected = true;
+    app.model.pages_ready = true;
+    app.ui.set_ai_open(true, app.now);
+    app.layout();
+    for id in 1..=urls.len() as u64 {
+        app.ui.state.shared_tabs.push(TabId(id));
+    }
+    app.send("Compare these pages");
+    assert_eq!(app.ui.start_task(app.now), Vec::new());
+    app.event(AgentEvent::Planned {
+        agents: vec![
+            agent("Verifier", CursorStyle::Solid),
+            agent("Exporter", CursorStyle::Outlined),
+            agent("Reviewer", CursorStyle::Half),
+        ],
+        steps: vec![
+            "Read receipts".to_string(),
+            "Compare totals".to_string(),
+            "Summarize".to_string(),
+        ],
+    });
+    app
+}
+
+#[test]
+fn the_pill_counts_agents_on_this_page() {
+    let mut app = three_agent_task(&[
+        "https://a.example",
+        "https://b.example",
+        "https://c.example",
+    ]);
+    assert!(app.ui.scene().page_pill.is_none());
+    assert!(app.ui.scene().region(Target::PagePause).is_none());
+
+    app.event(point(0, 1, "1:1"));
+    let pill = app
+        .ui
+        .scene()
+        .page_pill
+        .as_ref()
+        .expect("pill with 1 agent");
+    assert_eq!(pill.count, 1);
+    assert_eq!(pill.label, "1 agent on this page");
+    assert_eq!(pill.button_label, "Pause");
+    let page = app.ui.scene().visible_page();
+    assert!(
+        (pill.rect.center().0 - page.center().0).abs() < 1.0,
+        "pill centred horizontally"
+    );
+    assert!(
+        (pill.rect.bottom() - (page.bottom() - 24.0)).abs() < 1.0,
+        "pill 24 px above bottom edge"
+    );
+
+    // Second agent on tab 1, third agent on tab 2 (hidden).
+    app.event(point(1, 1, "1:2"));
+    app.event(point(2, 2, "2:1"));
+    let pill = app
+        .ui
+        .scene()
+        .page_pill
+        .as_ref()
+        .expect("pill with 2 agents");
+    assert_eq!(pill.count, 2);
+    assert_eq!(pill.label, "2 agents on this page");
+
+    // Switching to tab 2 counts only the agent on tab 2.
+    app.model.active_tab = Some(TabId(2));
+    app.layout();
+    let pill = app.ui.scene().page_pill.as_ref().expect("pill on tab 2");
+    assert_eq!(pill.count, 1);
+    assert_eq!(pill.label, "1 agent on this page");
+
+    // Switching to tab 3 (no cursors) hides the pill.
+    app.model.active_tab = Some(TabId(3));
+    app.layout();
+    assert!(app.ui.scene().page_pill.is_none());
+    assert!(app.ui.scene().region(Target::PagePause).is_none());
+
+    // Back on tab 1, finishing the task hides the pill.
+    app.model.active_tab = Some(TabId(1));
+    app.layout();
+    assert!(app.ui.scene().page_pill.is_some());
+    app.event(AgentEvent::Finished {
+        result: "Done.".to_string(),
+    });
+    assert!(app.ui.scene().page_pill.is_none());
+}
+
+#[test]
+fn pause_on_the_page_pauses_the_task() {
+    let mut app = three_agent_task(&["https://a.example"]);
+    app.event(point(0, 1, "1:1"));
+    assert_eq!(app.status(), TaskStatus::Working);
+
+    // Mouse click on the pill pauses, then resumes.
+    assert_eq!(
+        app.click(Target::PagePause),
+        vec![agents(AgentCommand::Pause)]
+    );
+    assert_eq!(app.status(), TaskStatus::Paused);
+    let pill = app.ui.scene().page_pill.as_ref().expect("paused pill");
+    assert_eq!(pill.button_label, "Resume");
+    assert!(pill.paused);
+
+    assert_eq!(
+        app.click(Target::PagePause),
+        vec![agents(AgentCommand::Resume)]
+    );
+    assert_eq!(app.status(), TaskStatus::Working);
+    let pill = app.ui.scene().page_pill.as_ref().expect("running pill");
+    assert_eq!(pill.button_label, "Pause");
+
+    // Keyboard Enter and Space toggle pause on the pill.
+    app.ui
+        .focus_on(Target::PagePause, true, &app.model, app.now);
+    assert_eq!(
+        app.key(Key::Enter, PLAIN),
+        vec![agents(AgentCommand::Pause)]
+    );
+    assert_eq!(app.status(), TaskStatus::Paused);
+    assert_eq!(
+        app.key(Key::Space, PLAIN),
+        vec![agents(AgentCommand::Resume)]
+    );
+    assert_eq!(app.status(), TaskStatus::Working);
+
+    // Closing Bolt's panel pauses the task, keeps the pill visible, and Resume works from it.
+    assert_eq!(
+        app.click(Target::CloseAi),
+        vec![agents(AgentCommand::Pause)]
+    );
+    assert_eq!(app.status(), TaskStatus::Paused);
+    let pill = app
+        .ui
+        .scene()
+        .page_pill
+        .as_ref()
+        .expect("pill stays with panel closed");
+    assert_eq!(pill.button_label, "Resume");
+    assert_eq!(
+        app.click(Target::PagePause),
+        vec![agents(AgentCommand::Resume)]
+    );
+    assert_eq!(app.status(), TaskStatus::Working);
+
+    // Reopen panel; a page pop-up blocks mouse clicks onto the pill and takes Enter itself.
+    app.click(Target::Ai);
+    let pill_btn = app
+        .ui
+        .scene()
+        .region(Target::PagePause)
+        .expect("pill button")
+        .rect
+        .center();
+    app.raise(1, DialogKind::Confirm, "Are you sure?");
+    let hit = app.ui.scene().hit(pill_btn.0, pill_btn.1);
+    assert_ne!(
+        hit.and_then(|r| r.target),
+        Some(Target::PagePause),
+        "dialog surface blocks the pill"
+    );
+
+    // Answering an approval card by keyboard keeps focus in the panel, never on the page pill.
+    app.model.dialog = None;
+    app.event(card(9, "Let “Verifier” click “Buy”?", "This sends a form."));
+    app.focus(Target::AiDecline(9));
+    app.press(Key::Enter, false);
+    assert_eq!(app.ui.focused(), Some(Target::AiPanel));
+}
+
+#[test]
+fn three_agents_have_three_cursors() {
+    let mut app = three_agent_task(&["https://a.example"]);
+    app.model.page_items = vec![
+        PageItem {
+            tab: TabId(1),
+            element: "1:1".to_string(),
+            rect: Rect::new(80.0, 120.0, 160.0, 36.0),
+        },
+        PageItem {
+            tab: TabId(1),
+            element: "1:2".to_string(),
+            rect: Rect::new(320.0, 220.0, 160.0, 36.0),
+        },
+        PageItem {
+            tab: TabId(1),
+            element: "1:3".to_string(),
+            rect: Rect::new(560.0, 320.0, 160.0, 36.0),
+        },
+    ];
+    app.event(point(0, 1, "1:1"));
+    app.event(point(1, 1, "1:2"));
+    app.event(point(2, 1, "1:3"));
+
+    assert_eq!(app.ui.cursors().len(), 3);
+    let styles: Vec<CursorStyle> = app.ui.state.tasks[0]
+        .agents
+        .iter()
+        .map(|a| a.cursor)
+        .collect();
+    assert_eq!(
+        styles,
+        vec![CursorStyle::Solid, CursorStyle::Outlined, CursorStyle::Half]
+    );
+    let pill = app.ui.scene().page_pill.as_ref().expect("pill");
+    assert_eq!(pill.count, 3);
+    assert_eq!(pill.label, "3 agents on this page");
+
+    // Painting all three cursors (Solid, Outlined, Half) + pill works cleanly.
+    paint_at(&mut app, 1000);
+}
+
+#[test]
+fn the_pill_moves_off_an_item_in_use() {
+    let mut app = three_agent_task(&["https://a.example"]);
+    let page = app.ui.scene().visible_page();
+    let default_bottom = page.bottom() - 24.0;
+
+    // Item far to the left does not overlap the centred pill.
+    app.item(1, "1:1", Rect::new(10.0, page.h - 60.0, 100.0, 36.0));
+    app.event(point(0, 1, "1:1"));
+    let pill = app.ui.scene().page_pill.as_ref().expect("pill");
+    assert!(
+        (pill.rect.bottom() - default_bottom).abs() < 1.0,
+        "stays put when item is off to the side"
+    );
+
+    // Item directly under the centred pill pushes the pill up above it.
+    let under_y = page.h - 64.0;
+    let under = Rect::new(page.w / 2.0 - 80.0, under_y, 160.0, 36.0);
+    app.item(1, "1:1", under);
+    let pill = app.ui.scene().page_pill.as_ref().expect("pill");
+    assert!(
+        pill.rect.bottom() <= page.y + under_y,
+        "pill ({}) moved above item ({})",
+        pill.rect.bottom(),
+        page.y + under_y
+    );
+    assert!(pill.rect.y >= page.y, "pill stays inside page top");
+
+    // Two stacked items: pill moves above both.
+    let stacked_y = pill.rect.y - 10.0;
+    app.model.page_items.push(PageItem {
+        tab: TabId(1),
+        element: "1:2".to_string(),
+        rect: Rect::new(page.w / 2.0 - 60.0, stacked_y, 120.0, 32.0),
+    });
+    app.event(point(1, 1, "1:2"));
+    let pill = app.ui.scene().page_pill.as_ref().expect("pill");
+    assert!(
+        pill.rect.bottom() <= page.y + stacked_y,
+        "pill ({}) moved above stacked item ({})",
+        pill.rect.bottom(),
+        page.y + stacked_y
+    );
+
+    // Giant full-height item keeps pill clamped inside the page.
+    app.model.page_items = vec![PageItem {
+        tab: TabId(1),
+        element: "1:1".to_string(),
+        rect: Rect::new(0.0, 0.0, page.w, page.h),
+    }];
+    app.layout();
+    let pill = app.ui.scene().page_pill.as_ref().expect("pill");
+    assert!(pill.rect.y >= page.y && pill.rect.bottom() <= page.bottom());
+}
+
+#[test]
+fn agent_progress_reaches_screen_readers() {
+    let mut app = three_agent_task(&["https://a.example"]);
+    app.event(AgentEvent::Activity {
+        agent: 0,
+        text: "Matching receipts".to_string(),
+    });
+    app.event(AgentEvent::Step {
+        index: 0,
+        label: "Read receipts".to_string(),
+        state: StepState::Running,
+    });
+    app.event(point(0, 1, "1:1"));
+    app.event(point(1, 1, "1:2"));
+
+    let tree = access_tree(&app.ui, &app.model, 1.0);
+    let live_count = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.live().is_some())
+        .count();
+    assert_eq!(live_count, 1, "still exactly one live status region");
+
+    let dump = format!("{tree:?}");
+    assert!(
+        dump.contains("2 agents on this page"),
+        "pill count in access tree: {dump}"
+    );
+    assert!(
+        dump.contains("Verifier") && dump.contains("Matching receipts"),
+        "agent progress in access tree: {dump}"
+    );
+    assert!(
+        dump.contains("Read receipts"),
+        "step progress in access tree: {dump}"
+    );
+    let said = app.ui.state.announcement().expect("announcement");
+    assert!(
+        said.contains("Read receipts") && said.contains("Matching receipts"),
+        "live announcement includes step and agent progress: {said}"
+    );
+
+    // Paused state reaches screen readers even when the Bolt panel is closed.
+    app.click(Target::PagePause);
+    let tree = access_tree(&app.ui, &app.model, 1.0);
+    let dump = format!("{tree:?}");
+    assert!(dump.contains("Resume"), "button label updates: {dump}");
+    assert!(
+        dump.contains("2 agents on this page, paused"),
+        "pill reports paused state: {dump}"
+    );
+    app.click(Target::CloseAi);
+    let tree = access_tree(&app.ui, &app.model, 1.0);
+    let dump = format!("{tree:?}");
+    assert!(
+        dump.contains("2 agents on this page, paused") && dump.contains("Resume"),
+        "pill still readable with panel closed: {dump}"
+    );
+}
+
+#[test]
+fn untrusted_page_rectangles_are_clipped_and_safe() {
+    let mut app = three_agent_task(&["https://a.example"]);
+    let bad_rects = [
+        Rect::new(f32::NAN, 10.0, 50.0, 50.0),
+        Rect::new(10.0, f32::INFINITY, 50.0, 50.0),
+        Rect::new(10.0, 10.0, f32::NEG_INFINITY, 50.0),
+        Rect::new(10.0, 10.0, -40.0, 50.0),
+        Rect::new(f32::MAX, f32::MAX, f32::MAX, f32::MAX),
+        Rect::new(-1e30, -1e30, 1e30, 1e30),
+        Rect::new(-50.0, -40.0, 120.0, 90.0),
+        Rect::new(5000.0, 5000.0, 200.0, 200.0),
+    ];
+    app.model.page_items = bad_rects
+        .into_iter()
+        .enumerate()
+        .map(|(i, rect)| PageItem {
+            tab: TabId(1),
+            element: format!("1:{i}"),
+            rect,
+        })
+        .collect();
+    app.layout();
+    let page = app.ui.scene().visible_page();
+    for item in &app.ui.scene().page_items {
+        let r = item.rect;
+        assert!(
+            r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite(),
+            "non-finite rect leaked: {r:?}"
+        );
+        assert!(r.w > 0.0 && r.h > 0.0, "non-positive rect leaked: {r:?}");
+        assert!(
+            r.x >= page.x - 0.01
+                && r.y >= page.y - 0.01
+                && r.right() <= page.right() + 0.01
+                && r.bottom() <= page.bottom() + 0.01,
+            "rect escaped page {page:?}: {r:?}"
+        );
+    }
+    // Point at clipped/invalid rects and paint without panicking.
+    app.event(point(0, 1, "1:0"));
+    app.event(point(1, 1, "1:6"));
+    app.event(point(2, 1, "1:4"));
+    paint_at(&mut app, 1000);
+    let pill = app.ui.scene().page_pill.as_ref().expect("pill");
+    assert!(pill.rect.x >= page.x && pill.rect.right() <= page.right());
+    assert!(pill.rect.y >= page.y && pill.rect.bottom() <= page.bottom());
+}
+
+#[test]
+fn cursors_only_drawn_for_the_showing_tab() {
+    let mut app = three_agent_task(&["https://a.example", "https://b.example"]);
+    app.model.page_items = vec![
+        PageItem {
+            tab: TabId(1),
+            element: "1:1".to_string(),
+            rect: Rect::new(100.0, 100.0, 120.0, 32.0),
+        },
+        PageItem {
+            tab: TabId(2),
+            element: "2:1".to_string(),
+            rect: Rect::new(150.0, 150.0, 120.0, 32.0),
+        },
+    ];
+    app.event(point(0, 1, "1:1"));
+    app.event(point(1, 2, "2:1"));
+
+    assert!(app.ui.scene().page_element(TabId(1), "1:1").is_some());
+    assert!(app.ui.scene().page_element(TabId(2), "2:1").is_none());
+    assert_eq!(app.ui.scene().page_pill.as_ref().expect("pill").count, 1);
+
+    app.model.active_tab = Some(TabId(2));
+    app.layout();
+    assert!(app.ui.scene().page_element(TabId(1), "1:1").is_none());
+    assert!(app.ui.scene().page_element(TabId(2), "2:1").is_some());
+    assert_eq!(app.ui.scene().page_pill.as_ref().expect("pill").count, 1);
+    paint_at(&mut app, 1000);
+}
+
+#[test]
+fn page_pause_is_discoverable_by_position_in_access_tree() {
+    for (width, height) in [SIZE, MIN_WINDOW] {
+        for panel_open in [true, false] {
+            let mut app = three_agent_task(&["https://a.example"]);
+            app.event(point(0, 1, "1:1"));
+            app.event(point(1, 1, "1:2"));
+            if !panel_open {
+                app.click(Target::CloseAi);
+            }
+            app.ui.layout(width, height, &app.model);
+            let tree = access_tree(&app.ui, &app.model, 1.0);
+            let pill = app.ui.scene().page_pill.as_ref().expect("pill");
+            let (bx, by) = pill.button.center();
+            let id = node_at(&tree, bx, by).expect("button node at center");
+            assert_eq!(
+                target_for_node(&app.ui, id),
+                Some(Target::PagePause),
+                "{width}x{height} panel_open={panel_open}"
+            );
+            let node = tree.nodes.iter().find(|(one, _)| *one == id).expect("node");
+            assert_eq!(
+                node.1.label(),
+                Some(pill.button_label),
+                "{width}x{height} panel_open={panel_open}"
+            );
+
+            // Text area of the pill resolves to the pill status node, not an empty void.
+            let tx = pill.rect.x + 18.0;
+            let ty = pill.rect.center().1;
+            let tid = node_at(&tree, tx, ty).expect("pill node at text");
+            let tnode = tree
+                .nodes
+                .iter()
+                .find(|(one, _)| *one == tid)
+                .expect("status node");
+            assert_eq!(
+                tnode.1.label(),
+                Some(pill.status_label.as_str()),
+                "{width}x{height} panel_open={panel_open}"
+            );
+        }
+    }
+}

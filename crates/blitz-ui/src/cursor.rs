@@ -118,6 +118,11 @@ impl PageCursor {
     }
 
     #[must_use]
+    pub const fn is_leaving(&self) -> bool {
+        self.leaving.is_some()
+    }
+
+    #[must_use]
     pub fn opacity(&self, now: Instant) -> f32 {
         self.leaving.map_or(1.0, |since| {
             let gone = now.saturating_duration_since(since).as_secs_f32() / EXIT.as_secs_f32();

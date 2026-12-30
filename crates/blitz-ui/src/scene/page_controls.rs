@@ -8,6 +8,7 @@ use super::{
     LABEL, PopoverEntry, PopoverView, ROW_HEIGHT, Region, Row, RowAction, STATUS_TEXT, Scene,
     Target,
 };
+use crate::agent::TaskStatus;
 use crate::geometry::Rect;
 use crate::model::{PageDropdown, UiModel};
 use crate::state::{PopoverKind, UiState};
@@ -36,6 +37,14 @@ pub(crate) const MESSAGE_LINE: f32 = 20.0;
 const MAX_MESSAGE_HEIGHT: f32 = 240.0;
 const DIALOG_BUTTON_WIDTH: f32 = 96.0;
 
+const PILL_HEIGHT: f32 = 44.0;
+const PILL_BOTTOM_MARGIN: f32 = 24.0;
+const PILL_TOP_MARGIN: f32 = 8.0;
+const PILL_AVOID_GAP: f32 = 12.0;
+pub(crate) const PILL_PAD_LEFT: f32 = 18.0;
+pub(crate) const PILL_PAD_RIGHT: f32 = 8.0;
+pub(crate) const PILL_GAP: f32 = 14.0;
+
 /// A page's pop-up. Only the text in it is the page's.
 #[derive(Debug, Clone)]
 pub struct DialogView {
@@ -50,6 +59,22 @@ pub struct DialogView {
     pub field: Option<Rect>,
     pub ok: Rect,
     pub cancel: Option<Rect>,
+}
+
+/// The floating pill showing how many agents are on the showing page, with Pause / Resume.
+#[derive(Debug, Clone)]
+pub struct PagePillView {
+    pub rect: Rect,
+    /// How many agents have a cursor on the showing tab.
+    pub count: usize,
+    /// e.g. `"2 agents on this page"` or `"1 agent on this page"`.
+    pub label: String,
+    /// Screen-reader label including paused state when paused.
+    pub status_label: String,
+    /// `"Pause"` or `"Resume"`.
+    pub button_label: &'static str,
+    pub button: Rect,
+    pub paused: bool,
 }
 
 /// One line of the list, before it is laid out.
@@ -164,6 +189,121 @@ pub(crate) fn dialog_heading(site: &str, width: f32, text: &mut TextEngine) -> S
 }
 
 impl Scene {
+    pub(super) fn place_page_pill(
+        &mut self,
+        model: &UiModel,
+        state: &UiState,
+        text: &mut TextEngine,
+    ) {
+        let Some(task) = state.active_task() else {
+            return;
+        };
+        let Some(tab) = model.active_tab else {
+            return;
+        };
+        if self.start.is_some() || self.page_error.is_some() || !state.shared_tabs.contains(&tab) {
+            return;
+        }
+        let mut agents = Vec::new();
+        let mut outlined = Vec::new();
+        for cursor in &state.cursors {
+            if cursor.is_leaving() || cursor.tab != tab || cursor.agent >= task.agents.len() {
+                continue;
+            }
+            if !agents.contains(&cursor.agent) {
+                agents.push(cursor.agent);
+            }
+            if let Some(rect) = self.page_element(tab, &cursor.element)
+                && [rect.x, rect.y, rect.w, rect.h]
+                    .into_iter()
+                    .all(f32::is_finite)
+                && rect.w > 0.0
+                && rect.h > 0.0
+            {
+                outlined.push(rect.inset(-4.0));
+            }
+        }
+        let count = agents.len();
+        if count == 0 {
+            return;
+        }
+        let page = self.visible_page();
+        if page.w <= 0.0 || page.h <= 0.0 {
+            return;
+        }
+        let paused = task.status() == TaskStatus::Paused;
+        let label = if count == 1 {
+            "1 agent on this page".to_string()
+        } else {
+            format!("{count} agents on this page")
+        };
+        let status_label = if paused {
+            format!("{label}, paused")
+        } else {
+            label.clone()
+        };
+        let button_label = if paused { "Resume" } else { "Pause" };
+        let btn_text_w = text.width("Pause", LABEL).max(text.width("Resume", LABEL));
+        let btn_w = (btn_text_w + 28.0).ceil();
+        let h = PILL_HEIGHT;
+        let max_w = (page.w - 16.0).max(0.0);
+        let chrome_w = PILL_PAD_LEFT + PILL_GAP + 1.0 + PILL_GAP + btn_w + PILL_PAD_RIGHT;
+        let text_room = (max_w - chrome_w).max(0.0);
+        let fitted = text.fit(&label, LABEL, text_room);
+        let w = (chrome_w + text.width(&fitted, LABEL).ceil()).min(max_w);
+        let x = (page.x + (page.w - w) / 2.0).round();
+        let mut y = (page.bottom() - PILL_BOTTOM_MARGIN - h).round();
+
+        let overlaps = |a: Rect, b: Rect| {
+            a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
+        };
+        let min_y = page.y + PILL_TOP_MARGIN;
+        for _ in 0..=outlined.len() {
+            let candidate = Rect::new(x, y, w, h);
+            let hit = outlined
+                .iter()
+                .filter(|item| overlaps(candidate, **item))
+                .map(|item| item.y)
+                .reduce(f32::min);
+            let Some(top) = hit else {
+                break;
+            };
+            let next = (top - PILL_AVOID_GAP - h).round().max(min_y);
+            if next >= y {
+                break;
+            }
+            y = next;
+        }
+        let y = y.clamp(page.y, (page.bottom() - h).max(page.y));
+        let rect = Rect::new(x, y, w, h);
+        let button_w = btn_w.min(rect.w);
+        let button = Rect::new(
+            (rect.right() - PILL_PAD_RIGHT - button_w).max(rect.x),
+            y,
+            button_w,
+            h,
+        );
+        // Surface before button so the button is never occluded in hit testing or a11y.
+        self.regions.push(Region {
+            target: None,
+            rect,
+            role: Role::Status,
+            label: status_label.clone(),
+            enabled: true,
+            selected: None,
+        });
+        self.add(Target::PagePause, button, Role::Button, button_label);
+        self.page_pill = Some(PagePillView {
+            rect,
+            count,
+            label: fitted,
+            status_label,
+            button_label,
+            button,
+            paused,
+        });
+    }
+
     pub(super) fn place_dialog(&mut self, state: &UiState) {
         let Some(dialog) = &state.dialog else {
             return;

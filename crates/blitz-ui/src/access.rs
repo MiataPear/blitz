@@ -6,6 +6,7 @@ use accesskit::{
     Action, Live, Node, NodeId, Rect as AccessRect, Role, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
 
+use crate::agent::{StepState, TaskStatus};
 use crate::geometry::Rect;
 use crate::model::UiModel;
 use crate::scene::{Region, Target};
@@ -17,6 +18,9 @@ const STATUS: NodeId = NodeId(2);
 const CLOCK: NodeId = NodeId(4);
 const MENU: NodeId = NodeId(6);
 const DIALOG: NodeId = NodeId(8);
+const PILL: NodeId = NodeId(10);
+/// Task progress nodes use even ids from here upward so they never collide with control ids.
+const FIRST_PROGRESS: u64 = 12;
 
 /// Stable node id for a target, so screen readers can track a control across frames.
 fn node_id(target: Target) -> NodeId {
@@ -41,6 +45,45 @@ pub fn target_for_node(ui: &Ui, id: NodeId) -> Option<Target> {
 pub fn access_tree(ui: &Ui, model: &UiModel, scale: f64) -> TreeUpdate {
     let mut nodes = Vec::new();
     let mut children = Vec::new();
+    // Non-live agent and step progress, before interactive controls so nothing is occluded.
+    if let (Some(ai), Some(task)) = (&ui.scene().ai, ui.state.tasks.last())
+        && let Some(view) = ai.tasks.last()
+    {
+        let mut next_id = FIRST_PROGRESS;
+        let paused = task.status() == TaskStatus::Paused;
+        let mut push_label = |label: String, rect: Rect| {
+            let id = NodeId(next_id);
+            next_id += 2;
+            let mut node = Node::new(Role::Label);
+            node.set_label(label);
+            if let Some(clipped) = clip_rect(rect, ai.conversation) {
+                node.set_bounds(bounds(clipped, scale));
+            }
+            children.push(id);
+            nodes.push((id, node));
+        };
+        for (rect, agent) in view.agents.iter().zip(&task.agents) {
+            let activity = if paused {
+                "Paused"
+            } else if agent.activity.is_empty() {
+                "Waiting"
+            } else {
+                agent.activity.as_str()
+            };
+            push_label(format!("{}: {activity}", agent.name), *rect);
+        }
+        for (rect, step) in view.steps.iter().zip(&task.steps) {
+            let state = match step.state {
+                StepState::Waiting => "waiting",
+                StepState::Running if paused => "paused",
+                StepState::Running => "running",
+                StepState::Done => "done",
+                StepState::Flagged => "flagged",
+            };
+            push_label(format!("{}, {state}", step.label), *rect);
+        }
+    }
+
     // A right-click menu or a dropdown's list is on top, so everything after it is one of its rows.
     let mut menu: Option<(&Region, Vec<NodeId>)> = None;
     let mut in_dialog = Vec::new();
@@ -64,6 +107,18 @@ pub fn access_tree(ui: &Ui, model: &UiModel, scale: f64) -> TreeUpdate {
         match &mut menu {
             Some((_, rows)) => rows.push(id),
             None if target.is_in_dialog() => in_dialog.push(id),
+            None if target == Target::PagePause => {
+                if let Some(pill) = &ui.scene().page_pill {
+                    let mut node = Node::new(Role::Status);
+                    node.set_label(pill.status_label.clone());
+                    node.set_bounds(bounds(pill.rect, scale));
+                    node.set_children(vec![id]);
+                    children.push(PILL);
+                    nodes.push((PILL, node));
+                } else {
+                    children.push(id);
+                }
+            }
             None => children.push(id),
         }
         nodes.push((id, describe(ui, region, target, scale)));
@@ -108,6 +163,14 @@ pub fn access_tree(ui: &Ui, model: &UiModel, scale: f64) -> TreeUpdate {
         tree_id: TreeId::ROOT,
         focus: ui.focused().map_or(ROOT, node_id),
     }
+}
+
+fn clip_rect(rect: Rect, clip: Rect) -> Option<Rect> {
+    let x0 = rect.x.max(clip.x);
+    let y0 = rect.y.max(clip.y);
+    let x1 = rect.right().min(clip.right());
+    let y1 = rect.bottom().min(clip.bottom());
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 fn bounds(rect: Rect, scale: f64) -> AccessRect {

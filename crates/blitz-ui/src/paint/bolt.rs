@@ -6,7 +6,7 @@ use crate::agent::{Agent, CursorStyle, Step, StepState, Task, TaskStatus};
 use crate::butterfly::Mood;
 use crate::geometry::{Corner, Rect};
 use crate::icons::Icon;
-use crate::paint::expenses::cursor_path;
+use crate::paint::cursors::{cursor_path, half_cursor_path};
 use crate::paint::{BODY_COLUMNS, BUTTERFLY, BUTTERFLY_COLUMNS, CELL, Painter};
 use crate::scene::{
     AiPanel, BODY_TEXT, CAPTION_TEXT, LABEL, MESSAGE_TEXT, MORE_BELOW, READING_LINE, READING_TEXT,
@@ -142,19 +142,25 @@ impl<R: Renderer> Painter<'_, R> {
         self.text(&activity, LABEL, theme::TEXT_SECONDARY, left, top);
     }
 
-    /// The agent's own pointer: solid or outlined, so agents differ without colour.
+    /// The agent's own pointer: solid, outlined, or half-filled, so agents differ without colour.
     fn agent_cursor(&mut self, x: f32, y: f32, style: CursorStyle) {
         let path = cursor_path(x, y, 1.0);
+        let stroke = Paint::color(theme::ACCENT_MAIN)
+            .with_line_width(1.3)
+            .with_line_join(LineJoin::Round);
         match style {
             CursorStyle::Solid => {
-                let paint = Paint::color(theme::ACCENT_MAIN);
-                self.canvas.fill_path(&path, &paint);
+                self.canvas
+                    .fill_path(&path, &Paint::color(theme::ACCENT_MAIN));
             }
             CursorStyle::Outlined => {
-                let paint = Paint::color(theme::ACCENT_MAIN)
-                    .with_line_width(1.3)
-                    .with_line_join(LineJoin::Round);
-                self.canvas.stroke_path(&path, &paint);
+                self.canvas.stroke_path(&path, &stroke);
+            }
+            CursorStyle::Half => {
+                let left = half_cursor_path(x, y, 1.0);
+                self.canvas
+                    .fill_path(&left, &Paint::color(theme::ACCENT_MAIN));
+                self.canvas.stroke_path(&path, &stroke);
             }
         }
     }

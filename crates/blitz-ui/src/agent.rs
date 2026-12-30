@@ -39,6 +39,7 @@ fn cut(mut text: String, most: usize) -> String {
 pub enum CursorStyle {
     Solid,
     Outlined,
+    Half,
 }
 
 /// One agent and what it is doing right now.

@@ -1,15 +1,15 @@
-//! The sample expenses page, and the agents' cursors on any page.
+//! The sample expenses page.
 
-use femtovg::{Color, LineJoin, Paint, Path, Renderer};
+use femtovg::{Color, Renderer};
 
-use crate::agent::CursorStyle;
 use crate::cursor::PageCursor;
 use crate::expenses::{ExpensesPage, dollars};
 use crate::geometry::{Corner, Rect};
 use crate::icons::Icon;
 use crate::paint::Painter;
+use crate::paint::cursors::grey;
 use crate::scene::{BODY_TEXT, CAPTION_TEXT, ExpensesView, LABEL, PANEL_HEADING, PANEL_TITLE};
-use crate::theme::{mix, with_alpha};
+use crate::theme::mix;
 
 // A website brings its own colours; this one is light, as most are.
 const PAPER: Color = Color::white();
@@ -18,36 +18,6 @@ const QUIET: Color = grey(0.38);
 const RULE: Color = grey(0.85);
 const TINT: Color = grey(0.96);
 const MARKED: Color = grey(0.91);
-
-/// Widest name beside a cursor. A model chooses it.
-const MAX_NAME: f32 = 180.0;
-
-const fn grey(v: f32) -> Color {
-    Color {
-        r: v,
-        g: v,
-        b: v,
-        a: 1.0,
-    }
-}
-
-/// The pointer's outline with its tip at `(x, y)`.
-pub(crate) fn cursor_path(x: f32, y: f32, scale: f32) -> Path {
-    let mut path = Path::new();
-    path.move_to(x, y);
-    for (px, py) in [
-        (0.0, 13.0),
-        (3.6, 9.9),
-        (5.9, 14.6),
-        (8.1, 13.5),
-        (5.9, 9.0),
-        (10.4, 8.7),
-    ] {
-        path.line_to(x + px * scale, y + py * scale);
-    }
-    path.close();
-    path
-}
 
 impl<R: Renderer> Painter<'_, R> {
     pub(crate) fn expenses_page(&mut self, view: &ExpensesView, page: &ExpensesPage) {
@@ -120,7 +90,7 @@ impl<R: Renderer> Painter<'_, R> {
             let ring = c.click(self.now).filter(|_| c.element == element)?;
             Some(1.0 - ring)
         };
-        self.ui.cursors.iter().find_map(press).unwrap_or(0.0)
+        self.ui.state.cursors.iter().find_map(press).unwrap_or(0.0)
     }
 
     fn expenses_table(&mut self, view: &ExpensesView, page: &ExpensesPage) {
@@ -172,103 +142,5 @@ impl<R: Renderer> Painter<'_, R> {
             rect.x + 16.0
         };
         self.text(&value, LABEL, color, x, rect.y + 12.0);
-    }
-
-    /// Every agent's cursor on the page being shown, above its content.
-    pub(crate) fn page_cursors(&mut self) {
-        let Some(task) = self.ui.state.tasks.last() else {
-            return;
-        };
-        let agents = task.agents.clone();
-        let page = self.scene.page;
-        let still = self.ui.state.reduced_motion;
-        for cursor in self.ui.cursors.clone() {
-            let element = self.scene.page_element(cursor.tab, &cursor.element);
-            if let (Some(element), Some(agent)) = (element, agents.get(cursor.agent)) {
-                let to = PageCursor::tip(element);
-                let to = (to.0 - page.x, to.1 - page.y);
-                let (x, y) = cursor.position(to, still, self.now);
-                self.canvas.save();
-                self.canvas.set_global_alpha(cursor.opacity(self.now));
-                if still || cursor.arrived(self.now) {
-                    let width = match agent.cursor {
-                        CursorStyle::Solid => 2.0,
-                        CursorStyle::Outlined => 1.0,
-                    };
-                    // Follow the element's own shape: buttons here are round, the rest is not.
-                    let sample = self.scene.expenses.is_some();
-                    let round = sample && matches!(cursor.element.as_str(), "submit" | "export");
-                    let (gap, radius) = if round {
-                        (3.0, element.h / 2.0 + 3.0)
-                    } else {
-                        (1.0, 6.0)
-                    };
-                    if !sample {
-                        // A light edge keeps the outline visible on dark pages.
-                        let halo = element.inset(-gap - 1.0);
-                        self.outline(halo, radius + 1.0, PAPER, width + 2.0);
-                    }
-                    self.outline(element.inset(-gap), radius, INK, width);
-                }
-                let tip = (page.x + x, page.y + y);
-                self.page_cursor(tip, &agent.name, agent.cursor, &cursor);
-                self.canvas.restore();
-            }
-        }
-    }
-
-    /// Dark with a light rim, or light with a dark rim: both show on any page.
-    fn page_cursor(
-        &mut self,
-        (x, y): (f32, f32),
-        name: &str,
-        style: CursorStyle,
-        cursor: &PageCursor,
-    ) {
-        if let Some(ring) = cursor
-            .click(self.now)
-            .filter(|_| !self.ui.state.reduced_motion)
-        {
-            let mut path = Path::new();
-            path.circle(x, y, 4.0 + 16.0 * ring);
-            let paint = Paint::color(with_alpha(INK, 0.6 * (1.0 - ring))).with_line_width(2.0);
-            self.canvas.stroke_path(&path, &paint);
-        }
-        let (fill, rim) = match style {
-            CursorStyle::Solid => (INK, PAPER),
-            CursorStyle::Outlined => (PAPER, INK),
-        };
-        let path = cursor_path(x, y, 1.35);
-        let stroke = |color, width| {
-            Paint::color(color)
-                .with_line_width(width)
-                .with_line_join(LineJoin::Round)
-        };
-        // A light halo keeps the dark rim visible on dark pages.
-        self.canvas.stroke_path(&path, &stroke(PAPER, 5.0));
-        self.canvas.stroke_path(&path, &stroke(rim, 3.0));
-        self.canvas.fill_path(&path, &Paint::color(fill));
-
-        let mut label = self.ui.text.fit(name, LABEL, MAX_NAME);
-        if cursor.is_held() {
-            label.push_str(", paused");
-        }
-        let w = self.ui.text.width(&label, LABEL).ceil() + 20.0;
-        let view = self.scene.visible_page();
-        // Below and to the right, or on the other side near an edge.
-        let left = if x + 12.0 + w > view.right() - 4.0 {
-            (x - w - 4.0).max(view.x + 4.0)
-        } else {
-            x + 12.0
-        };
-        let top = if y + 44.0 > view.bottom() {
-            y - 30.0
-        } else {
-            y + 18.0
-        };
-        let tag = Rect::new(left, top, w, 24.0);
-        self.rounded(tag.inset(-1.5), 13.5, PAPER);
-        self.bordered(tag, 12.0, fill, INK, 1.0);
-        self.text(&label, LABEL, rim, tag.x + 10.0, tag.y + 4.0);
     }
 }

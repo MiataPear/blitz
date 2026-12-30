@@ -254,6 +254,8 @@ pub struct UiState {
     pub(crate) menu_anchor: Rect,
     /// The clipboard has text. The app checks when a text field's menu opens.
     pub can_paste: bool,
+    /// Agents' cursors, at most one each.
+    pub(crate) cursors: Vec<PageCursor>,
 }
 
 impl Default for UiState {
@@ -294,6 +296,7 @@ impl Default for UiState {
             dialog_answer: TextField::default(),
             menu_anchor: Rect::default(),
             can_paste: true,
+            cursors: Vec::new(),
         }
     }
 }
@@ -408,10 +411,17 @@ impl UiState {
             return Some("Task paused".to_string());
         }
         let step = task.steps.iter().find(|s| s.state == StepState::Running);
-        Some(step.map_or_else(
-            || "Bolt is working".to_string(),
-            |step| format!("Bolt is working: {}", step.label),
-        ))
+        let working = task
+            .agents
+            .iter()
+            .find(|a| !a.activity.is_empty())
+            .map(|a| format!("{}: {}", a.name, a.activity));
+        Some(match (step, working) {
+            (Some(step), Some(agent)) => format!("Bolt is working: {}. {agent}", step.label),
+            (Some(step), None) => format!("Bolt is working: {}", step.label),
+            (None, Some(agent)) => format!("Bolt is working: {agent}"),
+            (None, None) => "Bolt is working".to_string(),
+        })
     }
 
     fn chat_announcement(&self) -> Option<String> {
@@ -465,8 +475,6 @@ pub struct Ui {
     pub(crate) wallpaper_time: f32,
     wallpaper_tick: Option<Instant>,
     pub(crate) voice_motion: Transition,
-    /// Agents' cursors, at most one each.
-    pub(crate) cursors: Vec<PageCursor>,
     pub(crate) bolt_time: f32,
     /// What spinners measure their turn from.
     pub(crate) started: Instant,
@@ -517,7 +525,6 @@ impl Ui {
             wallpaper_time: 0.0,
             wallpaper_tick: None,
             voice_motion: Transition::at(0.0),
-            cursors: Vec::new(),
             bolt_time: 0.0,
             started: Instant::now(),
             bolt_wings: None,
@@ -1658,7 +1665,7 @@ impl Ui {
             Target::AiMenu => self.toggle_model_menu(model, now),
             Target::Connect => self.connect(model),
             Target::ConnectCancel => self.cancel_connect(),
-            Target::AiPause => self.toggle_pause(),
+            Target::AiPause | Target::PagePause => self.toggle_pause(),
             Target::AiStop => {
                 // Real agents may have sent something already, with an OK.
                 let why = if model.agents_ready {
@@ -2109,8 +2116,8 @@ impl Ui {
             return;
         }
         let page = self.scene.page;
-        let old = self.cursors.iter().position(|c| c.agent == agent);
-        let old = old.map(|at| self.cursors.remove(at));
+        let old = self.state.cursors.iter().position(|c| c.agent == agent);
+        let old = old.map(|at| self.state.cursors.remove(at));
         // The place of an item on a real page may only be known from the next frame on.
         let is_showing =
             self.scene.web_tab == Some(tab) || self.scene.page_element(tab, &element).is_some();
@@ -2127,7 +2134,8 @@ impl Ui {
             let visible = self.scene.visible_page();
             Some((visible.w + 20.0, visible.h * 0.5))
         };
-        self.cursors
+        self.state
+            .cursors
             .push(PageCursor::new(agent, tab, element, click, from, now));
     }
 
@@ -2135,17 +2143,17 @@ impl Ui {
     /// their tab is no longer shared.
     pub(crate) fn sync_cursors(&mut self, now: Instant) {
         let status = self.state.active_task().map(Task::status);
-        for cursor in &mut self.cursors {
+        for cursor in &mut self.state.cursors {
             if status.is_none() || !self.state.shared_tabs.contains(&cursor.tab) {
                 cursor.leave(now);
             }
             cursor.hold(status == Some(TaskStatus::Paused), now);
         }
-        self.cursors.retain(|cursor| !cursor.is_gone(now));
+        self.state.cursors.retain(|cursor| !cursor.is_gone(now));
     }
 
     fn cursors_move(&self, now: Instant) -> bool {
-        self.cursors.iter().any(|cursor| {
+        self.state.cursors.iter().any(|cursor| {
             cursor.moves(now)
                 && self
                     .scene
@@ -2157,7 +2165,7 @@ impl Ui {
     /// The agents' cursors.
     #[must_use]
     pub fn cursors(&self) -> &[PageCursor] {
-        &self.cursors
+        &self.state.cursors
     }
 
     /// Show a one-off message above the chat bar.

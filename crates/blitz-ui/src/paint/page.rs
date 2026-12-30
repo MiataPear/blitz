@@ -28,6 +28,7 @@ impl<R: Renderer> Painter<'_, R> {
             self.page_placeholder(page);
         }
         self.page_cursors();
+        self.page_pill();
         self.canvas.restore();
     }
 

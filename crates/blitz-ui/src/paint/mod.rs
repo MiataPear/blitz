@@ -6,6 +6,7 @@ mod chats;
 mod chrome;
 mod composer;
 mod connect;
+mod cursors;
 mod expenses;
 mod page;
 mod page_controls;
@@ -606,6 +607,7 @@ impl<R: Renderer> Painter<'_, R> {
                     theme::RADIUS_ROW
                 }
                 Target::Send => 18.0,
+                Target::PagePause => 15.0,
                 _ => theme::RADIUS_CARD,
             };
             let rect = region.rect.inset(1.0);

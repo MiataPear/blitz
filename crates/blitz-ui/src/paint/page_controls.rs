@@ -1,14 +1,58 @@
-//! Pop-ups of web pages.
+//! Pop-ups of web pages and the floating pill showing active agents.
 
 use femtovg::{Color, Renderer};
 
 use crate::geometry::{Corner, Rect};
 use crate::paint::Painter;
-use crate::scene::page_controls::{DialogView, MESSAGE_LINE};
-use crate::scene::{BODY_TEXT, READING_TEXT, STATUS_TEXT, Target};
+use crate::paint::cursors::grey;
+use crate::scene::page_controls::{DialogView, MESSAGE_LINE, PILL_GAP, PILL_PAD_LEFT};
+use crate::scene::{BODY_TEXT, LABEL, READING_TEXT, STATUS_TEXT, Target};
 use crate::theme;
 
 impl<R: Renderer> Painter<'_, R> {
+    pub(crate) fn page_pill(&mut self) {
+        let Some(view) = self.scene.page_pill.clone() else {
+            return;
+        };
+        let rect = view.rect;
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let radius = rect.h / 2.0;
+        self.drop_shadow(rect, radius, 16.0, 0.30);
+        // Dark grey capsule with a mid-grey edge reads clearly on both white and black pages.
+        self.card(rect, radius, grey(0.11), grey(0.45), 1.0);
+        let text_x = rect.x + PILL_PAD_LEFT;
+        let text_y = rect.y + (rect.h - LABEL.line_height()) / 2.0;
+        let text_w = self.text(&view.label, LABEL, grey(0.96), text_x, text_y);
+        let divider_x = text_x + text_w + PILL_GAP;
+        if divider_x + 1.0 < view.button.x {
+            self.rect(
+                Rect::new(divider_x, rect.y + (rect.h - 20.0) / 2.0, 1.0, 20.0),
+                grey(0.32),
+            );
+        }
+        let (cx, cy) = view.button.center();
+        let visual = Rect::centered(cx, cy, view.button.w, 30.0);
+        let hovered = self.hovered(Target::PagePause);
+        let (fill, ink) = if view.paused {
+            (if hovered { grey(0.84) } else { grey(0.95) }, grey(0.07))
+        } else {
+            (if hovered { grey(0.30) } else { grey(0.20) }, grey(0.96))
+        };
+        let scale = self.press_scale(Target::PagePause);
+        self.scaled((cx, cy), scale, |p| {
+            p.shape(visual, 15.0, Corner::Round, fill);
+            p.text_centered(
+                view.button_label,
+                LABEL,
+                ink,
+                cx,
+                visual.y + (visual.h - LABEL.line_height()) / 2.0,
+            );
+        });
+    }
+
     pub(crate) fn dialog(&mut self, view: &DialogView) {
         let page = view.page;
         self.canvas.save();

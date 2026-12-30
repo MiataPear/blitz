@@ -117,6 +117,10 @@ impl Capture {
             });
         }
         for (index, (title, url)) in TABS.into_iter().enumerate() {
+            let (title, url) = match (&self.url, index) {
+                (Some(live), 1) => ("Receipt check", live.as_str()),
+                _ => (title, url),
+            };
             backend.dispatch(BrowserCommand::OpenTab {
                 url: url.to_string(),
                 title: Some(title.to_string()),
@@ -158,7 +162,7 @@ impl Capture {
             ui.state.prompt.set(SAMPLE_TASK);
             return;
         }
-        if self.url.is_some() {
+        if self.url.is_some() && !matches!(self.scene.as_str(), "agents-three" | "agents-paused") {
             return;
         }
         // Far enough back that every transition has already finished.
@@ -170,7 +174,7 @@ impl Capture {
             "page" | "right-page" | "address-in-doubt" | "page-error" | "ai-one-tab"
             | "ai-two-tabs" | "ai-reading" | "ai-answer" | "ai-error" | "page-dropdown"
             | "page-dialog" | "task-start" | "task-cursor" | "task-approval"
-            | "task-approval-long" | "task-answered" => 1,
+            | "task-approval-long" | "task-answered" | "agents-three" | "agents-paused" => 1,
             _ if self.works_on_expenses() => backend.model.tabs.len() - 1,
             _ => 0,
         };
@@ -249,6 +253,7 @@ impl Capture {
                     message: "What name should appear on your subscription?".to_string(),
                 });
             }
+            scene if scene.starts_with("agents-") => stage_agents(ui, model, past, scene),
             scene if scene.starts_with("right-") => stage_right_click(ui, model, past, scene),
             scene if scene.starts_with("bolt-") => stage_bolt(ui, model, past, scene),
             scene if scene.starts_with("task-") => stage_task(ui, model, past, scene),
@@ -550,6 +555,107 @@ fn stage_chat(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: 
         }
         "chat-menu" => ui.open_popover(PopoverKind::Assistant, past),
         _ => {}
+    }
+}
+
+/// Three agents working on the same page with all three cursor styles and the page pill.
+fn stage_agents(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &str) {
+    stage_chat(ui, model, past, scene);
+    model.pages_ready = true;
+    let tab = model.tabs[1].id;
+    ui.state.shared_tabs = vec![tab];
+    let size = ui.scene().size;
+    settle(ui, model, size);
+    ui.state.conversation = vec![
+        Message {
+            from_user: true,
+            text: "Check the Q4 receipts and compare them against the travel policy.".to_string(),
+            ..Message::default()
+        },
+        Message {
+            text: "Three agents are checking the page together.".to_string(),
+            ..Message::default()
+        },
+    ];
+    let _ = ui.start_task(past);
+    model.page_items = vec![
+        PageItem {
+            tab,
+            element: "1:1".to_string(),
+            rect: Rect::new(120.0, 140.0, 190.0, 40.0),
+        },
+        PageItem {
+            tab,
+            element: "1:2".to_string(),
+            rect: Rect::new(410.0, 290.0, 210.0, 40.0),
+        },
+        PageItem {
+            tab,
+            element: "1:3".to_string(),
+            rect: Rect::new(690.0, 440.0, 190.0, 40.0),
+        },
+    ];
+    let events = vec![
+        AgentEvent::Planned {
+            agents: vec![
+                Agent {
+                    name: "Verifier".to_string(),
+                    activity: "Matching totals".to_string(),
+                    cursor: CursorStyle::Solid,
+                },
+                Agent {
+                    name: "Exporter".to_string(),
+                    activity: "Reading receipts".to_string(),
+                    cursor: CursorStyle::Outlined,
+                },
+                Agent {
+                    name: "Reviewer".to_string(),
+                    activity: "Checking policy".to_string(),
+                    cursor: CursorStyle::Half,
+                },
+            ],
+            steps: vec![
+                "Read receipts".to_string(),
+                "Match totals".to_string(),
+                "Prepare summary".to_string(),
+            ],
+        },
+        AgentEvent::Step {
+            index: 0,
+            label: "Read receipts".to_string(),
+            state: StepState::Done,
+        },
+        AgentEvent::Step {
+            index: 1,
+            label: "Match totals".to_string(),
+            state: StepState::Running,
+        },
+        AgentEvent::Point {
+            agent: 0,
+            tab,
+            element: "1:1".to_string(),
+            click: false,
+        },
+        AgentEvent::Point {
+            agent: 1,
+            tab,
+            element: "1:2".to_string(),
+            click: false,
+        },
+        AgentEvent::Point {
+            agent: 2,
+            tab,
+            element: "1:3".to_string(),
+            click: false,
+        },
+    ];
+    for event in events {
+        ui.agent_event(event, past);
+    }
+    settle(ui, model, size);
+    if scene == "agents-paused" {
+        ui.activate(Target::PagePause, model, past);
+        settle(ui, model, size);
     }
 }
 

@@ -39,7 +39,7 @@ pub use chats::{ChatList, ChatRow};
 pub use connect::{ConnectField, ConnectView};
 pub use context::{ContextMenu, FieldAction};
 pub use expenses::ExpensesView;
-pub use page_controls::DialogView;
+pub use page_controls::{DialogView, PagePillView};
 
 pub const LABEL: TextStyle = TextStyle::new(Face::Medium, 13.0);
 pub const ADDRESS_TEXT: TextStyle = TextStyle::new(Face::Regular, 14.0);
@@ -154,6 +154,8 @@ pub enum Target {
     DialogField,
     DialogOk,
     DialogCancel,
+    /// Pause or resume the active task from the pill on the page.
+    PagePause,
 }
 
 impl Target {
@@ -427,6 +429,7 @@ pub struct Scene {
     pub web_tab: Option<TabId>,
     /// The items of [`UiModel::page_items`] that show, in window coordinates.
     pub page_items: Vec<PageItem>,
+    pub page_pill: Option<PagePillView>,
     pub dialog: Option<DialogView>,
     pub suggestions: Option<SuggestionsView>,
     pub ai: Option<AiPanel>,
@@ -512,6 +515,7 @@ impl Scene {
                 .collect();
         }
         // Above the page, and below all that is Blitz's own.
+        scene.place_page_pill(model, state, text);
         scene.place_dialog(state);
         if state.ai_open {
             scene.place_ai(model, state, text);
@@ -1922,15 +1926,26 @@ const FORWARD_KEYS: &str = if cfg!(target_os = "macos") {
 /// The part of `rect` that shows in `page`, in window coordinates. A page says where its items are,
 /// so `rect` can be anything.
 fn on_page(rect: Rect, page: Rect) -> Option<Rect> {
-    let is_sound = [rect.x, rect.y, rect.w, rect.h]
-        .into_iter()
-        .all(f32::is_finite);
-    if !is_sound {
+    let is_sound = [
+        rect.x, rect.y, rect.w, rect.h, page.x, page.y, page.w, page.h,
+    ]
+    .into_iter()
+    .all(f32::is_finite);
+    if !is_sound || rect.w <= 0.0 || rect.h <= 0.0 || page.w <= 0.0 || page.h <= 0.0 {
         return None;
     }
-    let (left, top) = (rect.x.max(0.0), rect.y.max(0.0));
-    let (right, bottom) = (rect.right().min(page.w), rect.bottom().min(page.h));
-    (right > left && bottom > top).then(|| page.child(left, top, right - left, bottom - top))
+    let left = f64::from(rect.x).max(0.0);
+    let top = f64::from(rect.y).max(0.0);
+    let right = (f64::from(rect.x) + f64::from(rect.w)).min(f64::from(page.w));
+    let bottom = (f64::from(rect.y) + f64::from(rect.h)).min(f64::from(page.h));
+    (right > left && bottom > top).then(|| {
+        page.child(
+            left as f32,
+            top as f32,
+            (right - left) as f32,
+            (bottom - top) as f32,
+        )
+    })
 }
 
 /// Solve the window's bands and the toolbar's flexible address field with Taffy.

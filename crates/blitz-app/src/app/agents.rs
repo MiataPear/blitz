@@ -775,10 +775,10 @@ fn event(shown: Shown, steps: &[String]) -> AgentEvent {
             let agents = agents.into_iter().enumerate().map(|(index, name)| Agent {
                 name,
                 activity: String::new(),
-                cursor: if index == 1 {
-                    CursorStyle::Outlined
-                } else {
-                    CursorStyle::Solid
+                cursor: match index {
+                    1 => CursorStyle::Outlined,
+                    2 => CursorStyle::Half,
+                    _ => CursorStyle::Solid,
                 },
             });
             AgentEvent::Planned {
@@ -853,6 +853,7 @@ mod tests {
             CursorStyle::Outlined,
             "two at work look different"
         );
+        assert_eq!(looks[2], CursorStyle::Half, "three at work look different");
 
         let marks = [
             (StepMark::Running, StepState::Running),
