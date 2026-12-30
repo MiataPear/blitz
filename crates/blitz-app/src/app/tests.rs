@@ -987,6 +987,56 @@ fn a_stopped_task_hears_on_but_says_nothing_more() {
 }
 
 #[test]
+fn a_new_task_is_told_when_a_stopped_task_refuses_its_load() {
+    let mut play = Play::working();
+    play.click(1);
+    play.until("the click", |play| play.acts() == 1);
+    play.rig.press(Target::AiStop);
+    assert_eq!(play.rig.runner.count(), 1);
+    while !play.waiting.is_empty() {
+        play.waiting.pop_front();
+    }
+
+    // The new task starts, reads, and acts on the same tab while the old stopped task still guards it.
+    play.start();
+    assert_eq!(play.rig.runner.count(), 2);
+    play.reply("read_page", &json!({}));
+    play.until_asked();
+    play.click(1);
+    play.until("the second task's click", |play| play.acts() == 2);
+
+    let what = HeldWhat::Page {
+        url: "https://shop.example/next".to_string(),
+    };
+    play.report(PageNews::Held {
+        tab: play.tab,
+        id: HeldId(8),
+        what,
+    });
+    play.turn();
+    play.turn();
+
+    let refused = MockCall::AnswerHeld(HeldId(8), false);
+    assert!(play.engine.contains(&refused), "{:?}", play.engine);
+    let told_refused =
+        |input: &Input| matches!(input, Input::LoadRefused { tab, .. } if *tab == play.tab);
+    assert!(
+        play.rig.was_told(2, told_refused),
+        "new task was not told its load was refused: {:#?}",
+        play.rig.runner.log
+    );
+
+    // The new agent sees the explanation on its next model request.
+    play.rig.later(Duration::from_secs(1));
+    let next = play.next();
+    let seen = next.body["messages"].to_string();
+    assert!(
+        seen.contains("previous task was still shutting down") && seen.contains("try again"),
+        "{seen}"
+    );
+}
+
+#[test]
 fn a_stopped_task_stays_in_the_chat() {
     let mut play = Play::working();
     play.click(1);

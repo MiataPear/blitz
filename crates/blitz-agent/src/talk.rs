@@ -318,6 +318,14 @@ impl Talk {
         self.pending.retain(|note| note.about != Some(tab));
     }
 
+    /// Whether this conversation holds anything read from `tab`.
+    pub(crate) fn has_read(&self, tab: TabId) -> bool {
+        self.exchanges
+            .iter()
+            .flat_map(|exchange| &exchange.answers)
+            .any(|answer| answer.about == Some(tab))
+    }
+
     /// Everything to send for the next reply.
     pub fn messages(&mut self) -> Vec<Value> {
         let pending = std::mem::take(&mut self.pending);

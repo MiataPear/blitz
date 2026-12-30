@@ -343,6 +343,7 @@ impl Bolt<'_> {
                     self.runner.tasks.retain(|one| one.id != id);
                     if self.runner.current == Some(id) {
                         self.runner.current = None;
+                        self.runner.lines.clear();
                         self.finished(&result, &record);
                     }
                 }
@@ -591,10 +592,33 @@ impl Bolt<'_> {
                 self.agent_input(Input::Page(news));
                 return self.opened(tab, before);
             }
-            PageNews::Held { tab, id, .. } => match self.runner.guardian(*tab) {
+            PageNews::Held { tab, id, what } => match self.runner.guardian(*tab) {
                 // Only agents have loads held, and the one it was for is gone.
                 None => return self.backend.answer_held(*id, false),
-                task => task,
+                Some(task_id) => {
+                    let notify = self.runner.current.filter(|&current| {
+                        current != task_id
+                            && self
+                                .runner
+                                .task(current)
+                                .is_some_and(|task| task.guards(*tab))
+                    });
+                    self.tell_tabs(false);
+                    self.runner
+                        .inputs
+                        .push_back((Some(task_id), Input::Page(news.clone())));
+                    if let Some(current) = notify {
+                        self.runner.inputs.push_back((
+                            Some(current),
+                            Input::LoadRefused {
+                                tab: *tab,
+                                what: what.clone(),
+                            },
+                        ));
+                    }
+                    self.settle();
+                    return;
+                }
             },
             PageNews::Dialog { tab, .. } | PageNews::Dropdown { tab, .. } => {
                 match self.runner.guardian(*tab) {

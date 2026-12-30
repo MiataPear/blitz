@@ -1696,19 +1696,26 @@ fn history_is_followed_by_the_guard() {
 }
 
 #[test]
-fn a_plan_for_several_is_done_by_one() {
+fn a_plan_for_several_runs_separate_agents() {
     let mut plan = setup("Do it", vec![tab(1, "https://shop.com/")]);
     plan.plan.agents.push(Job {
         name: "Other".into(),
         work: "Write it down".into(),
     });
     let (_, out) = Task::start(plan.clone(), Instant::now());
-    assert_eq!(asks(&out), 1);
-    let Some(Output::Ask { messages, .. }) = out.last() else {
-        panic!("{out:?}");
-    };
-    let text = messages[1].to_string();
-    assert!(text.contains("Buy it") && text.contains("Write it down"));
+    assert_eq!(asks(&out), 2);
+    let ask_messages: Vec<(usize, String)> = out
+        .iter()
+        .filter_map(|one| match one {
+            Output::Ask {
+                agent, messages, ..
+            } => Some((*agent, messages[1].to_string())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ask_messages.len(), 2);
+    assert!(ask_messages[0].1.contains("Buy it") && !ask_messages[0].1.contains("Write it down"));
+    assert!(ask_messages[1].1.contains("Write it down") && !ask_messages[1].1.contains("Buy it"));
     plan.plan.agents.clear();
     plan.plan.steps = vec!["x".into(); 100];
     let (_, out) = Task::start(plan, Instant::now());
@@ -3296,4 +3303,682 @@ fn no_order_of_inputs_lets_anything_through() {
         seen.iter().zip(least).all(|(seen, least)| *seen >= least),
         "{seen:?}"
     );
+}
+
+// --- Several agents taking turns ----------------------------------------------------------------
+
+fn three_agents() -> Setup {
+    Setup {
+        request: "Do three jobs on the shop".into(),
+        plan: Plan {
+            agents: vec![
+                Job {
+                    name: "Buyer".into(),
+                    work: "Click first".into(),
+                },
+                Job {
+                    name: "Checker".into(),
+                    work: "Click second".into(),
+                },
+                Job {
+                    name: "Reader".into(),
+                    work: "Read the page".into(),
+                },
+            ],
+            steps: vec!["First".into(), "Second".into(), "Third".into()],
+        },
+        tabs: vec![tab(1, "https://shop.com/list")],
+        active: Some(TAB),
+        search: "https://google.com/search?q={}".into(),
+    }
+}
+
+fn two_agents() -> Setup {
+    Setup {
+        request: "Do two jobs on the shop".into(),
+        plan: Plan {
+            agents: vec![
+                Job {
+                    name: "One".into(),
+                    work: "Job one".into(),
+                },
+                Job {
+                    name: "Two".into(),
+                    work: "Job two".into(),
+                },
+            ],
+            steps: vec!["First".into(), "Second".into()],
+        },
+        tabs: vec![tab(1, "https://shop.com/list")],
+        active: Some(TAB),
+        search: "https://google.com/search?q={}".into(),
+    }
+}
+
+impl Play {
+    fn call_as(&mut self, agent: usize, name: &str, arguments: &Value) -> Vec<Output> {
+        self.calls += 1;
+        self.put(Input::Replied {
+            agent,
+            text: String::new(),
+            calls: vec![Call {
+                id: format!("call-{}", self.calls),
+                name: name.into(),
+                arguments: arguments.to_string(),
+            }],
+        })
+    }
+
+    fn messages_of(&self, agent: usize) -> Vec<Value> {
+        self.log
+            .iter()
+            .rev()
+            .find_map(|(_, out)| match out {
+                Output::Ask {
+                    agent: who,
+                    messages,
+                    ..
+                } if *who == agent => Some(messages.clone()),
+                _ => None,
+            })
+            .expect("asked")
+    }
+
+    fn told_to(&self, agent: usize) -> String {
+        self.messages_of(agent)
+            .into_iter()
+            .filter(|message| message["role"] != "assistant")
+            .filter_map(|message| message["content"].as_str().map(String::from))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn read_all(&mut self, count: usize) {
+        for agent in 0..count {
+            self.call_as(agent, "read_page", &json!({}));
+        }
+    }
+}
+
+fn activities_of(out: &[Output], agent: usize) -> Vec<String> {
+    out.iter()
+        .filter_map(|one| match one {
+            Output::Show(Shown::Activity { agent: who, text }) if *who == agent => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn agents_are_all_asked_at_once() {
+    let now = Instant::now();
+    let (_, out) = Task::start(three_agents(), now);
+    let asked: Vec<usize> = out
+        .iter()
+        .filter_map(|one| match one {
+            Output::Ask { agent, .. } => Some(*agent),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, [0, 1, 2]);
+    let planned = out.iter().find_map(|one| match one {
+        Output::Show(Shown::Planned { agents, .. }) => Some(agents.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        planned.as_deref(),
+        Some(
+            &[
+                "Buyer".to_string(),
+                "Checker".to_string(),
+                "Reader".to_string()
+            ][..]
+        )
+    );
+}
+
+#[test]
+fn two_clicks_never_overlap() {
+    let mut play = Play::starting(two_agents());
+    play.read_all(2);
+    play.answers = false;
+
+    let mut out = play.call_as(0, "click", &json!({"item": 1}));
+    out.extend(play.call_as(1, "click", &json!({"item": 2})));
+    assert!(
+        activities_of(&out, 1).contains(&"Waiting for its turn".to_string()),
+        "{out:?}"
+    );
+
+    // Answer agent 0's Locate and let the cursor travel to Act.
+    let loc0 = out
+        .iter()
+        .find_map(|one| match one {
+            Output::Page {
+                request,
+                what: PageRequest::Locate(at),
+                ..
+            } => Some((*request, *at)),
+            _ => None,
+        })
+        .expect("agent 0 locates");
+    play.news(loc0.0, play.answer(&PageRequest::Locate(loc0.1)));
+    let before_act = play.wait(ms(700));
+    let act0 = before_act
+        .iter()
+        .find_map(|one| match one {
+            Output::Page {
+                request,
+                what: PageRequest::Act { .. },
+                ..
+            } => Some(*request),
+            _ => None,
+        })
+        .expect("agent 0 acts");
+
+    // While agent 0's click hasn't settled, agent 1 may not act.
+    assert_eq!(acts(&play.wait(ms(2_000))), 0);
+    play.news(act0, PageAnswer::Acted);
+    let settle_out = play.wait(ms(450));
+    assert_eq!(acts(&settle_out), 0);
+    let read0 = settle_out
+        .iter()
+        .find_map(|one| match one {
+            Output::Page {
+                request,
+                what: PageRequest::Read { .. },
+                ..
+            } => Some(*request),
+            _ => None,
+        })
+        .expect("agent 0 rereads");
+    assert_eq!(acts(&play.wait(ms(1_000))), 0);
+
+    // Only once agent 0's reread ends does agent 1's turn begin.
+    let after_read = play.news(read0, PageAnswer::Read(play.page.clone()));
+    let loc1 = after_read
+        .iter()
+        .find_map(|one| match one {
+            Output::Page {
+                request,
+                what: PageRequest::Locate(at),
+                ..
+            } => Some((*request, *at)),
+            _ => None,
+        })
+        .expect("agent 1 locates after agent 0 settles");
+    assert_eq!(loc1.1.number, 2);
+}
+
+#[test]
+fn a_form_is_filled_without_interruption() {
+    let mut play = Play::starting(two_agents());
+    play.read_all(2);
+
+    play.call_as(
+        0,
+        "fill_form",
+        &json!({
+            "fields": [
+                {"item": 3, "text": "Ada"},
+                {"item": 4, "text": "London"},
+                {"item": 10, "text": "Hello"}
+            ]
+        }),
+    );
+    play.call_as(1, "click", &json!({"item": 1}));
+
+    let out = play.wait(ms(5_000));
+    let acted_items: Vec<u32> = out
+        .iter()
+        .filter_map(|one| match one {
+            Output::Page {
+                what: PageRequest::Act { seen, .. },
+                ..
+            } => Some(seen.item.at.number),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(acted_items, [3, 4, 10, 1]);
+}
+
+#[test]
+fn reading_goes_on_while_a_card_is_up() {
+    let mut play = Play::starting(two_agents());
+    play.read_all(2);
+
+    let out = play.run("click", &json!({"item": 2}));
+    assert!(!cards(&out).is_empty());
+    assert!(play.task.is_asking());
+
+    let read_out = play.call_as(1, "read_page", &json!({}));
+    assert!(kinds(&read_out).contains(&"read"), "{read_out:?}");
+    assert!(asks(&read_out) == 1, "{read_out:?}");
+    assert!(play.task.is_asking());
+}
+
+#[test]
+fn no_turns_while_a_card_is_up() {
+    let mut play = Play::starting(two_agents());
+    play.read_all(2);
+
+    let out = play.run("click", &json!({"item": 2}));
+    assert!(!cards(&out).is_empty());
+
+    let out = play.call_as(1, "click", &json!({"item": 1}));
+    assert!(
+        activities_of(&out, 1).contains(&"Waiting for its turn".to_string()),
+        "{out:?}"
+    );
+    let out = [out, play.wait(ms(5_000))].concat();
+    assert_eq!(acts(&out), 0, "{out:?}");
+    assert!(play.task.is_asking());
+    assert!(
+        !out.iter().any(|one| matches!(
+            one,
+            Output::Page {
+                what: PageRequest::Locate(_),
+                ..
+            }
+        )),
+        "{out:?}"
+    );
+
+    // Once the card is approved, agent 0 acts first and then agent 1's queued click runs.
+    let after = play.approve();
+    assert_eq!(acts(&after), 2, "{after:?}");
+}
+
+#[test]
+fn others_hear_that_the_page_changed() {
+    let mut play = Play::starting(three_agents());
+    play.read_all(3);
+
+    // Agent 0 clicks item 1 and the page changes.
+    let mut changed_page = play.page.clone();
+    changed_page.text.push_str("\nUpdated line");
+    play.answers = false;
+    let out = play.call_as(0, "click", &json!({"item": 1}));
+    let loc = out
+        .iter()
+        .find_map(|one| match one {
+            Output::Page {
+                request,
+                what: PageRequest::Locate(at),
+                ..
+            } => Some((*request, *at)),
+            _ => None,
+        })
+        .expect("locate");
+    play.news(loc.0, play.answer(&PageRequest::Locate(loc.1)));
+    let act = play
+        .wait(ms(700))
+        .into_iter()
+        .find_map(|one| match one {
+            Output::Page {
+                request,
+                what: PageRequest::Act { .. },
+                ..
+            } => Some(request),
+            _ => None,
+        })
+        .expect("act");
+    play.news(act, PageAnswer::Acted);
+    let read = play
+        .wait(ms(500))
+        .into_iter()
+        .find_map(|one| match one {
+            Output::Page {
+                request,
+                what: PageRequest::Read { .. },
+                ..
+            } => Some(request),
+            _ => None,
+        })
+        .expect("reread");
+    play.page = changed_page;
+    play.answers = true;
+    play.news(read, PageAnswer::Read(play.page.clone()));
+
+    // Trigger each agent's next reply so pending notes are sent with Ask.
+    play.call_as(1, "list_tabs", &json!({}));
+    play.call_as(2, "list_tabs", &json!({}));
+
+    let notice = "Another agent changed this page. Read it again before acting.";
+    assert!(
+        !play.told_to(0).contains(notice),
+        "the actor shouldn't get the notice: {}",
+        play.told_to(0)
+    );
+    assert!(
+        play.told_to(1).contains(notice),
+        "agent 1 should hear: {}",
+        play.told_to(1)
+    );
+    assert!(
+        play.told_to(2).contains(notice),
+        "agent 2 should hear: {}",
+        play.told_to(2)
+    );
+}
+
+#[test]
+fn one_failing_agent_does_not_stop_the_rest() {
+    let mut play = Play::starting(three_agents());
+
+    // Agent 1 fails permanently before anyone finishes.
+    let out = play.put(Input::ReplyFailed {
+        agent: 1,
+        why: "Model down".into(),
+        again: false,
+    });
+    assert!(done(&out).is_none(), "task must not stop on one failure");
+    assert!(
+        activities_of(&out, 1)
+            .iter()
+            .any(|text| text.starts_with("Stopped: ")),
+        "{out:?}"
+    );
+
+    // Agents 0 and 2 keep going and finish normally.
+    let out0 = play.call_as(0, "finish", &json!({"result": "Bought", "done": true}));
+    assert!(done(&out0).is_none());
+    let out2 = play.call_as(2, "finish", &json!({"result": "Checked", "done": true}));
+    let (result, record) = done(&out2).expect("task finishes when all agents end");
+    assert!(result.contains("not wholly done"), "{result}");
+    assert!(record.contains("The agent “Buyer”: Bought"), "{record}");
+    assert!(record.contains("The agent “Checker”: Stopped:"), "{record}");
+    assert!(record.contains("The agent “Reader”: Checked"), "{record}");
+}
+
+#[test]
+fn an_ok_for_one_agent_can_not_be_used_by_another() {
+    let mut play = Play::starting(two_agents());
+    play.read_all(2);
+
+    // Both agents request a consequential click on Buy now.
+    let out0 = play.call_as(0, "click", &json!({"item": 2}));
+    let out1 = play.call_as(1, "click", &json!({"item": 2}));
+    let out = [out0, out1].concat();
+    let card0 = out
+        .iter()
+        .find_map(|one| match one {
+            Output::Show(Shown::Approval { id, title, .. }) => Some((*id, title.clone())),
+            _ => None,
+        })
+        .expect("card for agent 0");
+    assert!(card0.1.contains("“One”"), "{}", card0.1);
+
+    // Approve card0: only agent 0's click runs, then agent 1 gets a new card with a new id.
+    play.now += ms(600);
+    let after0 = [play.put(Input::Approve(card0.0)), play.wait(ms(2_000))].concat();
+    assert_eq!(acts(&after0), 1, "{after0:?}");
+    let card1 = after0
+        .iter()
+        .find_map(|one| match one {
+            Output::Show(Shown::Approval { id, title, .. }) => Some((*id, title.clone())),
+            _ => None,
+        })
+        .expect("card for agent 1");
+    assert_ne!(card0.0, card1.0);
+    assert!(card1.1.contains("“Two”"), "{}", card1.1);
+
+    // Replaying card0's id does nothing for agent 1.
+    play.now += ms(600);
+    let replay = [play.put(Input::Approve(card0.0)), play.wait(ms(2_000))].concat();
+    assert_eq!(acts(&replay), 0, "{replay:?}");
+    assert!(play.task.is_asking());
+
+    // Approving card1 lets agent 1 act.
+    let after1 = [play.put(Input::Approve(card1.0)), play.wait(ms(2_000))].concat();
+    assert_eq!(acts(&after1), 1, "{after1:?}");
+}
+
+#[allow(clippy::too_many_lines)] // One self-contained randomized scenario.
+#[test]
+fn any_order_of_replies_keeps_one_action_at_a_time() {
+    let mut total_acts = 0;
+    for seed in 1..=1_000u64 {
+        let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let now = Instant::now();
+        let (mut task, mut pending) = Task::start(three_agents(), now);
+        let mut current = now;
+        let mut page = shop();
+        let mut in_flight_act: Option<RequestId> = None;
+        let mut open_requests: Vec<(RequestId, PageRequest)> = Vec::new();
+        let mut asking: [bool; 3] = [false; 3];
+        let mut ever_asked: [bool; 3] = [false; 3];
+        let mut call_id = 0u64;
+        let mut card: Option<(u64, Instant)> = None;
+        let mut read_done = [false; 3];
+
+        let process = |out: Vec<Output>,
+                       in_flight: &mut Option<RequestId>,
+                       open: &mut Vec<(RequestId, PageRequest)>,
+                       asking: &mut [bool; 3],
+                       ever_asked: &mut [bool; 3],
+                       card: &mut Option<(u64, Instant)>,
+                       total_acts: &mut usize,
+                       now: Instant| {
+            for one in out {
+                match one {
+                    Output::Ask { agent, .. } => {
+                        asking[agent] = true;
+                        ever_asked[agent] = true;
+                    }
+                    Output::HangUp { agent } => asking[agent] = false,
+                    Output::Show(Shown::Approval { id, .. }) => *card = Some((id, now)),
+                    Output::Show(Shown::Paused) | Output::Done { .. } => *card = None,
+                    Output::Page { request, what, .. } => {
+                        if matches!(
+                            what,
+                            PageRequest::Act { .. } | PageRequest::ScrollPage { .. }
+                        ) {
+                            assert!(
+                                in_flight.is_none(),
+                                "seed {seed}: two unsettled actions at once ({in_flight:?} and {request:?})"
+                            );
+                            *in_flight = Some(request);
+                            *total_acts += 1;
+                        }
+                        open.push((request, what));
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        process(
+            std::mem::take(&mut pending),
+            &mut in_flight_act,
+            &mut open_requests,
+            &mut asking,
+            &mut ever_asked,
+            &mut card,
+            &mut total_acts,
+            current,
+        );
+
+        for _ in 0..80 {
+            match dice.roll(5) {
+                // Random agent replies.
+                0 | 1 => {
+                    let agent = dice.roll(3);
+                    if asking[agent] {
+                        asking[agent] = false;
+                        call_id += 1;
+                        let (name, args) = if read_done[agent] {
+                            match dice.roll(5) {
+                                0 => ("read_page", json!({})),
+                                1 => ("click", json!({"item": 1})),
+                                2 => ("click", json!({"item": 2})),
+                                3 => (
+                                    "fill_form",
+                                    json!({
+                                        "fields": [
+                                            {"item": 3, "text": "a"},
+                                            {"item": 4, "text": "b"}
+                                        ]
+                                    }),
+                                ),
+                                _ => ("scroll", json!({"down": 1.0})),
+                            }
+                        } else {
+                            read_done[agent] = true;
+                            ("read_page", json!({}))
+                        };
+                        let out = task.handle(
+                            Input::Replied {
+                                agent,
+                                text: String::new(),
+                                calls: vec![Call {
+                                    id: format!("c-{call_id}"),
+                                    name: name.into(),
+                                    arguments: args.to_string(),
+                                }],
+                            },
+                            current,
+                        );
+                        process(
+                            out,
+                            &mut in_flight_act,
+                            &mut open_requests,
+                            &mut asking,
+                            &mut ever_asked,
+                            &mut card,
+                            &mut total_acts,
+                            current,
+                        );
+                    }
+                }
+                // Random page answer.
+                2 => {
+                    if !open_requests.is_empty() {
+                        let idx = dice.roll(open_requests.len());
+                        let (req, what) = open_requests.remove(idx);
+                        if in_flight_act == Some(req) {
+                            in_flight_act = None;
+                        }
+                        let answer = match what {
+                            PageRequest::Read { .. } => {
+                                if dice.roll(4) == 0 {
+                                    page.text.push_str("\nx");
+                                }
+                                PageAnswer::Read(page.clone())
+                            }
+                            PageRequest::Find(text) => PageAnswer::Found(
+                                page.items
+                                    .iter()
+                                    .filter(|i| i.name.contains(&text))
+                                    .cloned()
+                                    .collect(),
+                            ),
+                            PageRequest::Locate(at) => {
+                                match page.items.iter().find(|i| i.at == at) {
+                                    Some(item) => PageAnswer::Located {
+                                        seen: Seen {
+                                            item: item.clone(),
+                                            form: Vec::new(),
+                                        },
+                                        rect: PageRect {
+                                            x: 1.0,
+                                            y: 2.0,
+                                            w: 3.0,
+                                            h: 4.0,
+                                        },
+                                    },
+                                    None => PageAnswer::Failed(PageFailure::Gone),
+                                }
+                            }
+                            PageRequest::Act { .. } | PageRequest::ScrollPage { .. } => {
+                                PageAnswer::Acted
+                            }
+                        };
+                        let out = task.handle(
+                            Input::Page(PageNews::Answer {
+                                tab: TAB,
+                                request: req,
+                                answer,
+                            }),
+                            current,
+                        );
+                        process(
+                            out,
+                            &mut in_flight_act,
+                            &mut open_requests,
+                            &mut asking,
+                            &mut ever_asked,
+                            &mut card,
+                            &mut total_acts,
+                            current,
+                        );
+                    }
+                }
+                // Tick forward.
+                3 => {
+                    current = task
+                        .next_wake()
+                        .unwrap_or(current + ms(200))
+                        .min(current + ms(1_000));
+                    let out = task.handle(Input::Tick, current);
+                    process(
+                        out,
+                        &mut in_flight_act,
+                        &mut open_requests,
+                        &mut asking,
+                        &mut ever_asked,
+                        &mut card,
+                        &mut total_acts,
+                        current,
+                    );
+                }
+                // Approve card if up, else resume if paused.
+                _ => {
+                    if let Some((id, since)) = card.take() {
+                        current = current.max(since + ms(600));
+                        let out = task.handle(Input::Approve(id), current);
+                        process(
+                            out,
+                            &mut in_flight_act,
+                            &mut open_requests,
+                            &mut asking,
+                            &mut ever_asked,
+                            &mut card,
+                            &mut total_acts,
+                            current,
+                        );
+                    } else {
+                        let out = task.handle(Input::Resume, current);
+                        process(
+                            out,
+                            &mut in_flight_act,
+                            &mut open_requests,
+                            &mut asking,
+                            &mut ever_asked,
+                            &mut card,
+                            &mut total_acts,
+                            current,
+                        );
+                    }
+                }
+            }
+            if !task.is_asking() {
+                card = None;
+            }
+        }
+        assert!(
+            ever_asked.iter().all(|asked| *asked),
+            "seed {seed}: not all 3 agents were asked: {ever_asked:?}"
+        );
+        assert!(
+            in_flight_act.is_none()
+                || open_requests
+                    .iter()
+                    .any(|(req, _)| Some(*req) == in_flight_act),
+            "seed {seed}: lost track of action"
+        );
+    }
+    assert!(total_acts > 500, "only {total_acts} acts ran");
 }

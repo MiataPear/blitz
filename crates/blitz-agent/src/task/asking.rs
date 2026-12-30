@@ -27,6 +27,9 @@ impl Task {
 
     /// Hold what a tab loads from now on, as an agent is about to act there.
     pub(crate) fn guard(&mut self, agent: usize, tab: TabId, act: Option<RequestId>, now: Instant) {
+        if self.guards.get(&tab).is_some_and(|old| old.agent != agent) {
+            self.refuse_about(tab, now);
+        }
         let guard = Guarded {
             agent,
             act: act.map(|request| (request, now + PAGE_PATIENCE)),
@@ -71,11 +74,12 @@ impl Task {
             return;
         }
         // An OK is for the first form after the act, whatever becomes of that one.
-        let is_covered = matches!(what, HeldWhat::Submission { .. }) && self.take_cover(tab, now);
         let guard = self.guards.get(&tab).filter(|guard| !guard.is_ending);
         let Some(agent) = guard.map(|guard| guard.agent) else {
             return self.answer_held(id, false);
         };
+        let is_covered =
+            matches!(what, HeldWhat::Submission { .. }) && self.take_cover(agent, tab, now);
         if self.is_over || self.is_paused || !self.is_shared(tab) {
             self.answer_held(id, false);
             return self.tell(
@@ -85,7 +89,7 @@ impl Task {
             );
         }
         match self.judge_load(&what, is_covered) {
-            Verdict::Allow => self.let_go(tab, id, now),
+            Verdict::Allow => self.let_go(agent, tab, id, now),
             Verdict::Refuse(why) => {
                 self.answer_held(id, false);
                 self.tell(agent, tab, &refused(&what, &why));
@@ -98,7 +102,31 @@ impl Task {
                     &refused(&what, "too many others wait for an answer"),
                 );
             }
-            Verdict::Ask(_) => self.questions.push_back(Question::Load { id, tab, what }),
+            Verdict::Ask(_) => self.questions.push_back(Question::Load {
+                id,
+                tab,
+                agent,
+                what,
+            }),
+        }
+    }
+
+    /// A stopped task still guarded `tab` and refused a load belonging to this task.
+    pub(super) fn on_load_refused(&mut self, tab: TabId, what: &HeldWhat) {
+        let text = refused(
+            what,
+            "a previous task was still shutting down on this tab; you can try again",
+        );
+        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.tab == tab) {
+            turn.note(&text);
+        } else if let Some(agent) = self.guards.get(&tab).map(|guard| guard.agent) {
+            self.tell(agent, tab, &text);
+        } else {
+            for agent in &mut self.agents {
+                if agent.tab == tab {
+                    agent.talk.note(&text, Some(tab));
+                }
+            }
         }
     }
 
@@ -116,8 +144,11 @@ impl Task {
     }
 
     /// Use up the OK for a form that the current action sends. Gives whether there was one.
-    fn take_cover(&mut self, tab: TabId, now: Instant) -> bool {
-        let turn = self.turn.as_mut().filter(|turn| turn.tab == tab);
+    fn take_cover(&mut self, agent: usize, tab: TabId, now: Instant) -> bool {
+        let turn = self
+            .turn
+            .as_mut()
+            .filter(|turn| turn.agent == agent && turn.tab == tab);
         turn.and_then(|turn| turn.covers_until.take())
             .is_some_and(|until| now < until)
     }
@@ -127,11 +158,11 @@ impl Task {
     }
 
     /// Allow a held load. More can follow from it, such as a redirect.
-    fn let_go(&mut self, tab: TabId, id: HeldId, now: Instant) {
+    fn let_go(&mut self, agent: usize, tab: TabId, id: HeldId, now: Instant) {
         self.answer_held(id, true);
         self.stir(tab, now);
         // What the next page sends is none of what was approved here.
-        self.take_cover(tab, now);
+        self.take_cover(agent, tab, now);
     }
 
     /// Note that a page can go on with what an agent's act began. It can't put off the end of a
@@ -189,6 +220,7 @@ impl Task {
                 self.questions.push_back(Question::Dialog {
                     id,
                     tab,
+                    agent,
                     site,
                     words,
                 });
@@ -231,65 +263,16 @@ impl Task {
         let Some(question) = self.questions.pop_front() else {
             return false;
         };
-        let (reason, words) = match &question {
-            Question::Act => match self.turn.as_ref().and_then(|turn| self.card_of(turn)) {
-                Some(card) => card,
-                None => return true,
-            },
-            Question::Load { id, tab, what } => {
-                let (id, tab, what) = (*id, *tab, what.clone());
-                // An answer to another card can have settled this one.
-                match self.judge_load(&what, false) {
-                    Verdict::Allow => {
-                        self.let_go(tab, id, now);
-                        return true;
-                    }
-                    Verdict::Refuse(_) => {
-                        self.answer_held(id, false);
-                        return true;
-                    }
-                    Verdict::Ask(reason) => {
-                        let (HeldWhat::Page { url } | HeldWhat::Submission { url }) = &what;
-                        let target = site(url).map(|site| site.to_string());
-                        let name = self.guard_name(tab);
-                        let from = self.site_name(tab);
-                        let words = card::load(&name, &what, &reason, target.as_deref(), &from);
-                        (reason, words)
-                    }
-                }
-            }
-            Question::Dialog {
-                tab, site, words, ..
-            } => (
-                Reason::PageAsks(words.clone()),
-                card::dialog(&self.guard_name(*tab), site, words),
-            ),
-            Question::Replies(agent) => {
-                let Some(agent) = self.agents.get(*agent) else {
-                    return true;
-                };
-                (
-                    Reason::MoreReplies,
-                    card::more_replies(&agent.name, agent.asked),
-                )
-            }
+        let Some((asking, reason, words)) = self.question_card(&question, now) else {
+            return true;
         };
-        if question != Question::Act
+        if !matches!(question, Question::Act(_))
             && let Some(turn) = &mut self.turn
         {
             // What it was about to do has to be looked at again.
             turn.hold();
         }
-        let asking = match &question {
-            Question::Act => self.turn.as_ref().map(|turn| turn.agent),
-            Question::Replies(agent) => Some(*agent),
-            Question::Load { tab, .. } | Question::Dialog { tab, .. } => {
-                self.guards.get(tab).map(|guard| guard.agent)
-            }
-        };
-        if let Some(agent) = asking {
-            self.show_activity(agent, "Waiting for your OK");
-        }
+        self.show_activity(asking, "Waiting for your OK");
         let Words { title, detail } = words;
         let id = LAST_CARD.fetch_add(1, Ordering::Relaxed) + 1;
         let shows = Shown::Approval {
@@ -301,6 +284,7 @@ impl Task {
         self.out.push(Output::Show(shows.clone()));
         self.card = Some(Card {
             id,
+            agent: asking,
             question,
             reason,
             shows,
@@ -309,11 +293,92 @@ impl Task {
         true
     }
 
-    fn guard_name(&self, tab: TabId) -> String {
-        self.guards
-            .get(&tab)
-            .and_then(|guard| self.agents.get(guard.agent))
-            .map_or_else(|| "Agent 1".to_string(), |agent| agent.name.clone())
+    fn question_card(
+        &mut self,
+        question: &Question,
+        now: Instant,
+    ) -> Option<(usize, Reason, Words)> {
+        match question {
+            Question::Act(asked) => self
+                .turn
+                .as_ref()
+                .filter(|turn| turn.agent == asked.agent && turn.tab == asked.tab)
+                .and_then(|turn| self.card_of(turn, asked))
+                .map(|(reason, words)| (asked.agent, reason, words)),
+            Question::Load {
+                id,
+                tab,
+                agent,
+                what,
+            } => {
+                let (id, tab, agent, what) = (*id, *tab, *agent, what.clone());
+                let is_owner = self
+                    .guards
+                    .get(&tab)
+                    .is_some_and(|guard| !guard.is_ending && guard.agent == agent);
+                if !is_owner {
+                    self.answer_held(id, false);
+                    return None;
+                }
+                // An answer to another card can have settled this one.
+                match self.judge_load(&what, false) {
+                    Verdict::Allow => {
+                        self.let_go(agent, tab, id, now);
+                        None
+                    }
+                    Verdict::Refuse(_) => {
+                        self.answer_held(id, false);
+                        None
+                    }
+                    Verdict::Ask(reason) => {
+                        let (HeldWhat::Page { url } | HeldWhat::Submission { url }) = &what;
+                        let target = site(url).map(|site| site.to_string());
+                        let name = self.agent_name(agent);
+                        let from = self.site_name(tab);
+                        let words = card::load(&name, &what, &reason, target.as_deref(), &from);
+                        Some((agent, reason, words))
+                    }
+                }
+            }
+            Question::Dialog {
+                id,
+                tab,
+                agent,
+                site,
+                words,
+            } => {
+                let is_owner = self
+                    .guards
+                    .get(tab)
+                    .is_some_and(|guard| !guard.is_ending && guard.agent == *agent);
+                if !is_owner {
+                    self.answer_dialog(*tab, *id, DialogAnswer::Cancel, now);
+                    return None;
+                }
+                Some((
+                    *agent,
+                    Reason::PageAsks(words.clone()),
+                    card::dialog(&self.agent_name(*agent), site, words),
+                ))
+            }
+            Question::Replies(agent) => {
+                let info = self
+                    .agents
+                    .get(*agent)
+                    .filter(|one| !matches!(one.state, State::Ended))?;
+                Some((
+                    *agent,
+                    Reason::MoreReplies,
+                    card::more_replies(&info.name, info.asked),
+                ))
+            }
+        }
+    }
+
+    fn agent_name(&self, agent: usize) -> String {
+        self.agents
+            .get(agent)
+            .map_or_else(|| "Agent 1".to_string(), |one| one.name.clone())
     }
 
     /// Take the card away. The turn that stood still meanwhile gets its whole time again if the
@@ -342,7 +407,11 @@ impl Task {
             Some(_) => {}
         }
         let Some(Card {
-            question, reason, ..
+            id: card_id,
+            agent: card_agent,
+            question,
+            reason,
+            ..
         }) = self.take_card(true, now)
         else {
             return;
@@ -357,17 +426,54 @@ impl Task {
             self.known.push(site);
         }
         match question {
-            Question::Act => self.act_approved(reason),
-            Question::Load { id, tab, .. } => self.let_go(tab, id, now),
-            Question::Dialog { id, tab, .. } => {
-                self.answer_dialog(tab, id, DialogAnswer::Ok(None), now);
+            Question::Act(asked) if asked.agent == card_agent => {
+                self.act_approved(card_id, &asked, reason);
             }
-            Question::Replies(index) => {
+            Question::Load {
+                id,
+                tab,
+                agent,
+                what,
+            } => {
+                let is_owner = agent == card_agent
+                    && self
+                        .guards
+                        .get(&tab)
+                        .is_some_and(|guard| !guard.is_ending && guard.agent == agent);
+                if is_owner {
+                    self.let_go(agent, tab, id, now);
+                } else {
+                    self.answer_held(id, false);
+                    self.tell(agent, tab, &refused(&what, "another agent took this tab"));
+                }
+            }
+            Question::Dialog {
+                id,
+                tab,
+                agent,
+                words,
+                ..
+            } => {
+                let is_owner = agent == card_agent
+                    && self
+                        .guards
+                        .get(&tab)
+                        .is_some_and(|guard| !guard.is_ending && guard.agent == agent);
+                if is_owner {
+                    self.answer_dialog(tab, id, DialogAnswer::Ok(None), now);
+                } else {
+                    self.answer_dialog(tab, id, DialogAnswer::Cancel, now);
+                    let text = "The page asked for a confirmation, which was answered with Cancel.";
+                    self.tell(agent, tab, &Text::new(text, words));
+                }
+            }
+            Question::Replies(index) if index == card_agent => {
                 if let Some(agent) = self.agents.get_mut(index) {
                     agent.allowed += MAX_REPLIES;
                     agent.state = State::Ready;
                 }
             }
+            Question::Act(_) | Question::Replies(_) => {}
         }
     }
 
@@ -378,8 +484,13 @@ impl Task {
         let Some(card) = self.take_card(true, now) else {
             return;
         };
-        if card.question == Question::Act {
-            if let Some(turn) = self.turn.take() {
+        if let Question::Act(asked) = card.question {
+            if self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.agent == asked.agent && turn.tab == asked.tab)
+                && let Some(turn) = self.turn.take()
+            {
                 let mut text = turn.so_far();
                 text.add(&Text::ours(
                     "Not done: the user said not yet. Don't try to do it in another way. Go on only \
@@ -396,20 +507,27 @@ impl Task {
     /// Answer a question with no.
     fn refuse(&mut self, question: Question, now: Instant) {
         match question {
-            Question::Act => {}
-            Question::Load { id, tab, what } => {
+            Question::Act(_) => {}
+            Question::Load {
+                id,
+                tab,
+                agent,
+                what,
+            } => {
                 self.answer_held(id, false);
-                if let Some(agent) = self.guards.get(&tab).map(|guard| guard.agent) {
-                    self.tell(agent, tab, &refused(&what, "the user didn't say yes"));
-                }
+                self.tell(agent, tab, &refused(&what, "the user didn't say yes"));
             }
-            Question::Dialog { id, tab, words, .. } => {
+            Question::Dialog {
+                id,
+                tab,
+                agent,
+                words,
+                ..
+            } => {
                 self.answer_dialog(tab, id, DialogAnswer::Cancel, now);
-                if let Some(agent) = self.guards.get(&tab).map(|guard| guard.agent) {
-                    let text = "The page asked for a confirmation. The user didn't say yes, so it \
-                                was answered with Cancel.";
-                    self.tell(agent, tab, &Text::new(text, words));
-                }
+                let text = "The page asked for a confirmation. The user didn't say yes, so it \
+                            was answered with Cancel.";
+                self.tell(agent, tab, &Text::new(text, words));
             }
             Question::Replies(index) => {
                 // It asks again as soon as it is its turn.
@@ -455,9 +573,19 @@ impl Task {
     }
 
     /// Take back the question of the current turn, which won't happen.
-    fn forget_act(&mut self) {
-        self.questions.retain(|question| *question != Question::Act);
-        self.card.take_if(|card| card.question == Question::Act);
+    pub(super) fn forget_act(&mut self) {
+        self.questions
+            .retain(|question| !matches!(question, Question::Act(_)));
+        self.card
+            .take_if(|card| matches!(card.question, Question::Act(_)));
+    }
+
+    /// Drop a "keep going?" question for an agent that has ended.
+    pub(super) fn drop_replies_question(&mut self, agent: usize) {
+        self.questions
+            .retain(|question| !matches!(question, Question::Replies(who) if *who == agent));
+        self.card
+            .take_if(|card| matches!(card.question, Question::Replies(who) if who == agent));
     }
 
     /// Take actions out of the queue, those in `tab` or all. The current one too, unless it has

@@ -13,10 +13,9 @@ use super::{
     settles,
 };
 use crate::card::quoted;
-use crate::names::agent_names;
 use crate::rules::shown;
 use crate::talk::{Text, tab_line};
-use crate::tools::{Job, StepMark, Tool, definitions, parse};
+use crate::tools::{StepMark, Tool, definitions, parse};
 use crate::turn::{Turn, Work};
 
 /// Tools that agents are not given yet.
@@ -176,7 +175,7 @@ impl Task {
         );
     }
 
-    /// End an agent's job.
+    /// End an agent's job, freeing any turn, queue entries, or pending reply card it holds.
     pub(super) fn end(&mut self, index: usize, result: String, is_done: bool) {
         let Some(agent) = self.agents.get_mut(index) else {
             return;
@@ -192,6 +191,12 @@ impl Task {
             "Not finished".to_string()
         };
         agent.result = (result, is_done);
+        self.queue.retain(|turn| turn.agent != index);
+        if self.turn.as_ref().is_some_and(|turn| turn.agent == index) {
+            self.turn = None;
+            self.forget_act();
+        }
+        self.drop_replies_question(index);
         self.show_activity(index, &activity);
     }
 
@@ -279,7 +284,7 @@ impl Task {
         }
         self.queue
             .push_back(Turn::new(index, tab, document.unwrap_or_default(), work));
-        if self.turn.is_some() || self.queue.len() > 1 {
+        if self.turn.is_some() || self.has_card() || self.queue.len() > 1 {
             self.show_activity(index, "Waiting for its turn");
         }
     }
@@ -411,24 +416,19 @@ impl Task {
             }));
         }
     }
-}
 
-/// The whole plan as the job of one agent.
-pub(super) fn one_job(agents: Vec<Job>, request: &str) -> Job {
-    let name = agents.first().map_or("", |job| &job.name);
-    let name = agent_names([name]).remove(0);
-    let work = agents
-        .into_iter()
-        .take(3)
-        .map(|job| job.work)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let work = if work.trim().is_empty() {
-        request.to_string()
-    } else {
-        work
-    };
-    Job { name, work }
+    /// Tell every other active agent that read `tab` that another agent changed the page.
+    pub(crate) fn notify_page_changed(&mut self, actor: usize, tab: TabId) {
+        let notice = Text::ours("Another agent changed this page. Read it again before acting.");
+        for (index, agent) in self.agents.iter_mut().enumerate() {
+            if index == actor || matches!(agent.state, State::Ended) {
+                continue;
+            }
+            if agent.read.is_some_and(|(at, _)| at == tab) || agent.talk.has_read(tab) {
+                agent.talk.note(&notice, Some(tab));
+            }
+        }
+    }
 }
 
 /// What a call tries to do, which is the same in other words: the same tool on the same items, with

@@ -15,14 +15,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use blitz_core::page::{
-    ControlId, DialogAnswer, HeldId, HeldWhat, ItemRef, PageAnswer, PageFailure, PageNews,
-    PageReading, PageRect, PageRequest, RequestId,
+    ControlId, DialogAnswer, HeldId, HeldWhat, ItemRef, PageAction, PageAnswer, PageFailure,
+    PageNews, PageReading, PageRect, PageRequest, RequestId, Seen,
 };
 use blitz_core::{AddressState, TabId};
 use serde_json::Value;
 
-use self::agents::one_job;
 use crate::card::{called_first, quoted};
+use crate::names::agent_names;
 use crate::rules::{Reason, shown};
 use crate::sites::{Site, named_in, site};
 use crate::talk::{Talk, Text, found};
@@ -113,6 +113,11 @@ pub enum Input {
     Typing(bool),
     /// The person is about to click or type on the page in a tab, or to take it elsewhere.
     PersonActed(TabId),
+    /// A stopped task was still guarding `tab` and refused a load belonging to this task.
+    LoadRefused {
+        tab: TabId,
+        what: HeldWhat,
+    },
     /// The person says something to the agents.
     Steer(String),
     Pause,
@@ -325,19 +330,30 @@ impl Guarded {
     }
 }
 
+/// An action question bound to one agent, tab, action, and seen snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ActQuestion {
+    pub agent: usize,
+    pub tab: TabId,
+    pub action: Option<PageAction>,
+    pub seen: Option<Seen>,
+}
+
 /// Something that needs the person's OK.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Question {
-    /// The action of the current turn.
-    Act,
+    /// The action of the current turn, bound to the asking agent and action.
+    Act(ActQuestion),
     Load {
         id: HeldId,
         tab: TabId,
+        agent: usize,
         what: HeldWhat,
     },
     Dialog {
         id: ControlId,
         tab: TabId,
+        agent: usize,
         site: String,
         words: String,
     },
@@ -347,6 +363,7 @@ pub(crate) enum Question {
 #[derive(Debug)]
 struct Card {
     id: u64,
+    agent: usize,
     question: Question,
     reason: Reason,
     shows: Shown,
@@ -391,7 +408,7 @@ pub(crate) fn new_request() -> RequestId {
 impl Task {
     /// Start a task. Without a shared tab nothing runs: the result tells Bolt to ask for one.
     ///
-    /// For now one agent does the work of all that are planned.
+    /// Plans of 1 to 3 agents run as separate agents with independent model conversations.
     #[must_use]
     pub fn start(setup: Setup, now: Instant) -> (Self, Vec<Output>) {
         let Setup {
@@ -453,24 +470,39 @@ impl Task {
             let out = std::mem::take(&mut task.out);
             return (task, out);
         };
-        let job = one_job(plan.agents, &request);
-        task.agents.push(Agent {
-            talk: Talk::new(&job.name, &request, &job.work, tab),
-            name: job.name,
-            state: State::Ready,
-            calls: VecDeque::new(),
-            running: None,
-            asked: 0,
-            allowed: MAX_REPLIES,
-            failed: (String::new(), 0),
-            went_wrong: false,
-            is_stale: false,
-            said_nothing: false,
-            tab,
-            read: None,
-            activity: String::new(),
-            result: (String::new(), false),
-        });
+        let jobs: Vec<_> = if plan.agents.is_empty() {
+            vec![crate::tools::Job {
+                name: String::new(),
+                work: request.clone(),
+            }]
+        } else {
+            plan.agents.into_iter().take(3).collect()
+        };
+        let names = agent_names(jobs.iter().map(|job| job.name.as_str()));
+        for (job, name) in jobs.into_iter().zip(names) {
+            let work = if job.work.trim().is_empty() {
+                request.clone()
+            } else {
+                job.work
+            };
+            task.agents.push(Agent {
+                talk: Talk::new(&name, &request, &work, tab),
+                name,
+                state: State::Ready,
+                calls: VecDeque::new(),
+                running: None,
+                asked: 0,
+                allowed: MAX_REPLIES,
+                failed: (String::new(), 0),
+                went_wrong: false,
+                is_stale: false,
+                said_nothing: false,
+                tab,
+                read: None,
+                activity: String::new(),
+                result: (String::new(), false),
+            });
+        }
         task.out.push(Output::Show(Shown::Planned {
             agents: task.agents.iter().map(|one| one.name.clone()).collect(),
             steps: task.steps.iter().map(|(step, _)| step.clone()).collect(),
@@ -497,6 +529,7 @@ impl Task {
             // It matters only to tools that switch tabs, which agents don't have yet.
             Input::Typing(_) | Input::Tick => {}
             Input::PersonActed(tab) => self.person_acted(tab, now),
+            Input::LoadRefused { tab, what } => self.on_load_refused(tab, &what),
             Input::Steer(text) => {
                 for agent in &mut self.agents {
                     agent.talk.steer(&text);
@@ -1029,4 +1062,123 @@ pub(crate) fn failure(why: &PageFailure) -> (Text, bool) {
         PageFailure::Broken => ("The page gave no answer that Blitz can use.", true),
     };
     (Text::ours(text), is_open)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::Job;
+    use blitz_core::page::{Item, ItemKind, Seen, Submits};
+
+    #[test]
+    fn act_approved_rejects_mismatched_agent_action_or_seen() {
+        let now = Instant::now();
+        let tab_info = TabInfo {
+            id: TabId(1),
+            title: "Shop".into(),
+            url: "https://shop.com/".into(),
+            address: AddressState::Confirmed,
+            shared: true,
+            loading: false,
+        };
+        let setup = Setup {
+            request: "Buy".into(),
+            plan: Plan {
+                agents: vec![
+                    Job {
+                        name: "One".into(),
+                        work: "First".into(),
+                    },
+                    Job {
+                        name: "Two".into(),
+                        work: "Second".into(),
+                    },
+                ],
+                steps: vec!["Step".into()],
+            },
+            tabs: vec![tab_info],
+            active: Some(TabId(1)),
+            search: "https://google.com/search?q={}".into(),
+        };
+        let (mut task, _) = Task::start(setup, now);
+        let item = Item {
+            at: ItemRef {
+                document: 1,
+                number: 2,
+            },
+            kind: ItemKind::Button,
+            name: "Buy now".into(),
+            value: None,
+            options: Vec::new(),
+            secret: false,
+            submits: Submits::No,
+            destination: None,
+        };
+        let seen = Seen {
+            item,
+            form: Vec::new(),
+        };
+        let mut other_seen = seen.clone();
+        other_seen.item.name = "Other".into();
+
+        // Wrong agent cannot approve agent 0's turn.
+        let asked_wrong_agent = ActQuestion {
+            agent: 1,
+            tab: TabId(1),
+            action: Some(PageAction::Click),
+            seen: Some(seen.clone()),
+        };
+        let mut turn = Turn::new(
+            0,
+            TabId(1),
+            1,
+            crate::turn::Work::of(crate::tools::Tool::Click {
+                item: 2,
+                consequential: false,
+            })
+            .expect("work"),
+        );
+        turn.set_asking_for_test(Reason::Words("buy".into()), Some(seen.clone()));
+        task.turn = Some(turn);
+        task.act_approved(1, &asked_wrong_agent, Reason::Words("buy".into()));
+        assert!(!task.turn.as_ref().expect("turn").has_ok_for_test());
+
+        // Wrong action cannot grant OK.
+        let asked_wrong_action = ActQuestion {
+            agent: 0,
+            tab: TabId(1),
+            action: Some(PageAction::Scroll { down: 1.0 }),
+            seen: Some(seen.clone()),
+        };
+        task.act_approved(1, &asked_wrong_action, Reason::Words("buy".into()));
+        assert!(!task.turn.as_ref().expect("turn").has_ok_for_test());
+
+        // Wrong seen cannot grant OK.
+        let asked_wrong_seen = ActQuestion {
+            agent: 0,
+            tab: TabId(1),
+            action: Some(PageAction::Click),
+            seen: Some(other_seen),
+        };
+        task.turn
+            .as_mut()
+            .expect("turn")
+            .set_asking_for_test(Reason::Words("buy".into()), Some(seen.clone()));
+        task.act_approved(1, &asked_wrong_seen, Reason::Words("buy".into()));
+        assert!(!task.turn.as_ref().expect("turn").has_ok_for_test());
+
+        // Exact (agent, tab, action, seen) grants OK.
+        let asked_ok = ActQuestion {
+            agent: 0,
+            tab: TabId(1),
+            action: Some(PageAction::Click),
+            seen: Some(seen.clone()),
+        };
+        task.turn
+            .as_mut()
+            .expect("turn")
+            .set_asking_for_test(Reason::Words("buy".into()), Some(seen));
+        task.act_approved(7, &asked_ok, Reason::Words("buy".into()));
+        assert!(task.turn.as_ref().expect("turn").has_ok_for_test());
+    }
 }

@@ -18,8 +18,8 @@ use crate::card::{self, Words};
 use crate::rules::{Reason, Verdict, on_address, on_item};
 use crate::talk::{Text, changed};
 use crate::task::{
-    Browse, Output, PAGE_PATIENCE, QUIET, Question, Shown, Task, Went, failure, new_request,
-    settles,
+    ActQuestion, Browse, Output, PAGE_PATIENCE, QUIET, Question, Shown, Task, Went, failure,
+    new_request, settles,
 };
 use crate::tools::{Tool, Travel};
 
@@ -89,14 +89,25 @@ impl Work {
     }
 }
 
+/// One OK covers one action by one agent.
+#[derive(Debug, Clone)]
+struct OkGrant {
+    #[allow(dead_code)] // Retained for auditability of which card issued this grant.
+    card: u64,
+    agent: usize,
+    action: PageAction,
+    seen: Seen,
+    reason: Reason,
+}
+
 /// One thing to do to one item.
 #[derive(Debug)]
 struct Deed {
     at: ItemRef,
     action: PageAction,
     says: bool,
-    /// The person's OK: what the card showed, and why it asked. It is used up by the act.
-    ok: Option<(Seen, Reason)>,
+    /// The person's OK, bound to `(card, agent, action, seen)`. It is used up by the act.
+    ok: Option<OkGrant>,
 }
 
 #[derive(Debug)]
@@ -463,17 +474,26 @@ impl Task {
 
     fn ask_first(&mut self, reason: Reason, seen: Option<Seen>, again: bool) {
         if let Some(turn) = &mut self.turn {
+            let asked = ActQuestion {
+                agent: turn.agent,
+                tab: turn.tab,
+                action: turn.deed().map(|deed| deed.action.clone()),
+                seen: seen.clone(),
+            };
             turn.phase = Phase::Asking {
                 reason,
                 seen,
                 again,
             };
-            self.put_question(Question::Act);
+            self.put_question(Question::Act(asked));
         }
     }
 
     /// The card for the question of a turn.
-    pub(crate) fn card_of(&self, turn: &Turn) -> Option<(Reason, Words)> {
+    pub(crate) fn card_of(&self, turn: &Turn, asked: &ActQuestion) -> Option<(Reason, Words)> {
+        if turn.agent != asked.agent || turn.tab != asked.tab {
+            return None;
+        }
         let Phase::Asking {
             reason,
             seen,
@@ -482,6 +502,9 @@ impl Task {
         else {
             return None;
         };
+        if *seen != asked.seen || turn.deed().map(|deed| &deed.action) != asked.action.as_ref() {
+            return None;
+        }
         let name = self
             .agents
             .get(turn.agent)
@@ -501,20 +524,32 @@ impl Task {
         Some((reason.clone(), words))
     }
 
-    /// The person said OK to the action. It is looked at once more before it happens.
-    pub(crate) fn act_approved(&mut self, reason: Reason) {
-        let Some(turn) = &mut self.turn else {
+    /// The person said OK to the action. It is looked at once more before it happens, and bound to
+    /// `(card_id, agent, action, seen)`.
+    pub(crate) fn act_approved(&mut self, card_id: u64, asked: &ActQuestion, reason: Reason) {
+        let Some(turn) = self.turn.as_mut() else {
             return;
         };
+        if turn.agent != asked.agent || turn.tab != asked.tab {
+            return;
+        }
         let phase = std::mem::replace(&mut turn.phase, Phase::Start);
         // An OK for a site is only that. The rest is judged anew.
         if let Phase::Asking {
             seen: Some(seen), ..
         } = phase
             && !matches!(reason, Reason::NewSite(_))
+            && asked.seen.as_ref() == Some(&seen)
             && let Some(deed) = turn.deed_mut()
+            && asked.action.as_ref() == Some(&deed.action)
         {
-            deed.ok = Some((seen, reason));
+            deed.ok = Some(OkGrant {
+                card: card_id,
+                agent: asked.agent,
+                action: deed.action.clone(),
+                seen,
+                reason,
+            });
         }
     }
 
@@ -586,19 +621,28 @@ impl Task {
         let Some(turn) = &mut self.turn else {
             return;
         };
+        let turn_agent = turn.agent;
         let Some(deed) = turn.deed_mut() else {
             return;
         };
         let verdict = on_item(&seen, &deed.action, deed.says, &self.known);
         let verdict = match (deed.ok.take(), verdict) {
             (_, Verdict::Refuse(why)) => return self.fail(&Text::ours(why)),
-            (Some((shown, reason)), _) if shown == seen => {
-                deed.ok = Some((shown, reason));
+            (Some(ok), _)
+                if ok.agent == turn_agent && ok.action == deed.action && ok.seen == seen =>
+            {
+                deed.ok = Some(ok);
                 Verdict::Allow
             }
-            // A page can make it look harmless once it has the OK.
-            (Some((_, reason)), Verdict::Allow) | (Some(_), Verdict::Ask(reason)) => {
+            // A page can make it look harmless once it has the OK, or another agent can't reuse it.
+            (Some(ok), Verdict::Allow) if ok.agent == turn_agent && ok.action == deed.action => {
+                return self.ask_first(ok.reason, Some(seen), true);
+            }
+            (Some(_), Verdict::Ask(reason)) => {
                 return self.ask_first(reason, Some(seen), true);
+            }
+            (Some(_), Verdict::Allow) => {
+                return self.ask_first(Reason::AgentSaid, Some(seen), true);
             }
             (None, verdict) => verdict,
         };
@@ -660,12 +704,18 @@ impl Task {
         let Some(turn) = &mut self.turn else {
             return;
         };
+        let turn_agent = turn.agent;
         let Some(deed) = turn.deed_mut() else {
             return;
         };
         let action = deed.action.clone();
         // From here on the OK is used up.
-        let covers = matches!(deed.ok.take(), Some((_, Reason::Submits)));
+        let covers = deed.ok.take().is_some_and(|ok| {
+            ok.agent == turn_agent
+                && ok.action == action
+                && ok.seen == seen
+                && matches!(ok.reason, Reason::Submits)
+        });
         turn.covers_until = covers.then(|| now + PAGE_PATIENCE + COVERS);
         self.send_act(PageRequest::Act { seen, action }, now);
     }
@@ -769,6 +819,14 @@ impl Task {
                 hidden_frames: Vec::new(),
             });
             text.add(&changed(&before, &after));
+            let page_changed = before.document != after.document
+                || before.url != after.url
+                || before.title != after.title
+                || before.text != after.text
+                || before.items != after.items;
+            if page_changed {
+                self.notify_page_changed(turn.agent, turn.tab);
+            }
             for agent in &mut self.agents {
                 agent
                     .read
@@ -799,5 +857,19 @@ impl Turn {
     fn tell_first(&mut self, text: &Text) {
         let meanwhile = std::mem::replace(&mut self.heard, text.clone());
         self.heard.add(&meanwhile);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_asking_for_test(&mut self, reason: Reason, seen: Option<Seen>) {
+        self.phase = Phase::Asking {
+            reason,
+            seen,
+            again: false,
+        };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_ok_for_test(&self) -> bool {
+        self.deed().is_some_and(|deed| deed.ok.is_some())
     }
 }
