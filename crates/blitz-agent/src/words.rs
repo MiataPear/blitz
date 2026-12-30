@@ -652,7 +652,7 @@ impl Class {
 
 /// The ordinary letter behind a styled one: full-width, mathematical, regional, or in a circle or
 /// square.
-fn plain(c: char) -> char {
+pub(crate) fn plain(c: char) -> char {
     let code = u32::from(c);
     let letter = |first: char, index: u32| char::from_u32(u32::from(first) + index).unwrap_or(c);
     match code {
