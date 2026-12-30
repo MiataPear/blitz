@@ -9,15 +9,16 @@ use std::sync::LazyLock;
 use blitz_core::page::{
     Item, ItemKind, ItemRef, PageFailure, PageReading, PageRect, Seen, Submits,
 };
-use blitz_core::secrets::{CARD_EXPIRY, SECRET_SUBSTRINGS, TWINS, field_entries, is_secret_field};
+use blitz_core::secrets::{CARD_EXPIRY, TWINS, field_entries, field_substrings, is_secret_field};
 use serde_json::{Value, json};
 
 /// What agents need, with the words for secrets that [`is_secret_field`] also goes by.
 static SCRIPT: LazyLock<String> = LazyLock::new(|| {
     let entries: Vec<_> = field_entries().collect();
+    let anywhere: Vec<_> = field_substrings().collect();
     let twins: Vec<_> = TWINS.iter().collect();
     let secrets = json!({
-        "entries": entries, "expiry": CARD_EXPIRY, "anywhere": SECRET_SUBSTRINGS, "twins": twins,
+        "entries": entries, "expiry": CARD_EXPIRY, "anywhere": anywhere, "twins": twins,
     });
     whole_script(include_str!("page.js")).replacen("\"THE SECRETS\"", &secrets.to_string(), 1)
 });
@@ -358,7 +359,7 @@ fn place(value: &Value, name: &str) -> Result<f32, PageFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blitz_core::secrets::{CARD_EXPIRY, SECRET_SUBSTRINGS, field_entries};
+    use blitz_core::secrets::{CARD_EXPIRY, field_entries, field_substrings};
     use serde_json::json;
 
     #[test]
@@ -533,7 +534,7 @@ mod tests {
                 "{entry} is missing"
             );
         }
-        for entry in SECRET_SUBSTRINGS {
+        for entry in field_substrings() {
             assert!(
                 script.contains(&format!("\"{entry}\"")),
                 "{entry} is missing"

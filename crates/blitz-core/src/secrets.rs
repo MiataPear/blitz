@@ -83,6 +83,7 @@ const SECRET_PHRASES: &[&str] = &[
     "authentication code",
     "recovery code",
     "backup code",
+    "confirmation code",
     "two factor code",
     "sms code",
     "email code",
@@ -144,7 +145,7 @@ const SECRET_PHRASES: &[&str] = &[
 ];
 
 /// The same for languages that use no spaces, found anywhere.
-pub const SECRET_SUBSTRINGS: &[&str] = &[
+const SECRET_SUBSTRINGS: &[&str] = &[
     "mật khẩu",
     "mã otp",
     "mã bảo mật",
@@ -170,6 +171,23 @@ pub const SECRET_SUBSTRINGS: &[&str] = &[
     "카드번호",
 ];
 
+/// Found anywhere in what a field is called, as names in code often have no spaces: "loginpassword".
+/// Only what no harmless word has in it, so not "otp", which is in "hotpot".
+const FIELD_SUBSTRINGS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "cardnumber",
+    "creditcard",
+    "debitcard",
+    "securitycode",
+    "verificationcode",
+    "onetimecode",
+    "accountnumber",
+    "routingnumber",
+];
+
 /// What makes a field secret besides the lists above. In a question these can mean something
 /// harmless, as in "Do you want to pin it?".
 const FIELD_ENTRIES: &[&str] = &[
@@ -177,8 +195,17 @@ const FIELD_ENTRIES: &[&str] = &[
     "pass word",
     "pass phrase",
     "pass code",
-    "confirmation code",
     "one time pin",
+    "otp code",
+    "sms otp",
+    "email otp",
+    "user otp",
+    "totp code",
+    "mfa code",
+    "2fa code",
+    "cvv code",
+    "cvc code",
+    "csc code",
     "access key",
     "signing key",
     "encryption key",
@@ -213,6 +240,10 @@ const CARD_ENTRIES: &[&str] = &[
     "card security",
     "card verification",
     "card cvn",
+    "card cvv",
+    "card cvc",
+    "card csc",
+    "card pin",
     "credit card",
     "debit card",
     "bank card",
@@ -282,13 +313,21 @@ pub const CARD_EXPIRY: &[&str] = &[
 ];
 
 /// Every entry that makes a field secret when its words are found in a row, and whether it is about
-/// a card. [`SECRET_SUBSTRINGS`] come on top.
+/// a card. [`field_substrings`] come on top.
 pub fn field_entries() -> impl Iterator<Item = (&'static str, bool)> {
     [SECRET_SINGLE_WORDS, SECRET_PHRASES, FIELD_ENTRIES]
         .into_iter()
         .flatten()
         .map(|entry| (*entry, false))
         .chain(CARD_ENTRIES.iter().map(|entry| (*entry, true)))
+}
+
+/// Everything that makes a field secret when it is found anywhere.
+pub fn field_substrings() -> impl Iterator<Item = &'static str> {
+    [SECRET_SUBSTRINGS, FIELD_SUBSTRINGS]
+        .into_iter()
+        .flatten()
+        .copied()
 }
 
 /// Entries of [`field_entries`] without their spaces, and how many words they have.
@@ -306,7 +345,7 @@ static FIELD_LOOKUP: LazyLock<HashMap<String, usize>> = LazyLock::new(|| {
 #[must_use]
 pub fn is_secret_field(name: &str) -> bool {
     ways_to_read(name).iter().any(|name| {
-        has_secret_substring(name)
+        has_any(name, field_substrings())
             || [name.clone(), apart(name)]
                 .iter()
                 .any(|name| has_field_entry(&secret_words(name)))
@@ -371,15 +410,15 @@ fn secret_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn has_secret_substring(text: &str) -> bool {
+fn has_any(text: &str, mut entries: impl Iterator<Item = &'static str>) -> bool {
     // Without invisible characters, so "p\u{200b}assword" stays one word.
     let seen: String = text.chars().filter(|c| !is_unseen(*c)).map(plain).collect();
     let seen = seen.to_lowercase();
-    SECRET_SUBSTRINGS.iter().any(|entry| seen.contains(entry))
+    entries.any(|entry| seen.contains(entry))
 }
 
 fn text_asks_for_secret(text: &str) -> bool {
-    if has_secret_substring(text) {
+    if has_any(text, SECRET_SUBSTRINGS.iter().copied()) {
         return true;
     }
     let words = secret_words(text);
@@ -625,6 +664,23 @@ mod tests {
             "短信验证码",
             "パスワード",
             "비밀번호",
+            "creditcardnumber",
+            "txtcardnumber",
+            "cardcvv",
+            "cardcvc2",
+            "cvvcode",
+            "cvccode",
+            "otpcode",
+            "smsotp",
+            "totpcode",
+            "mfacode",
+            "2facode",
+            "2FACode",
+            "bankaccountnumber",
+            "newpassword",
+            "confirmpassword",
+            "loginpassword1",
+            "passwordagain",
             "Kreditkartennummer",
             "mot_de_passe",
             "Contraseña",
@@ -637,7 +693,7 @@ mod tests {
         for (entry, _) in field_entries() {
             assert!(is_secret_field(entry), "{entry} is secret");
         }
-        for entry in SECRET_SUBSTRINGS {
+        for entry in field_substrings() {
             assert!(is_secret_field(entry), "{entry} is secret");
         }
     }
@@ -674,6 +730,9 @@ mod tests {
             "Option",
             "Accidents",
             "hotpot",
+            "recvcount",
+            "cardnotes",
+            "compasscourse",
             "",
         ] {
             assert!(!is_secret_field(name), "{name} is ordinary");

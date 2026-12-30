@@ -17,7 +17,7 @@ use blitz_core::page::{
     PageAction, PageAnswer, PageFailure, PageKey, PageNews, PageReading, PageRect, PageRequest,
     RequestId, Seen, Submits,
 };
-use blitz_core::secrets::{CARD_EXPIRY, SECRET_SUBSTRINGS, field_entries};
+use blitz_core::secrets::{CARD_EXPIRY, field_entries, field_substrings};
 use blitz_engine::servo::{
     Code, DevicePoint, EventLoopWaker, ImeEvent, InputEvent, Key, KeyState, KeyboardEvent,
     Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
@@ -736,9 +736,7 @@ fn listed_secrets() -> String {
 
     let mut page = String::from("<!doctype html><meta charset=utf-8><title>Listed</title>");
     let entries = field_entries().map(|(entry, _)| (entry, entry.replace(' ', "_")));
-    let anywhere = SECRET_SUBSTRINGS
-        .iter()
-        .map(|entry| (*entry, format!("x{entry}x")));
+    let anywhere = field_substrings().map(|entry| (entry, format!("x{entry}x")));
     for (at, (entry, code)) in entries.chain(anywhere).enumerate() {
         let _ = write!(
             page,
@@ -756,6 +754,9 @@ fn listed_secrets() -> String {
         ("G", "id=password2"),
         ("H", "placeholder='рassword'"),
         ("I", "placeholder='2FA'"),
+        ("J", "id=creditcardnumber"),
+        ("K", "name=otpcode"),
+        ("L", "name=cardcvc2"),
     ] {
         let _ = write!(
             page,

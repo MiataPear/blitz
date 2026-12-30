@@ -5370,6 +5370,42 @@ fn staying_where_the_agents_go_is_returning() {
 }
 
 #[test]
+fn nobody_waits_for_a_tab_that_is_closed() {
+    for asked_first in [false, true] {
+        let mut play = Play::starting(two_agents());
+        play.tabs.push(TabInfo {
+            shared: false,
+            ..tab(3, "https://news.com/")
+        });
+        play.active = Some(TabId(3));
+        play.tabs_changed();
+        let mut out = Vec::new();
+        let open = |play: &mut Play| {
+            play.call_as(0, "open_tab", &json!({"address": "https://shop.com/new"}))
+        };
+        if asked_first {
+            out.extend(open(&mut play));
+        }
+        // You close the only shared tab from your own.
+        play.tabs.retain(|tab| tab.id != TAB);
+        out.extend(play.tabs_changed());
+        if !asked_first {
+            out.extend(open(&mut play));
+        }
+        out.extend(play.wait(ms(1_000)));
+        assert_eq!((switched(&out), new_tabs(&out)), (Vec::new(), 0));
+        // The agent hears of it, and nothing waits for you to return.
+        let told = play.told_to(0);
+        assert!(told.contains("Tab 1 is closed"), "{asked_first}: {told}");
+        let last = activities_of(&out, 0).last().cloned().unwrap_or_default();
+        assert!(
+            !last.starts_with("Waiting for you"),
+            "{asked_first}: {last}"
+        );
+    }
+}
+
+#[test]
 fn a_tab_tool_that_waits_for_you_lets_others_act() {
     for typing in [false, true] {
         let mut play = Play::starting(two_agents());
