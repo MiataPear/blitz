@@ -46,6 +46,8 @@ const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
 const ENGINE_ANIMATION_FRAME: Duration = Duration::from_millis(16);
 /// Pixels scrolled by one notch of the mouse wheel.
 const WHEEL_NOTCH: f32 = 64.0;
+/// Periodic sweep interval for hibernating idle background tabs.
+const HIBERNATION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Messages delivered to the event loop from other threads.
 #[derive(Debug)]
@@ -121,6 +123,7 @@ pub struct App {
     clicks: Option<Clicks>,
     pace: Pace,
     next_minute: Instant,
+    next_hibernation: Instant,
     visible: bool,
     /// The last frame showed a live web page.
     live_page: bool,
@@ -163,6 +166,7 @@ impl App {
             clicks: None,
             pace: Pace::new(now),
             next_minute: now,
+            next_hibernation: now + HIBERNATION_SWEEP_INTERVAL,
             visible: true,
             live_page: false,
             viewport: None,
@@ -207,7 +211,7 @@ impl App {
         false
     }
 
-    /// Once a minute: update the clock and let the backend hibernate idle tabs.
+    /// Once a minute: update the Start Page clock.
     fn tick_minute(&mut self, now: Instant) {
         let time = chrono::Local::now();
         self.backend.model.clock = format!("{:02}:{:02}", time.hour(), time.minute());
@@ -215,7 +219,21 @@ impl App {
         let left = Duration::from_secs(60 - u64::from(time.second().min(59)));
         let begun = Duration::from_millis(time.timestamp_subsec_millis().min(999).into());
         self.next_minute = now + left.saturating_sub(begun);
-        self.backend.dispatch(BrowserCommand::TickHibernation);
+    }
+
+    /// Run scheduled clock and tab-hibernation ticks even when input/engine wakes arrive early.
+    fn run_scheduled_ticks(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if now >= self.next_minute {
+            self.tick_minute(now);
+            changed = true;
+        }
+        if now >= self.next_hibernation {
+            self.next_hibernation = now + HIBERNATION_SWEEP_INTERVAL;
+            self.backend.dispatch(BrowserCommand::TickHibernation);
+            changed = true;
+        }
+        changed
     }
 
     /// Pump Servo and refresh chrome / request redraw when page state or frames update.
@@ -267,6 +285,7 @@ impl App {
         self.ui.trim_memory();
         if let Some(shell) = &mut self.shell {
             shell.artwork.release(&mut shell.gpu.canvas);
+            shell.gpu.release_chrome_target();
         }
         self.backend.reclaim_memory();
     }
@@ -1075,8 +1094,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
             let now = Instant::now();
-            if now >= self.next_minute {
-                self.tick_minute(now);
+            if self.run_scheduled_ticks(now) {
                 self.refresh();
             } else {
                 self.sync_engine();
@@ -1340,10 +1358,14 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(feature = "capture")]
         self.play_demo();
+        let now = Instant::now();
+        if self.run_scheduled_ticks(now) {
+            self.stale = true;
+        }
         if self.stale {
             self.refresh();
         }
-        let mut wake = self.next_minute;
+        let mut wake = self.next_minute.min(self.next_hibernation);
         #[cfg(feature = "capture")]
         if let Some(cue) = self.demo.next() {
             wake = wake.min(cue);

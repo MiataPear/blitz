@@ -17,7 +17,7 @@ mod placeholder {
 
     impl ServoEmbedderPlaceholder {
         /// Attempt to initialize the Servo engine backend.
-        pub fn try_new(config: EngineConfig) -> Result<Self, EngineError> {
+        pub fn try_new(config: &EngineConfig) -> Result<Self, EngineError> {
             let _ = config;
             Err(EngineError::ServoUnavailable)
         }
@@ -240,6 +240,7 @@ mod live {
         shared: Rc<SharedState>,
         views: HashMap<TabId, WebView>,
         active_tab: Option<TabId>,
+        last_viewport: Option<ViewportRect>,
         scale_factor: f32,
         dns: DnsResolver,
     }
@@ -269,7 +270,7 @@ mod live {
             let _ = rendering_context.make_current();
 
             let opts = build_low_ram_opts();
-            let preferences = build_low_ram_preferences(config);
+            let preferences = build_low_ram_preferences(&config);
             let servo = ServoBuilder::default()
                 .opts(opts)
                 .preferences(preferences)
@@ -291,6 +292,7 @@ mod live {
                 shared,
                 views: HashMap::new(),
                 active_tab: None,
+                last_viewport: None,
                 scale_factor: scale_factor.max(1.0),
                 dns: DnsResolver::system(256, 600),
             }
@@ -365,7 +367,8 @@ mod live {
             url: Url,
             viewport: Option<ViewportRect>,
         ) -> &WebView {
-            if let Some(vp) = viewport {
+            if let Some(vp) = viewport.or(self.last_viewport) {
+                self.last_viewport = Some(vp);
                 self.resize_surface(vp);
             }
             if !self.views.contains_key(&tab_id) {
@@ -414,6 +417,17 @@ mod live {
                 }
             }
         }
+
+        /// Shrink the shared offscreen GPU surface to 1x1 when no live WebViews exist
+        /// (e.g. on `about:newtab` or after closing/hibernating all web tabs) to release
+        /// full-resolution IOSurface/VRAM memory.
+        fn shrink_offscreen_surface(&self) {
+            let minimal = dpi::PhysicalSize::new(1, 1);
+            if self.rendering_context.size() != minimal {
+                let _ = self.rendering_context.make_current();
+                self.rendering_context.resize(minimal);
+            }
+        }
     }
 
     impl WebEngine for ServoEngine {
@@ -443,11 +457,12 @@ mod live {
             url: &str,
             viewport: ViewportRect,
         ) -> Result<(), EngineError> {
-            self.resize_surface(viewport);
+            self.last_viewport = Some(viewport);
             if is_internal_chrome_url(url) {
                 self.destroy_webview(tab_id);
                 return Ok(());
             }
+            self.resize_surface(viewport);
             let parsed = Url::parse(url).map_err(|_| EngineError::InvalidUrl(url.to_string()))?;
             self.active_tab = Some(tab_id);
             let _ = self.ensure_webview(tab_id, parsed, Some(viewport));
@@ -491,6 +506,10 @@ mod live {
         }
 
         fn resize(&mut self, tab_id: TabId, viewport: ViewportRect) -> Result<(), EngineError> {
+            self.last_viewport = Some(viewport);
+            if self.views.is_empty() {
+                return Ok(());
+            }
             self.resize_surface(viewport);
             if let Some(webview) = self.views.get(&tab_id) {
                 let size = dpi::PhysicalSize::new(viewport.width.max(1), viewport.height.max(1));
@@ -501,6 +520,7 @@ mod live {
 
         fn destroy_webview(&mut self, tab_id: TabId) {
             if let Some(webview) = self.views.remove(&tab_id) {
+                webview.clear_session_history();
                 self.shared
                     .webview_to_tab
                     .borrow_mut()
@@ -519,6 +539,9 @@ mod live {
                     .borrow_mut()
                     .remove(&webview.id());
                 drop(webview);
+                if self.views.is_empty() {
+                    self.shrink_offscreen_surface();
+                }
             }
         }
 
@@ -568,7 +591,11 @@ mod live {
         }
 
         fn reclaim_memory(&mut self) {
+            self.servo.network_manager().clear_cache();
             self.dns.clear();
+            if self.views.is_empty() {
+                self.shrink_offscreen_surface();
+            }
             self.views.shrink_to_fit();
             self.shared.webview_to_tab.borrow_mut().shrink_to_fit();
             self.shared.webview_urls.borrow_mut().shrink_to_fit();
@@ -611,22 +638,52 @@ mod live {
         }
     }
 
-    fn build_low_ram_preferences(config: EngineConfig) -> Preferences {
-        // Aggressive, layout-safe SpiderMonkey GC limits (keep compacting GC off per servo#47577),
-        // lean HTTP memory cache, bounded worker pools, and a Servo 0.9 feature-accurate desktop
-        // User-Agent (`Firefox/109.0`, the last release prior to CSS `@container` queries, which
-        // Servo 0.9 does not yet evaluate in layout — preventing broken `@container`-gated layouts
-        // such as Google Search's overlapping left AI-mode rail).
+    fn build_low_ram_preferences(config: &EngineConfig) -> Preferences {
+        // Low-RAM Servo + SpiderMonkey tuning:
+        // - Keep compacting GC off per servo#47577, but cap per-ScriptThread JS heap (`192 MiB`),
+        //   enable per-zone GC, and tighten GC growth triggers so heavy SPAs (YouTube/Discord)
+        //   collect dead objects eagerly instead of ballooning.
+        // - Disable Servo's 20-page BFCache (`session_history_max_length: 0`) so navigated-away
+        //   pages close their pipelines immediately (Blitz keeps lightweight URL Back/Forward
+        //   stacks in `TabManager`).
+        // - Shrink Servo's in-RAM HTTP cache from 2,000 responses (`UnitWeighter`) to 128 hot
+        //   responses and spill the rest to a 64 MiB SQLite disk cache.
+        // - Trim worker thread pools (Stylo, Tokio, WebRender, GlobalPool, Canvas) and disable
+        //   unused WebXR/Gamepad APIs to cut thread-stack and arena overhead.
+        // - Use a Servo 0.9 feature-accurate desktop User-Agent (`Firefox/109.0`, the last
+        //   release prior to CSS `@container` queries, which Servo 0.9 does not yet evaluate).
+        let disk_cache = config
+            .http_disk_cache_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut prefs = Preferences {
+            js_mem_max: 192,
+            js_mem_gc_per_zone_enabled: true,
             js_mem_gc_empty_chunk_count_min: 0,
-            js_mem_gc_high_frequency_heap_growth_max: 200,
-            js_mem_gc_high_frequency_high_limit_mb: 256,
-            js_mem_gc_high_frequency_low_limit_mb: 64,
-            js_mem_gc_malloc_threshold_base_mb: 24,
-            network_http_cache_size: 2000,
+            js_mem_gc_high_frequency_heap_growth_max: 150,
+            js_mem_gc_high_frequency_heap_growth_min: 120,
+            js_mem_gc_low_frequency_heap_growth: 115,
+            js_mem_gc_high_frequency_high_limit_mb: 128,
+            js_mem_gc_high_frequency_low_limit_mb: 32,
+            js_mem_gc_malloc_threshold_base_mb: 12,
+            js_mem_gc_urgent_threshold_mb: 8,
+            session_history_max_length: 0,
+            network_http_cache_size: 128,
+            network_http_disk_cache: disk_cache,
+            network_http_disk_cache_size: 64 * 1024 * 1024,
+            network_max_content_length: 2 * 1024 * 1024,
             network_enforce_tls_enabled: config.https_first,
-            thread_pool_async_runtime_workers_max: 4,
-            thread_pool_canvas_workers: 2,
+            layout_threads: 2,
+            thread_pool_workers_max: 2,
+            thread_pool_async_runtime_workers_max: 2,
+            thread_pool_webrender_workers_max: 2,
+            thread_pool_canvas_workers: 0,
+            dom_gamepad_enabled: false,
+            dom_webxr_enabled: false,
+            dom_webxr_glwindow_enabled: false,
+            dom_webxr_openxr_enabled: false,
+            dom_webxr_hands_enabled: false,
             embedder_name: "Blitz".to_string(),
             user_agent: compatibility_user_agent().to_string(),
             shell_background_color_rgba: DARK_SURFACE_RGBA,

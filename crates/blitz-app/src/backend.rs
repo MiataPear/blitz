@@ -126,8 +126,19 @@ impl Backend {
             return;
         };
         let (config, storage) = mock_ctrl.into_parts();
+        let mut engine_config = EngineConfig::from(&config.security);
+        if let Some(dir) = self
+            .config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(profile_dir)
+            && std::fs::create_dir_all(&dir).is_ok()
+        {
+            engine_config = engine_config.with_http_disk_cache(dir.join("http-cache.sqlite3"));
+        }
         let mut servo_engine = ServoEngine::new(
-            EngineConfig::from(&config.security),
+            engine_config,
             offscreen,
             waker,
             scale_factor,
