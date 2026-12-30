@@ -11,6 +11,7 @@ mod popups;
 pub mod servo_backend;
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use blitz_config::SecurityConfig;
 use blitz_core::TabId;
@@ -214,6 +215,11 @@ pub trait WebEngine {
     /// Drain asynchronous events emitted by the engine since the last call.
     fn drain_events(&mut self) -> Vec<EngineEvent> {
         Vec::new()
+    }
+
+    /// When the event loop has to be pumped at the latest, if nothing wakes it before.
+    fn wakes_at(&self) -> Option<Instant> {
+        None
     }
 
     /// Pump one tick of the engine event loop (maps to `Servo::spin_event_loop`).

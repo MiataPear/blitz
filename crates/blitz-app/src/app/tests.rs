@@ -1982,3 +1982,31 @@ fn a_task_is_still_woken_while_the_window_is_minimized() {
     play.rig.later(at - now + Duration::from_millis(1));
     play.until_asked();
 }
+
+#[test]
+fn a_cursor_shows_where_the_mouse_goes_down() {
+    let mut play = Play::working();
+    play.answers_acts = false;
+    play.click(1);
+    play.until("the click", |play| play.acts() == 1);
+    let place = |play: &Play| play.rig.backend.model.page_items[0].rect;
+    assert_eq!(place(&play), Rect::new(10.0, 20.0, 30.0, 40.0));
+    let pressing = |number| PageNews::Pressing {
+        tab: play.tab,
+        item: item(number),
+        rect: PageRect {
+            x: 200.0,
+            y: 300.0,
+            w: 30.0,
+            h: 40.0,
+        },
+    };
+    let (mine, other) = (pressing(1), pressing(2));
+    play.report(other);
+    play.turn();
+    assert_eq!(play.rig.backend.model.page_items.len(), 1);
+    assert_eq!(place(&play), Rect::new(10.0, 20.0, 30.0, 40.0));
+    play.report(mine);
+    play.turn();
+    assert_eq!(place(&play), Rect::new(200.0, 300.0, 30.0, 40.0));
+}

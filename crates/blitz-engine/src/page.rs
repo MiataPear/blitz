@@ -12,17 +12,25 @@ use blitz_core::page::{
 use blitz_core::secrets::{CARD_EXPIRY, SECRET_SUBSTRINGS, TWINS, field_entries, is_secret_field};
 use serde_json::{Value, json};
 
-/// The script, with the words for secrets that [`is_secret_field`] also goes by.
+/// What agents need, with the words for secrets that [`is_secret_field`] also goes by.
 static SCRIPT: LazyLock<String> = LazyLock::new(|| {
     let entries: Vec<_> = field_entries().collect();
     let twins: Vec<_> = TWINS.iter().collect();
     let secrets = json!({
         "entries": entries, "expiry": CARD_EXPIRY, "anywhere": SECRET_SUBSTRINGS, "twins": twins,
     });
-    include_str!("page.js")
-        .trim_end()
-        .replacen("\"THE SECRETS\"", &secrets.to_string(), 1)
+    whole_script(include_str!("page.js")).replacen("\"THE SECRETS\"", &secrets.to_string(), 1)
 });
+
+/// What dropdowns need. Small, as it is sent whenever a person presses something.
+static DROPDOWNS: LazyLock<String> = LazyLock::new(|| whole_script(include_str!("dropdowns.js")));
+
+/// The parts that all scripts have, with `calls` in their place.
+fn whole_script(calls: &str) -> String {
+    include_str!("common.js")
+        .trim_end()
+        .replacen("  \"THE CALLS\";", calls.trim_end(), 1)
+}
 
 /// The longest answer taken from a page, in bytes.
 const MAX_ANSWER: usize = 2 * 1024 * 1024;
@@ -41,13 +49,23 @@ const MAX_PLACE: f64 = 10_000_000.0;
 /// The script that makes `call` with `argument`, which reaches it only as JSON.
 #[must_use]
 pub fn script(call: &str, argument: &Value) -> String {
+    calling(&SCRIPT, call, argument)
+}
+
+/// [`script`], for the calls that listen for dropdowns and answer them.
+#[must_use]
+pub fn dropdown_script(call: &str, argument: &Value) -> String {
+    calling(&DROPDOWNS, call, argument)
+}
+
+fn calling(script: &str, call: &str, argument: &Value) -> String {
     let call = Value::from(call);
     // JSON allows these two in strings. JavaScript took them as line ends until 2019.
     let argument = argument
         .to_string()
         .replace('\u{2028}', "\\u2028")
         .replace('\u{2029}', "\\u2029");
-    format!("{}({call}, {argument})", *SCRIPT)
+    format!("{script}({call}, {argument})")
 }
 
 /// A number for a page that has none yet. Hard to guess, so that a page can't pass for another one.
@@ -121,16 +139,7 @@ pub fn located(value: &Value) -> Result<(Seen, PageRect), PageFailure> {
             _ => Err(PageFailure::Broken),
         })
         .collect::<Result<_, _>>()?;
-    let rect = field(value, "rect")?;
-    let rect = PageRect {
-        x: place(rect, "x")?,
-        y: place(rect, "y")?,
-        w: place(rect, "w")?,
-        h: place(rect, "h")?,
-    };
-    if rect.w < 0.0 || rect.h < 0.0 {
-        return Err(PageFailure::Broken);
-    }
+    let rect = rect(field(value, "rect")?)?;
     let form_action = match value.get("form_action") {
         None | Some(Value::Null) => None,
         Some(text) => Some(bare_string(text, MAX_LONG)?),
@@ -172,9 +181,23 @@ pub fn seen(seen: &Seen) -> Value {
     })
 }
 
-/// Check an answer to `target`: where to click, in logical pixels from the top left.
-pub fn point(value: &Value) -> Result<(f32, f32), PageFailure> {
-    Ok((place(value, "x")?, place(value, "y")?))
+/// Check an answer to `target`: where to click, in logical pixels from the top left, and the item's
+/// box. The point has to be the middle of that box, where the cursor shows, and inside the web view,
+/// whose size is `view`.
+pub fn target(value: &Value, view: (f32, f32)) -> Result<((f32, f32), PageRect), PageFailure> {
+    let point = field(value, "point")?;
+    let (x, y) = (place(point, "x")?, place(point, "y")?);
+    let at = rect(field(value, "box")?)?;
+    let is_middle = |at: f32, start: f32, length: f32| {
+        (start..=start + length).contains(&at) && (at - start - length / 2.0).abs() <= 1.0
+    };
+    let is_in_box = is_middle(x, at.x, at.w) && is_middle(y, at.y, at.h);
+    let is_in_view = (0.0..view.0).contains(&x) && (0.0..view.1).contains(&y);
+    if is_in_box && is_in_view {
+        Ok(((x, y), at))
+    } else {
+        Err(PageFailure::Changed)
+    }
 }
 
 /// Check an answer to `select`: what to type.
@@ -311,6 +334,19 @@ fn whole<T: TryFrom<u64>>(value: &Value) -> Result<T, PageFailure> {
         .ok_or(PageFailure::Broken)
 }
 
+fn rect(value: &Value) -> Result<PageRect, PageFailure> {
+    let rect = PageRect {
+        x: place(value, "x")?,
+        y: place(value, "y")?,
+        w: place(value, "w")?,
+        h: place(value, "h")?,
+    };
+    if rect.w < 0.0 || rect.h < 0.0 {
+        return Err(PageFailure::Broken);
+    }
+    Ok(rect)
+}
+
 fn place(value: &Value, name: &str) -> Result<f32, PageFailure> {
     field(value, name)?
         .as_f64()
@@ -324,6 +360,63 @@ mod tests {
     use super::*;
     use blitz_core::secrets::{CARD_EXPIRY, SECRET_SUBSTRINGS, field_entries};
     use serde_json::json;
+
+    #[test]
+    fn only_the_middle_of_the_items_box_is_pressed() {
+        let view = (800.0, 600.0);
+        let ask = |x: f64, y: f64, at: [f64; 4]| {
+            let [left, top, w, h] = at;
+            let answer = json!({
+                "point": { "x": x, "y": y }, "box": { "x": left, "y": top, "w": w, "h": h },
+            });
+            target(&answer, view)
+        };
+        let button = [100.0, 40.0, 60.0, 20.0];
+        let rect = PageRect {
+            x: 100.0,
+            y: 40.0,
+            w: 60.0,
+            h: 20.0,
+        };
+        assert_eq!(ask(130.0, 50.0, button), Ok(((130.0, 50.0), rect)));
+        for (x, y, at) in [
+            // Beside the box, and in it but not where the cursor is.
+            (400.0, 50.0, button),
+            (130.0, 61.0, button),
+            (105.0, 50.0, button),
+            // Outside the web view, though it is the middle of the box.
+            (-10.0, 50.0, [-40.0, 40.0, 60.0, 20.0]),
+            (800.0, 50.0, [770.0, 40.0, 60.0, 20.0]),
+            (130.0, 600.0, [100.0, 590.0, 60.0, 20.0]),
+        ] {
+            assert_eq!(ask(x, y, at), Err(PageFailure::Changed), "{x} {y} {at:?}");
+        }
+        assert_eq!(
+            ask(1.0, 1.0, [2.0, 2.0, -2.0, -2.0]),
+            Err(PageFailure::Broken)
+        );
+        for wrong in [
+            json!({ "x": 1, "y": 1 }),
+            json!({ "point": { "x": 1, "y": 1 } }),
+        ] {
+            assert_eq!(target(&wrong, view), Err(PageFailure::Broken));
+        }
+    }
+
+    #[test]
+    fn a_press_sends_only_what_dropdowns_need() {
+        let small = dropdown_script("watchDropdowns", &json!({}));
+        assert!(small.len() < 16 * 1024, "{}", small.len());
+        assert!(small.len() * 3 < script("read", &json!({})).len());
+        for (script, call) in [(&*SCRIPT, "locate"), (&*DROPDOWNS, "takeDropdown")] {
+            assert!(script.starts_with("//") && script.ends_with("})"));
+            assert!(script.contains(&format!("const {call} = ")), "{call}");
+            for left in ["THE CALLS", "THE SECRETS"] {
+                assert!(!script.contains(left), "{left}");
+            }
+        }
+        assert!(!DROPDOWNS.contains(CARD_EXPIRY[0]));
+    }
 
     fn entry(number: &Value) -> Value {
         json!({

@@ -472,6 +472,8 @@ fn pages_in_servo() {
     another_site_hears_nothing(&mut browser);
     a_click_that_never_came_is_no_success(&mut browser);
     a_key_is_guarded_too(&mut browser);
+    a_point_that_is_not_on_its_item_is_never_pressed(&mut browser);
+    typing_goes_on_after_a_rest(&mut browser);
     a_sharp_screen_changes_nothing(&mut browser);
     a_form_too_long_to_show_is_left_alone(&mut browser);
     leaving_a_page_counts_as_done(&mut browser);
@@ -1172,6 +1174,78 @@ fn a_key_is_guarded_too(browser: &mut Browser) {
         failed(PageFailure::Changed)
     );
     assert!(browser.read(0).text.contains("Bought 0"));
+}
+
+fn a_point_that_is_not_on_its_item_is_never_pressed(browser: &mut Browser) {
+    browser.open("liar.html");
+    let seen = browser.see("Harmless");
+    let harmless = seen.item.at;
+    let act = PageRequest::Act {
+        seen,
+        action: PageAction::Click,
+    };
+    // Where the page says that the mouse goes is told before it goes there.
+    let mut told = Vec::new();
+    let request = browser.send(act);
+    let answer = browser.wait("an answer", |event| match event {
+        EngineEvent::Page(PageNews::Pressing { item, .. }) => {
+            told.push(*item);
+            None
+        }
+        EngineEvent::Page(PageNews::Answer {
+            request: one,
+            answer,
+            ..
+        }) if *one == request => Some(answer.clone()),
+        _ => None,
+    });
+    assert_eq!(answer, failed(PageFailure::Changed));
+    assert!(told.is_empty());
+    let text = browser.read(0).text;
+    assert!(text.contains("Pressed: nothing"), "{text}");
+
+    // Without the lie, the box that is told is where the item is.
+    browser.click_by_hand("Be honest");
+    browser.wait_to_read("honest now");
+    let (seen, place) = browser.locate(harmless);
+    let action = PageAction::Click;
+    let request = browser.send(PageRequest::Act { seen, action });
+    let pressed = browser.wait("where it goes", |event| match event {
+        EngineEvent::Page(PageNews::Pressing { item, rect, .. }) if *item == harmless => {
+            Some(rect.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(pressed, place);
+    assert_eq!(browser.answer_to(request), PageAnswer::Acted);
+    browser.wait_to_read("Pressed: harmless");
+}
+
+/// Whatever else happens, the engine says when it has to be looked after again.
+fn typing_goes_on_after_a_rest(browser: &mut Browser) {
+    browser.open("tricky.html");
+    let seen = browser.see("Name");
+    let action = type_in("Ada", true);
+    assert_eq!(browser.engine.wakes_at(), None);
+    browser.send(PageRequest::Act { seen, action });
+    let started = Instant::now();
+    let wakes_at = loop {
+        assert!(started.elapsed() < PATIENCE, "it never rested");
+        browser.spin();
+        if let Some(at) = browser.engine.wakes_at() {
+            break at;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert!(wakes_at <= Instant::now() + Duration::from_millis(50));
+    // Nothing else wakes the engine now.
+    thread::sleep(Duration::from_millis(60));
+    browser.wait("the text", |event| {
+        matches!(event, EngineEvent::Page(PageNews::Answer { answer, .. }) if *answer == PageAnswer::Acted)
+            .then_some(())
+    });
+    assert_eq!(browser.engine.wakes_at(), None);
+    assert_eq!(browser.value("Name"), "Ada");
 }
 
 fn a_sharp_screen_changes_nothing(browser: &mut Browser) {

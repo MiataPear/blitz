@@ -667,6 +667,7 @@ impl Bolt<'_> {
                 request, answer, ..
             } if request.0 >= OWN_REQUESTS => return self.place_found(*request, answer),
             PageNews::Answer { .. } => None,
+            PageNews::Pressing { tab, item, rect } => return self.pressing(*tab, *item, rect),
             PageNews::ControlGone { .. } => {
                 self.show(news.clone());
                 None
@@ -761,6 +762,14 @@ impl Bolt<'_> {
             places.items.iter().any(is_it)
         });
         self.place(tab, item, Some(rect));
+    }
+
+    /// The cursor shows where the mouse goes down, also if the item has moved since the last look.
+    fn pressing(&mut self, tab: TabId, item: ItemRef, rect: &PageRect) {
+        let mut places = self.runner.places.items.iter();
+        if places.any(|(_, at, one)| (*at, *one) == (tab, item)) {
+            self.place(tab, item, Some(rect));
+        }
     }
 
     fn place(&mut self, tab: TabId, item: ItemRef, rect: Option<&PageRect>) {

@@ -42,8 +42,8 @@ mod live {
 
     use blitz_core::TabId;
     use blitz_core::page::{
-        Choice, ControlId, DialogAnswer, HeldId, HeldWhat, ItemKind, PageAction, PageAnswer,
-        PageFailure, PageKey, PageNews, PageRect, PageRequest, RequestId, Seen,
+        Choice, ControlId, DialogAnswer, HeldId, HeldWhat, ItemKind, ItemRef, PageAction,
+        PageAnswer, PageFailure, PageKey, PageNews, PageRect, PageRequest, RequestId, Seen,
     };
     use euclid::Scale;
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
@@ -114,12 +114,17 @@ mod live {
         step: Step,
         /// Where the mouse goes, in logical pixels from the top left.
         point: (f32, f32),
+        /// The box of the item that is pressed there.
+        item: ItemRef,
+        rect: PageRect,
+        /// The size of the web view, in the same.
+        view: (f32, f32),
         /// What to type, once the script has said.
         text: String,
         /// Whether the mouse button is down.
         holding: bool,
-        /// When the script gave the item the keyboard.
-        has_keyboard_since: Option<Instant>,
+        /// When [`Step::Rest`] is over.
+        rests_until: Option<Instant>,
     }
 
     /// What an [`Act`] waits for: an answer from the page script, or a page to have handled input.
@@ -143,9 +148,12 @@ mod live {
         Typed,
         /// The script gives the item keyboard focus.
         Focus,
-        /// The script checks that the item still has the keyboard, again and again for
-        /// [`KEYBOARD_REST`], before a key or text goes there.
+        /// The script checks that the item has kept the keyboard.
         Ready,
+        /// Nothing is done for [`KEYBOARD_REST`].
+        Rest,
+        /// The script checks that once more, right before a key or text goes there.
+        StillReady,
         Key,
         /// The script tells whether the key was for the item.
         Keyed,
@@ -912,7 +920,7 @@ mod live {
                 let listened = may_open_a_dropdown(&event);
                 if listened.is_some() {
                     // Servo runs a script at once and input later, so this is listening in time.
-                    let watch = page::script("watchDropdowns", &json!({}));
+                    let watch = page::dropdown_script("watchDropdowns", &json!({}));
                     webview.evaluate_javascript(watch, |_| {});
                 }
                 let sent = webview.notify_input_event(event);
@@ -933,7 +941,7 @@ mod live {
                 };
                 if !key {
                     if done {
-                        let unwatch = page::script("unwatchDropdowns", &json!({}));
+                        let unwatch = page::dropdown_script("unwatchDropdowns", &json!({}));
                         webview.evaluate_javascript(unwatch, |_| {});
                     }
                     continue;
@@ -943,7 +951,8 @@ mod live {
                     .asked_to_list
                     .borrow_mut()
                     .push((token, tab, Instant::now()));
-                let take = page::script("takeDropdown", &json!({ "done": done, "token": token }));
+                let take =
+                    page::dropdown_script("takeDropdown", &json!({ "done": done, "token": token }));
                 let shared = Rc::clone(&self.shared);
                 webview.evaluate_javascript(take, move |result| {
                     let value = script_answer(result).unwrap_or_default();
@@ -1294,7 +1303,7 @@ mod live {
                         && let Some(webview) = self.views.get(&dropdown.tab)
                     {
                         let argument = json!({ "token": token, "chosen": chosen });
-                        let apply = page::script("applyDropdown", &argument);
+                        let apply = page::dropdown_script("applyDropdown", &argument);
                         webview.evaluate_javascript(apply, |_| {});
                     }
                 }
@@ -1391,6 +1400,11 @@ mod live {
 
         fn drain_events(&mut self) -> Vec<EngineEvent> {
             std::mem::take(&mut *self.shared.events.borrow_mut())
+        }
+
+        fn wakes_at(&self) -> Option<Instant> {
+            let act = self.act.as_ref()?;
+            act.rests_until.filter(|_| act.step == Step::Rest)
         }
 
         fn spin_event_loop(&mut self) {
@@ -1541,16 +1555,26 @@ mod live {
                 PageAction::Press(_) => Step::Focus,
                 _ => Step::Target,
             };
+            let size = self.rendering_context.size();
+            let length = |pixels: u32| pixels as f32 / self.scale_factor;
             self.act = Some(Box::new(Act {
                 tab,
                 request,
                 seen: page::seen(seen),
                 action,
                 step: first,
+                item: seen.item.at,
                 point: (0.0, 0.0),
+                rect: PageRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                },
+                view: (length(size.width), length(size.height)),
                 text: String::new(),
                 holding: false,
-                has_keyboard_since: None,
+                rests_until: None,
             }));
             self.take_step(first);
         }
@@ -1569,6 +1593,9 @@ mod live {
                     continue;
                 }
                 let Some(arrival) = self.shared.arrivals.borrow_mut().pop_front() else {
+                    if act.has_rested(Instant::now()) {
+                        self.take_step(Step::StillReady);
+                    }
                     return;
                 };
                 let next = match arrival {
@@ -1576,7 +1603,17 @@ mod live {
                         if (request, step) != (act.request, act.step) {
                             continue;
                         }
-                        act.after_script(result)
+                        let is_target = step == Step::Target;
+                        let next = act.after_script(result);
+                        if is_target && next.is_ok() {
+                            // The cursor goes along if the item has moved since it was shown.
+                            self.shared.push(EngineEvent::Page(PageNews::Pressing {
+                                tab: act.tab,
+                                item: act.item,
+                                rect: act.rect.clone(),
+                            }));
+                        }
+                        next
                     }
                     // A page that left because of a key hears no more of it.
                     Arrival::Input(false) if act.step == Step::KeyUp => Ok(None),
@@ -1604,6 +1641,10 @@ mod live {
                 return;
             };
             act.step = step;
+            if step == Step::Rest {
+                act.rests_until = Some(Instant::now() + KEYBOARD_REST);
+                return;
+            }
             if step.is_last_input(&act.action) {
                 self.shared.mark_delivered(act.request);
             }
@@ -1809,7 +1850,9 @@ mod live {
                     }),
                 ),
                 Step::Focus => ("focus", json!({ "act": act, "seen": seen })),
-                Step::Ready => ("ready", json!({ "seen": seen, "action": action })),
+                Step::Ready | Step::StillReady => {
+                    ("ready", json!({ "seen": seen, "action": action }))
+                }
                 _ => ("landed", json!({ "document": seen["document"] })),
             }
         }
@@ -1825,7 +1868,7 @@ mod live {
             };
             Ok(match self.step {
                 Step::Target => {
-                    self.point = page::point(&value)?;
+                    (self.point, self.rect) = page::target(&value, self.view)?;
                     Some(Step::Move)
                 }
                 Step::Aim => Some(Step::Down),
@@ -1833,25 +1876,19 @@ mod live {
                 Step::Clicked if self.action != PageAction::Click => Some(Step::Select),
                 Step::Select => {
                     self.text = page::typed(&value)?;
-                    self.has_keyboard_since = Some(Instant::now());
                     Some(Step::Ready)
                 }
-                Step::Focus => {
-                    self.has_keyboard_since = Some(Instant::now());
-                    Some(Step::Ready)
-                }
-                Step::Ready
-                    if self
-                        .has_keyboard_since
-                        .is_none_or(|since| since.elapsed() < KEYBOARD_REST) =>
-                {
-                    Some(Step::Ready)
-                }
-                Step::Ready if matches!(self.action, PageAction::Press(_)) => Some(Step::Key),
-                Step::Ready => Some(Step::Commit),
+                Step::Focus => Some(Step::Ready),
+                Step::Ready => Some(Step::Rest),
+                Step::StillReady if matches!(self.action, PageAction::Press(_)) => Some(Step::Key),
+                Step::StillReady => Some(Step::Commit),
                 Step::Keyed => Some(Step::KeyUp),
                 _ => None,
             })
+        }
+
+        fn has_rested(&self, now: Instant) -> bool {
+            self.step == Step::Rest && self.rests_until.is_some_and(|until| now >= until)
         }
 
         /// What it means that a script has failed. After the last input, only the page saying that it
@@ -2184,8 +2221,8 @@ mod live {
             js_mem_gc_high_frequency_high_limit_mb: 256,
             js_mem_gc_high_frequency_low_limit_mb: 64,
             // Scripts leave little on the heap itself, but much beside it, such as their source.
-            // Agents run many, so clean up early.
-            js_mem_gc_malloc_threshold_base_mb: 4,
+            // Agents run many. With 16 or more, memory still grew after 30 tasks; less than 12 saved little.
+            js_mem_gc_malloc_threshold_base_mb: 12,
             network_http_cache_size: 2000,
             network_enforce_tls_enabled: config.https_first,
             thread_pool_async_runtime_workers_max: 4,
@@ -2239,6 +2276,58 @@ mod live {
     mod tests {
         use super::*;
         use servo::InputEventAndId;
+
+        #[test]
+        fn the_keyboard_is_checked_before_and_after_a_rest() {
+            let act = |action, step| Act {
+                tab: TabId(1),
+                request: RequestId(1),
+                seen: json!({}),
+                action,
+                step,
+                point: (0.0, 0.0),
+                item: ItemRef {
+                    document: 1,
+                    number: 1,
+                },
+                rect: PageRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                },
+                view: (0.0, 0.0),
+                text: String::new(),
+                holding: false,
+                rests_until: None,
+            };
+            let typing = PageAction::Type {
+                text: "a".to_string(),
+                replace: true,
+            };
+            for (action, first, last) in [
+                (PageAction::Press(PageKey::Enter), Step::Focus, Step::Key),
+                (typing, Step::Select, Step::Commit),
+            ] {
+                let mut act = act(action, first);
+                assert_eq!(
+                    act.after_script(Ok(json!({ "text": "a" }))),
+                    Ok(Some(Step::Ready))
+                );
+                act.step = Step::Ready;
+                assert_eq!(act.after_script(Ok(json!({}))), Ok(Some(Step::Rest)));
+                let now = Instant::now();
+                act.step = Step::Rest;
+                act.rests_until = Some(now + KEYBOARD_REST);
+                assert!(!act.has_rested(now) && act.has_rested(now + KEYBOARD_REST));
+                // Input never follows on anything but this answer.
+                act.step = Step::StillReady;
+                assert_eq!(act.script().0, "ready");
+                assert_eq!(act.after_script(Ok(json!({}))), Ok(Some(last)));
+                let why = PageFailure::Changed;
+                assert_eq!(act.after_script(Err(why.clone())), Err(why));
+            }
+        }
 
         #[test]
         fn a_guard_ends_once_the_mouse_is_let_go() {

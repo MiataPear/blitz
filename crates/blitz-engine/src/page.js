@@ -1,53 +1,25 @@
-// Reads and acts on pages for Bolt. Runs in the page's own world, so the page can break or fake anything here;
-// `page.rs` checks every answer. Always returns a JSON string. Values of secret fields stay here.
-(function (call, argument) {
-  "use strict";
+  // How Bolt's agents read and act on pages. Goes into `common.js`.
 
   const TEXT_LIMIT = 24000;
   const NODE_LIMIT = 20000;
   const FIND_NODE_LIMIT = 100000;
   const FIND_LIMIT = 50;
-  const FRAME_LIMIT = 50;
   // In milliseconds. The page can do nothing else while this runs.
   const READ_TIME = 1000;
   const FIND_TIME = 4000;
   const NAME_LIMIT = 120;
-  // What a list of choices is cut to.
-  const CHOICE_LIMIT = 2000;
-  const LABEL_LIMIT = 300;
   const LONG_LIMIT = 2000;
   const OPTION_LIMIT = 500;
   const FIELD_LIMIT = 200;
   // All the text of one reading's items, so that the answer stays under the size `page.rs` takes.
   const ITEMS_LIMIT = 500000;
-
-  // A field named "id" or "firstChild" hides that property of its form, so read these through the
-  // prototype.
-  const getter = (owner, name) => {
-    const read = Object.getOwnPropertyDescriptor(owner.prototype, name).get;
-    return (target) => read.call(target);
-  };
-  const nodeType = getter(Node, "nodeType");
   const firstChild = getter(Node, "firstChild");
   const nextSibling = getter(Node, "nextSibling");
-  const parentNode = getter(Node, "parentNode");
-  const ownerDocument = getter(Node, "ownerDocument");
-  const isConnected = getter(Node, "isConnected");
   const baseURI = getter(Node, "baseURI");
-  const localName = getter(Element, "localName");
-  const shadowRoot = getter(Element, "shadowRoot");
-  const assignedSlot = getter(Element, "assignedSlot");
-  const documentElement = getter(Document, "documentElement");
-  const defaultView = getter(Document, "defaultView");
   const pageTitle = getter(Document, "title");
   const formElements = getter(HTMLFormElement, "elements");
-  const attribute = (el, name) => Element.prototype.getAttribute.call(el, name);
 
   const clean = (text) => String(text).replace(/\s+/g, " ").trim();
-  const frameOf = (doc) => {
-    const view = doc && defaultView(doc);
-    return view ? view.frameElement : null;
-  };
 
   // The registry: item numbers, which last as long as the page does.
   const KEY = Symbol.for("blitz.page");
@@ -89,9 +61,6 @@
     state.items.set(number, el);
     return number;
   };
-
-  // What is shown.
-  const styleOf = (el) => defaultView(ownerDocument(el)).getComputedStyle(el);
   const isClosed = (el) => localName(el) === "details" && attribute(el, "open") === null;
   const isFolded = (el) => {
     const parent = parentNode(el);
@@ -99,34 +68,9 @@
     return parent.querySelector(":scope > summary") !== el;
   };
   const hides = (el, style) => style.display === "none" || isFolded(el);
-  // The element around this one as shown, going through slots, shadow roots and frames.
-  const around = (el) => {
-    const parent = assignedSlot(el) || parentNode(el);
-    if (!parent) return null;
-    if (nodeType(parent) === 11) return parent.host || null;
-    return nodeType(parent) === 9 ? frameOf(parent) : parent;
-  };
   const isInHidden = (el) => {
     for (; el; el = around(el)) if (hides(el, styleOf(el))) return true;
     return false;
-  };
-  // The largest box of an item. A link can wrap over lines, or hold only a floating picture.
-  const boxOf = (el) => {
-    const largest = (rects) => {
-      let best = null;
-      for (let i = 0; i < rects.length && i < 50; i++) {
-        const rect = rects[i];
-        if (rect.width <= 0 || rect.height <= 0) continue;
-        if (!best || rect.width * rect.height > best.width * best.height) best = rect;
-      }
-      return best;
-    };
-    let best = largest(el.getClientRects());
-    let child = el.firstElementChild;
-    for (let i = 0; !best && child && i < 20; i++, child = child.nextElementSibling) {
-      best = largest(child.getClientRects());
-    }
-    return best;
   };
   const isShown = (el) =>
     !isInHidden(el) && styleOf(el).visibility === "visible" && boxOf(el) !== null;
@@ -180,18 +124,6 @@
     "script", "style", "noscript", "template", "textarea", "select", "datalist",
     "title", "object", "canvas", "video", "audio",
   ]);
-  const editable = (el) =>
-    /^(|true|plaintext-only)$/i.test(attribute(el, "contenteditable") ?? "no") ||
-    role(el) === "textbox";
-  const role = (el) => (attribute(el, "role") || "").trim().toLowerCase().split(/\s+/)[0];
-  const isFrame = (el) => localName(el) === "iframe" || localName(el) === "frame";
-  // Whether a frame holds, or is about to hold, another site's page.
-  const isForeign = (frame) => {
-    const inner = frame.contentDocument;
-    if (!inner) return true;
-    const loading = inner.URL === "about:blank" && /^https?:/.test(frame.src);
-    return loading && new URL(frame.src).origin !== location.origin;
-  };
   const enter = (el, parent) => {
     const level = {
       el,
@@ -302,53 +234,6 @@
     return { text: clean(out.text()), cut };
   };
   const textOf = (root, limit) => textOfInfo(root, limit).text;
-
-  // What an item is.
-  const ROLES = {
-    button: "button",
-    link: "link",
-    checkbox: "checkbox",
-    radio: "radio",
-    textbox: "field",
-    tab: "other",
-    menuitem: "other",
-    option: "other",
-    combobox: "other",
-  };
-  const kindOf = (el) => {
-    switch (localName(el)) {
-      case "a":
-        if (attribute(el, "href") !== null) return "link";
-        break;
-      case "button":
-        return "button";
-      case "textarea":
-        return "area";
-      case "select":
-        return "dropdown";
-      case "input":
-        switch (el.type) {
-          case "hidden":
-            return null;
-          case "submit":
-          case "button":
-          case "reset":
-          case "image":
-            return "button";
-          case "checkbox":
-          case "radio":
-            return el.type;
-          case "file":
-            return "other";
-          default:
-            return "field";
-        }
-    }
-    const named = role(el);
-    if (named !== "textbox" && editable(el)) return "area";
-    if (named === "textbox" && attribute(el, "aria-multiline") === "true") return "area";
-    return Object.hasOwn(ROLES, named) ? ROLES[named] : null;
-  };
 
   // Everything that says what an item is, in the order its name is picked from.
   const cleanWord = (word, extraCut = false) => {
@@ -818,70 +703,6 @@
       items: Array.from(found, (el) => ({ number: register(state, el), ...describe(state, el) })),
     };
   };
-
-  // Whether an item is still on this page. One in a removed frame isn't.
-  const isHere = (el) => {
-    for (; el && isConnected(el); el = frameOf(ownerDocument(el))) {
-      if (ownerDocument(el) === document) return true;
-    }
-    return false;
-  };
-  // Where the page in a frame begins, inside the frame's border and padding.
-  const insideOf = (frame) => {
-    const box = frame.getBoundingClientRect();
-    const style = styleOf(frame);
-    return {
-      left: box.left + frame.clientLeft + (parseFloat(style.paddingLeft) || 0),
-      top: box.top + frame.clientTop + (parseFloat(style.paddingTop) || 0),
-    };
-  };
-  // An item's box from the top left of the whole page's view, also when it is inside frames.
-  const placeOf = (el) => {
-    const box = boxOf(el);
-    if (!box) return null;
-    let { left, top } = box;
-    for (let frame = frameOf(ownerDocument(el)); frame; frame = frameOf(ownerDocument(frame))) {
-      const inside = insideOf(frame);
-      left += inside.left;
-      top += inside.top;
-    }
-    return { x: left, y: top, w: box.width, h: box.height };
-  };
-  const middleOf = (el) => {
-    const { x, y, w, h } = placeOf(el);
-    return { x: x + w / 2, y: y + h / 2 };
-  };
-  const isOnScreen = ({ x, y }) => x >= 0 && y >= 0 && x < innerWidth && y < innerHeight;
-  // What a click at a point of the whole page's view would hit, going into shadow roots and frames.
-  const hitAt = ({ x, y }) => {
-    let hit = document.elementFromPoint(x, y);
-    for (let i = 0; hit && i < 100; i++) {
-      let inner = null;
-      const shadow = shadowRoot(hit);
-      if (shadow) {
-        inner = shadow.elementFromPoint(x, y);
-        if (inner && inner.getRootNode() !== shadow) inner = null;
-      } else if (isFrame(hit) && !isForeign(hit)) {
-        const { left, top } = insideOf(hit);
-        x -= left;
-        y -= top;
-        inner = hit.contentDocument.elementFromPoint(x, y);
-      }
-      if (!inner) break;
-      hit = inner;
-    }
-    return hit;
-  };
-  // Whether using what was hit uses `el`: it is the item, inside it, or its label. Another item
-  // inside is not, nor is a frame.
-  const reaches = (hit, el) => {
-    const holdsText = editable(el);
-    for (let at = hit; at && ownerDocument(at) === ownerDocument(el); at = around(at)) {
-      if (at === el || (localName(at) === "label" && at.control === el)) return true;
-      if (isFrame(at) || (!holdsText && kindOf(at))) return false;
-    }
-    return false;
-  };
   const scrolls = (el, way) => /^(auto|scroll)$/.test(styleOf(el)[way]);
   // Servo sends a click to a frame even if something else of its page lies over it, unless that can
   // scroll. This is the frame that takes a click meant for `el`, if one does.
@@ -903,22 +724,6 @@
     }
     return null;
   };
-  const isInView = (el) => {
-    const middle = middleOf(el);
-    return isOnScreen(middle) && reaches(hitAt(middle), el);
-  };
-  // Positions are asked for often, so leave a page alone that already shows the item.
-  const bringIntoView = (el) => {
-    if (isInView(el)) return;
-    el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-    const middle = middleOf(el);
-    if (isOnScreen(middle)) return;
-    scrollBy({
-      left: middle.x - innerWidth / 2,
-      top: middle.y - innerHeight / 2,
-      behavior: "instant",
-    });
-  };
   // What an item's form holds, with one field more than is ever shown if there are too many.
   // `ignored` picks fields whose value doesn't matter.
   const formOf = (state, el, ignored = () => false) => {
@@ -933,11 +738,6 @@
       fields.push([name, ignored(control) ? "" : secret ? "hidden" : value || ""]);
     }
     return fields;
-  };
-
-  // Ends a request with a reason that `page.rs` knows.
-  const stop = (fail, by) => {
-    throw { stopped: { fail, by } };
   };
   const stateOf = (page) => {
     const state = window[KEY];
@@ -1112,8 +912,11 @@
   const PRESS = ["pointerdown", "mousedown"];
   const CLICK = [...PRESS, "pointerup", "mouseup", "click"];
 
-  // Where to click an item.
-  const target = ({ seen, action }) => prepare(seen, action).point;
+  // Where to click an item, and the box that this is the middle of.
+  const target = ({ seen, action }) => {
+    const { el, point } = prepare(seen, action);
+    return { point, box: placeOf(el) };
+  };
   // The mouse is there now, and the page may have answered to that.
   const aim = ({ act, seen, action, point }) => {
     const { state, el } = seenItem(seen);
@@ -1180,16 +983,6 @@
     }
     return {};
   };
-
-  const hasFocus = (el) => {
-    let at = document.activeElement;
-    for (let i = 0; at && at !== el && i < 100; i++) {
-      const shadow = shadowRoot(at);
-      const inner = shadow || (isFrame(at) && !isForeign(at) ? at.contentDocument : null);
-      at = inner && inner.activeElement;
-    }
-    return at === el;
-  };
   // Gets a clicked field ready, and gives what to type into it.
   const select = ({ act, seen, text, replace }) => {
     const { state, el } = seenItem(seen);
@@ -1242,13 +1035,6 @@
     if (!hasFocus(el) || state.guard.bad || state.guard.heard.size) stop("Changed");
     return {};
   };
-
-  // Tell the page of a choice, as a browser does, though to it these events are not the person's.
-  const announce = (el) => {
-    const { Event } = defaultView(ownerDocument(el));
-    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-  };
   const choose = ({ seen, option: wanted }) => {
     const { el } = prepare(seen);
     if (localName(el) !== "select") stop("Broken");
@@ -1288,173 +1074,7 @@
     return {};
   };
 
-  // For dropdowns, a person's presses and keys are listened to while they are on their way. This
-  // runs before the input does, and only listens, so what was typed before it stays where it was.
-  const WATCH = Symbol.for("blitz.dropdowns");
-  const isDropdown = (el) => {
-    try {
-      return nodeType(el) === 1 && localName(el) === "select" && !el.matches(":disabled");
-    } catch {
-      // Not an element at all.
-      return false;
-    }
-  };
-  // Space, Enter and Alt+Down, as in other browsers.
-  const asksForList = ({ key, altKey, ctrlKey, metaKey, shiftKey }) => {
-    if (ctrlKey || metaKey || shiftKey) return false;
-    return altKey ? key === "ArrowDown" : key === " " || key === "Enter";
-  };
-  // The windows of this page and of its frames that Blitz can reach. Going by the frames alone
-  // costs little, however big the page is.
-  const framesHere = (view = window, found = []) => {
-    try {
-      // Throws for another site's frame.
-      if (!view.document || found.length >= FRAME_LIMIT) return found;
-      found.push(view);
-      for (let i = 0; i < view.length && i < FRAME_LIMIT; i++) framesHere(view[i], found);
-    } catch {
-      // Not to be looked at.
-    }
-    return found;
-  };
-  const watchDropdowns = () => {
-    if (window[WATCH]) return {};
-    const views = framesHere();
-    const watch = { wanted: null };
-    const hear = (event) => {
-      if (!event.isTrusted) return;
-      const el = event.composedPath()[0];
-      if (!isDropdown(el)) return;
-      if (event.type === "keydown") {
-        // Heard after the page, which can keep the key for itself.
-        if (event.defaultPrevented || !asksForList(event)) return;
-        // Or Space would scroll the page.
-        event.preventDefault();
-        watch.wanted = el;
-      } else if (event.button === 0) {
-        // Servo closes the list when the press that opens it also gives the dropdown the keyboard,
-        // so it gets the keyboard first.
-        HTMLElement.prototype.focus.call(el, { preventScroll: true });
-      }
-    };
-    watch.end = () => {
-      for (const view of views) {
-        view.removeEventListener("pointerdown", hear, true);
-        view.removeEventListener("keydown", hear);
-      }
-      delete window[WATCH];
-    };
-    for (const view of views) {
-      view.addEventListener("pointerdown", hear, true);
-      view.addEventListener("keydown", hear);
-    }
-    Object.defineProperty(window, WATCH, { value: watch, configurable: true });
-    return {};
-  };
-  // What a dropdown offers, in the order of its `options`.
-  const choicesOf = (el) =>
-    Array.from(el.options, (option) => {
-      const parent = option.parentElement;
-      return {
-        label: option.label,
-        group: parent && localName(parent) === "optgroup" ? parent.label : null,
-        enabled: !option.matches(":disabled, optgroup:disabled *"),
-      };
-    });
-  // Where the dropdown of the last list is kept, on this window, so it goes when the page does.
-  const LISTED = Symbol.for("blitz.listed");
-  const unwatchDropdowns = () => {
-    if (window[WATCH]) window[WATCH].end();
-    return {};
-  };
-  // A key has arrived; `done` if no more input is on its way. Reports the dropdown that asked for
-  // its list, for Blitz to show, and remembers it as `token`.
-  const takeDropdown = ({ done, token }) => {
-    const watch = window[WATCH];
-    if (!watch) return {};
-    const el = watch.wanted;
-    watch.wanted = null;
-    if (done) watch.end();
-    if (!el || !isHere(el) || !isDropdown(el) || !hasFocus(el)) return {};
-    bringIntoView(el);
-    const at = placeOf(el);
-    if (!at) return {};
-    const choices = choicesOf(el);
-    const value = { token, el, signature: JSON.stringify(choices) };
-    Object.defineProperty(window, LISTED, { value, configurable: true });
-    const cut = (text) => text && text.slice(0, LABEL_LIMIT);
-    return {
-      at,
-      several: el.multiple,
-      chosen: Array.from(el.options)
-        .slice(0, CHOICE_LIMIT)
-        .flatMap((option, index) => (option.selected ? [index] : [])),
-      choices: choices.slice(0, CHOICE_LIMIT).map(({ label, group, enabled }) => ({
-        label: cut(label),
-        group: cut(group),
-        enabled,
-      })),
-    };
-  };
-  // What a person chose in Blitz's list. Nothing happens unless the dropdown is still as listed.
-  const applyDropdown = ({ token, chosen }) => {
-    const listed = window[LISTED];
-    if (!listed || listed.token !== token) return {};
-    delete window[LISTED];
-    const { el, signature } = listed;
-    if (!isHere(el) || !isDropdown(el) || JSON.stringify(choicesOf(el)) !== signature) return {};
-    const options = Array.from(el.options);
-    let changed = false;
-    const set = (option, on) => {
-      if (!option || option.selected === on) return;
-      option.selected = on;
-      changed = true;
-    };
-    if (el.multiple) {
-      options.slice(0, CHOICE_LIMIT).forEach((option, index) => {
-        set(option, chosen.includes(index));
-      });
-    } else {
-      set(options[chosen[0]], true);
-    }
-    if (changed) announce(el);
-    return {};
-  };
-
-  // Older libraries give arrays and objects a `toJSON` that spoils them, and half a character is
-  // not valid JSON.
-  const pack = (value) => {
-    if (typeof value === "string") return value.toWellFormed();
-    if (value === null || typeof value !== "object") return value;
-    for (const key of Object.keys(value)) value[key] = pack(value[key]);
-    value.toJSON = undefined;
-    return value;
-  };
-
   const calls = {
     read, find, locate, target, aim, pressed, landed, release, select, typed, focus, ready, choose,
-    scroll, scrollPage, watchDropdowns, unwatchDropdowns, takeDropdown,
-    applyDropdown,
+    scroll, scrollPage,
   };
-  // Whether a new page has taken this one's place. `window` is then the new one, and if that is
-  // another site's, looking at anything in it throws.
-  const isReplaced = () => {
-    try {
-      return window.document !== document;
-    } catch {
-      return true;
-    }
-  };
-  try {
-    // A new page has nothing at all for a moment.
-    if (isReplaced() || !documentElement(document)) stop("NotReady");
-    return JSON.stringify(pack(calls[call](argument)));
-  } catch (error) {
-    try {
-      if (error.stopped) return JSON.stringify(pack(error.stopped));
-    } catch {
-      // The page threw something odd.
-    }
-    return '{"fail":"Broken"}';
-  }
-})

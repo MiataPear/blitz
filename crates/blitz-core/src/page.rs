@@ -227,6 +227,12 @@ pub enum PageNews {
         request: RequestId,
         answer: PageAnswer,
     },
+    /// An agent's mouse is about to press this item, in the middle of `rect`.
+    Pressing {
+        tab: TabId,
+        item: ItemRef,
+        rect: PageRect,
+    },
     Held {
         tab: TabId,
         id: HeldId,

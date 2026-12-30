@@ -887,6 +887,8 @@ impl Task {
                 request,
                 answer,
             } => self.on_answer(tab, request, answer, now),
+            // Only for the cursor.
+            PageNews::Pressing { .. } => {}
             PageNews::Held { tab, id, what } => self.on_held(tab, id, what, now),
             PageNews::Dialog {
                 tab,

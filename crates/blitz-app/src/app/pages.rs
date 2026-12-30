@@ -63,7 +63,10 @@ impl Bolt<'_> {
                     .dropdown
                     .take_if(|dropdown| dropdown.id == id);
             }
-            PageNews::Answer { .. } | PageNews::Held { .. } | PageNews::Opened { .. } => {}
+            PageNews::Answer { .. }
+            | PageNews::Pressing { .. }
+            | PageNews::Held { .. }
+            | PageNews::Opened { .. } => {}
         }
     }
 

@@ -57,11 +57,10 @@ impl PageCursor {
         }
     }
 
-    /// Where on an element the tip rests: low and central, to leave its text readable.
+    /// Where on an element the tip rests: in the middle, which is where agents press.
     #[must_use]
     pub fn tip(element: Rect) -> (f32, f32) {
-        let (cx, cy) = element.center();
-        (cx, cy + element.h * 0.3)
+        element.center()
     }
 
     fn elapsed(&self, now: Instant) -> Duration {
@@ -169,6 +168,12 @@ mod tests {
         assert!(cursor.arrived(there) && cursor.click(there).is_some());
         assert!(cursor.moves(there));
         assert!(!cursor.moves(there + CLICK), "rests without new frames");
+    }
+
+    #[test]
+    fn rests_where_agents_press() {
+        let button = Rect::new(20.0, 40.0, 60.0, 20.0);
+        assert_eq!(PageCursor::tip(button), (50.0, 50.0));
     }
 
     #[test]

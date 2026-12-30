@@ -182,7 +182,8 @@ as `Input`. `Bolt` there borrows all it needs from the app, so tests can run it 
 
 ### The page script
 
-`blitz-engine/src/page.js` reads pages and prepares actions. Clicks and keys themselves go through
+`blitz-engine/src/page.js` reads pages and prepares actions, `dropdowns.js` listens for dropdowns
+that people open, and `common.js` is around both. Clicks and keys themselves go through
 Servo like a person's. It runs in the page's own world, so a page can answer anything:
 `blitz-engine/src/page.rs` checks the shape and size of every answer, and `blitz-agent` judges what
 it says. Text from pages and models gets into the script only as JSON.
@@ -192,8 +193,10 @@ What a page or Servo 0.9 still keeps agents from, or can get away with:
 - Agents can't use what is in frames, nor type into rich text boxes (`contenteditable`), as chat and
   mail sites have. Servo's switch for the latter leaves stray lines behind and can crash on some
   pages.
-- A page can lie about where its items are. Blitz limits which point is clicked, and holds what
-  leaves the page.
+- A page can lie about where its items are. Blitz only presses the middle of the box that the page
+  gives for the item, inside the page's view, and moves the agent's cursor to that box. A page that
+  lies about both, the point and the box, still chooses what gets pressed, in plain sight of the
+  cursor. What then leaves the page is held.
 - Requests that a page's own script makes with `fetch` or `sendBeacon` aren't held.
 - A secret that was on the page before Blitz first read it, with nothing that marks it as one, isn't
   recognised. Neither is anything in a closed shadow root.

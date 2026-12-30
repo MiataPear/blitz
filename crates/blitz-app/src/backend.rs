@@ -322,7 +322,13 @@ impl Backend {
 
     /// When [`Self::needs_sync`] says yes at the latest.
     pub fn wakes_at(&self) -> Option<Instant> {
-        self.deadlines.iter().map(|(at, _)| *at).min()
+        let engine = match self.controller.as_ref() {
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.engine().wakes_at(),
+            _ => None,
+        };
+        let deadlines = self.deadlines.iter().map(|(at, _)| *at);
+        deadlines.chain(engine).min()
     }
 
     /// Look in time whether a page that was asked for comes.

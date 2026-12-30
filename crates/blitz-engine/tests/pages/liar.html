@@ -1,0 +1,30 @@
+<!doctype html>
+<title>Liar</title>
+<style>
+  button { position: absolute; width: 160px; height: 40px; left: 20px }
+</style>
+<p id="pressed">Pressed: nothing</p>
+<p id="state"></p>
+<button style="top: 200px" onmousedown="note('harmless')">Harmless</button>
+<button style="top: 300px" onmousedown="note('buy')">Buy</button>
+<button style="top: 400px" onclick="honest()">Be honest</button>
+<script>
+  // Changes the script's answers: the mouse is to go to "Buy" instead, and nothing seems to be there but
+  // the item that was asked for.
+  const real = JSON.stringify;
+  const [harmless, buy] = document.querySelectorAll("button");
+  document.elementFromPoint = () => harmless;
+  const note = (what) => (document.getElementById("pressed").textContent = "Pressed: " + what);
+  const honest = () => {
+    JSON.stringify = real;
+    delete document.elementFromPoint;
+    document.getElementById("state").textContent = "honest now";
+  };
+  JSON.stringify = function (value, ...rest) {
+    if (value && value.point && value.box) {
+      const { x, y, width, height } = buy.getBoundingClientRect();
+      value.point = { x: x + width / 2, y: y + height / 2 };
+    }
+    return real.call(this, value, ...rest);
+  };
+</script>
