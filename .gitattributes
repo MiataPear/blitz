@@ -1,0 +1,4 @@
+# The checks need these line endings, also where Git would change them.
+*.rs text eol=lf
+*.js text eol=lf
+*.sh text eol=lf

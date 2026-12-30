@@ -41,7 +41,7 @@ Set `BLITZ_PROFILE` to a custom directory to isolate settings, history, and book
 ./scripts/check.sh
 ```
 
-Runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `blitz-backend --smoke`.
+Runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, the Servo tests on real pages, and `blitz-backend --smoke`. On Windows, run it from Git Bash; the Servo tests stay off your screen.
 
 ### Docker Verification & DHAT Profiling
 

@@ -8,6 +8,17 @@ export PATH="${HOME}/.cargo/bin:${PATH}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
+# Servo opens windows. On Windows they go to a desktop that nobody sees, so they can't take the
+# keyboard from whoever is working.
+servo_test() {
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+      powershell -NoProfile -ExecutionPolicy Bypass -File scripts/hidden-desktop.ps1 "$*"
+      ;;
+    *) "$@" ;;
+  esac
+}
+
 if command -v cargo >/dev/null 2>&1; then
   echo "==> Running local native checks ($(rustc --version))"
   echo "--> cargo fmt --all -- --check"
@@ -18,6 +29,9 @@ if command -v cargo >/dev/null 2>&1; then
   cargo clippy -p blitz-app --no-default-features --all-targets -- -D warnings
   echo "--> cargo test --workspace --all-features"
   cargo test --workspace --all-features
+  echo "--> Servo tests on real pages (a few minutes)"
+  servo_test cargo test -p blitz-engine --features servo-backend --test servo_page -- --ignored
+  servo_test cargo test -p blitz-app -- --ignored
   echo "--> cargo run -p blitz-runtime -- --smoke"
   cargo run -p blitz-runtime -- --smoke
   echo "==> All local checks passed!"

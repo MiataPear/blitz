@@ -11,6 +11,9 @@ Blitz is a native desktop web browser written in Rust focused on minimal RAM/CPU
 | `crates/blitz-core` | Pure Rust | `TabManager` (lazy loading, automatic hibernation, per-tab back/forward stack) and `BoundedCache` (strict entry + byte LRU) |
 | `crates/blitz-engine` | Servo + SpiderMonkey boundary | `WebEngine` trait, `IsolationMode`, `EngineConfig`, `MockEngine`, `servo_backend` scaffold |
 | `crates/blitz-runtime` | Backend facade + DHAT harness | `BrowserController` API (`BrowserCommand`, `BrowserEvent`, `BrowserSnapshot`) + `blitz-backend` headless smoke/profiling binary |
+| `crates/blitz-assistant` | `ureq` + the system's key store | Bolt's connection to an OpenAI-compatible endpoint: streamed replies, tool calls, saved keys. See [docs/ui.md](ui.md). |
+| `crates/blitz-agent` | Pure Rust + `psl` | What Bolt's agents may do on web pages: a state machine from `Input` to `Output` with the safety rules, without a window, network or engine |
+| `crates/blitz-voice` | tinyasr, only with the `voice` feature | Turns speech into text on this PC |
 | `crates/blitz-ui` | Taffy + FemtoVG + Cosmic Text + AccessKit | Native custom browser chrome (layout, painting, text editing, motion, accessibility; zero window/GL dependencies). See [docs/ui.md](ui.md). |
 | `crates/blitz-app` | Winit + Glutin + `accesskit_winit` + `arboard` + DHAT | The `blitz` desktop browser binary, OpenGL context, clipboard, profile directory, and bridge to `BrowserController` |
 
@@ -30,7 +33,7 @@ Blitz is a native desktop web browser written in Rust focused on minimal RAM/CPU
 
 ## Profiling & Testing
 
-- **Local quality gate:** `./scripts/check.sh` runs `rustfmt`, `clippy --all-features -- -D warnings`, workspace unit + UI interaction tests, and `blitz-backend --smoke`.
+- **Local quality gate:** `./scripts/check.sh` runs `rustfmt`, `clippy --all-features -- -D warnings`, workspace unit + UI interaction tests, the Servo tests on real pages (on Windows on a hidden desktop), and `blitz-backend --smoke`.
 - **DHAT heap profiling:**
   ```bash
   cargo run --profile profiling -p blitz-runtime --features dhat-heap -- --smoke

@@ -145,8 +145,55 @@ as `Input`. `Bolt` there borrows all it needs from the app, so tests can run it 
 - `app/pass.rs` is what the event loop does each time before it sleeps, the demo included. Tests go
   through the same code.
 
-How the panel shows it:
+### What agents may do
 
+- One to three agents plan side by side, and act one at a time. Whoever wants the page waits in line,
+  and an agent brings its own tab back when its turn comes, unless you went elsewhere or are typing.
+- Each has 40 replies before Blitz asks whether to go on, up to 8 steps to show, and stops after the
+  same failure three times in a row. A page has 15 seconds to answer.
+- They read (`read_page`, `find`, `wait_for`, `list_tabs`), act (`click`, `type`, `fill_form`,
+  `choose`, `press_key`, `scroll`), go places (`open_address`, `history`, `open_tab`, `switch_tab`,
+  `close_tab`) and report (`update_step`, `ask_user`, `finish`). There is no tool that runs a
+  script.
+- They only see tabs you share and tabs they opened, and only `http` and `https`.
+- Buying, sending, deleting, submitting and going to a new site need your OK. The rules are in
+  `blitz-agent/src/rules.rs`, not in what the model is told, so no page and no model can talk them
+  away. Any redirect asks once more, because Servo doesn't say where it leads.
+- Clicking or typing on the page yourself pauses the agents. Scrolling it doesn't.
+
+### What reaches the endpoint
+
+- What you write, and the titles and addresses of the tabs agents can use, without anything after
+  `?` or `#`.
+- Of a page that an agent reads: its text and its items with their names, choices and field values,
+  at most 24,000 characters at a time. No pictures, cookies or page source.
+- What came of each action, and your answers to agents' questions.
+- Never the value of a secret field, such as a password or card number: the page script reports only
+  that there is one. Agents can't type into those either, nor ask you for what belongs there.
+
+### The page script
+
+`blitz-engine/src/page.js` reads pages and prepares actions. Clicks and keys themselves go through
+Servo like a person's. It runs in the page's own world, so a page can answer anything:
+`blitz-engine/src/page.rs` checks the shape and size of every answer, and `blitz-agent` judges what
+it says. Text from pages and models gets into the script only as JSON.
+
+What a page or Servo 0.9 still keeps agents from, or can get away with:
+
+- Agents can't use what is in frames, nor type into rich text boxes (`contenteditable`), as chat and
+  mail sites have. Servo's switch for the latter leaves stray lines behind and can crash on some
+  pages.
+- A page can lie about where its items are. Blitz limits which point is clicked, and holds what
+  leaves the page.
+- Requests that a page's own script makes with `fetch` or `sendBeacon` aren't held.
+- A secret that was on the page before Blitz first read it, with nothing that marks it as one, isn't
+  recognised. Neither is anything in a closed shadow root.
+- A stray key can reach another site's frame if the page moves the focus at the last moment.
+
+With every new Servo version, check `blitz-engine/src/naming.rs` again. It tells which site a pop-up is
+from, and relies on the order in which Servo 0.9 reports things.
+
+How the panel shows it:
 
 - `UiModel::pages_ready` says that the connected model can use pages. Messages still go to the chat,
   with or without a shared tab. When one becomes a task, the app calls `Ui::start_task`. Until the
@@ -193,7 +240,24 @@ that tab. Then send one of these words:
 A form whose answer leads to another page needs a second OK, also on the same site: Servo doesn't
 say where it leads.
 
-`cargo test -p blitz-app -- --ignored` runs all of them on real pages without showing Blitz's window.
+### Tests on real pages
+
+```bash
+cargo test -p blitz-engine --features servo-backend --test servo_page -- --ignored
+cargo test -p blitz-app -- --ignored
+```
+
+The first tries the page script on local pages, and takes about four minutes. The second runs the
+words above and pages that try to trick agents, through all of the app but its window.
+`./scripts/check.sh` runs both.
+
+- They start a real Servo, which opens a window of its own. On Windows, `check.sh` sends them to a
+  desktop that nobody sees, with `scripts/hidden-desktop.ps1`. Run by hand they can take the keyboard
+  for a moment, so put the same script in front.
+- They only run locally: GitHub's runners have no graphics card.
+- No window paints the page there, nor when Blitz is minimized. `Bolt::take_frame` paints it instead
+  while a task runs, because Servo keeps every frame that nobody takes. To measure memory, let a page
+  be painted once before the first number.
 
 ## How a frame works
 
@@ -230,7 +294,7 @@ say where it leads.
 | Stop | Works once a page starts arriving. Servo 0.9 can't cancel a request the server hasn't answered, so the button stays Refresh until then | Report loading from the request on, once Servo can abort it |
 | Load failures | Servo shows its own error page in the page area | Set `UiModel::page_error` once Servo reports failed loads |
 | Ad blocking | The switch works; nothing is blocked and counts stay at 0 | Fill `UiModel::protection` and act on `UiState::blocking_paused` |
-| Bolt's agents and tabs | Agents work in the tabs people share. They can't open, switch or close tabs yet, and windows that their clicks open stay empty | `Output::Browse` in `blitz-app/src/app/agents.rs` |
+| Agents in frames and rich text boxes | Agents say that they can't use them | `page.js`, and `dom_exec_command_enabled` once Servo handles it well |
 | Downloads | Panel UI works with empty and active rows; commands log only | `UiCommand::{CancelDownload, OpenDownload, RetryDownload}` in `blitz-app/src/app.rs` |
 
 ## Fonts and icons
