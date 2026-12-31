@@ -283,6 +283,9 @@ mod live {
 
             let opts = build_low_ram_opts();
             let preferences = build_low_ram_preferences(config);
+            // Lets pages color their icons. Servo has no setting for it, and cannot draw it without
+            // vendor/servo-layout.
+            stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
             let servo = ServoBuilder::default()
                 .opts(opts)
                 .preferences(preferences)
