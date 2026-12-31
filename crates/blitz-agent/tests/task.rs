@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use blitz_agent::{
-    Browse, Call, Input, Job, Output, Plan, Setup, Shown, StepMark, TabInfo, Task, Travel,
+    Browse, Call, Input, Job, Output, Plan, Roam, Setup, Shown, StepMark, TabInfo, Task, Travel,
 };
 use blitz_core::page::{
     ControlId, DialogAnswer, DialogKind, HeldId, HeldWhat, Item, ItemKind, ItemRef, PageAction,
@@ -163,11 +163,15 @@ impl Play {
             if let Output::Show(Shown::Approval { id, .. }) = &one {
                 self.card = *id;
             }
-            if let Output::Page { request, what, .. } = one
+            if let Output::Page { tab, request, what } = one
                 && self.answers
             {
                 let answer = self.answer(&what);
-                self.news(request, answer);
+                self.put(Input::Page(PageNews::Answer {
+                    tab,
+                    request,
+                    answer,
+                }));
             }
         }
         if let Some(wake) = self.task.next_wake() {
@@ -404,7 +408,7 @@ fn opened(out: &[Output]) -> Vec<String> {
 
 fn done(out: &[Output]) -> Option<(String, String)> {
     out.iter().find_map(|out| match out {
-        Output::Done { result, record } => Some((result.clone(), record.clone())),
+        Output::Done { result, record, .. } => Some((result.clone(), record.clone())),
         _ => None,
     })
 }
@@ -1194,18 +1198,6 @@ fn nothing_happens_in_a_tab_whose_page_is_not_certain() {
 }
 
 #[test]
-fn a_tab_that_is_not_showing_is_not_touched() {
-    let mut play = Play::reading();
-    play.tabs.push(tab(2, "https://shop.com/other"));
-    play.active = Some(TabId(2));
-    play.tabs_changed();
-    assert_eq!(acts(&play.run("click", &json!({"item": 1}))), 0);
-    play.active = Some(TAB);
-    play.tabs_changed();
-    assert_eq!(acts(&play.wait(ms(700))), 1);
-}
-
-#[test]
 fn numbers_belong_to_the_last_page_read() {
     let mut play = Play::new();
     let out = play.run("click", &json!({"item": 1}));
@@ -1624,7 +1616,7 @@ fn steps_are_checked_and_recorded() {
     let (result, record) = done(&out).expect("the end");
     assert_eq!(
         record,
-        "✓ Compare\n⚑ Order\nReport: not done\nThe agent “Buyer”: It costs €5. Cheap"
+        "✓ Compare\n⚑ Order\nReport: not done\nThe agent “Buyer”:\nIt costs €5.\nCheap"
     );
     assert!(result.contains(&record));
 }
@@ -1875,21 +1867,6 @@ fn an_ok_for_a_form_ends_after_an_act_that_failed() {
 }
 
 #[test]
-fn an_act_waits_if_the_person_looks_at_another_tab() {
-    let mut play = Play::reading();
-    play.tabs.push(tab(2, "https://shop.com/other"));
-    play.tabs_changed();
-    play.call("click", &json!({"item": 1}));
-    play.wait(ms(300));
-    play.active = Some(TabId(2));
-    play.tabs_changed();
-    assert_eq!(acts(&play.wait(ms(10_000))), 0);
-    play.active = Some(TAB);
-    play.tabs_changed();
-    assert_eq!(acts(&play.wait(ms(700))), 1);
-}
-
-#[test]
 fn a_form_of_another_tab_is_not_covered() {
     let mut play = Play::with(
         "Look",
@@ -2061,7 +2038,7 @@ fn flashing_cards_do_not_keep_an_action_waiting() {
 fn an_answered_card_gives_an_action_its_whole_time_again() {
     let mut play = Play::reading();
     play.run("click", &json!({"item": 1}));
-    play.active = Some(TabId(9));
+    play.tabs[0].address = AddressState::Doubtful;
     play.tabs_changed();
     play.call("click", &json!({"item": 1}));
     play.wait(ms(10_000));
@@ -2069,7 +2046,7 @@ fn an_answered_card_gives_an_action_its_whole_time_again() {
     play.wait(ms(100_000));
     play.yes();
     assert_eq!(asks(&play.wait(ms(14_900))), 0);
-    play.active = Some(TAB);
+    play.tabs[0].address = AddressState::Confirmed;
     play.tabs_changed();
     assert_eq!(acts(&play.wait(ms(700))), 1);
 }
@@ -2971,7 +2948,6 @@ impl Watch {
 
     fn may_touch(&self, tab: TabId) {
         assert!(!self.is_paused && self.card.is_none());
-        assert_eq!(self.active, Some(tab));
         assert!(self.guards.contains(&tab), "it isn't guarded");
         let info = self.tabs.iter().find(|one| one.id == tab);
         assert!(info.is_some_and(|tab| tab.shared && tab.address == AddressState::Confirmed));
@@ -3260,7 +3236,7 @@ impl Watch {
                     }
                 }
                 6 if self.dice.roll(10) == 0 => self.put(Input::Stop),
-                _ => self.put(Input::Typing(true)),
+                _ => self.put(Input::Tick),
             },
             36 => self.change_tabs(),
             _ => self.put(Input::Resume),
@@ -4402,122 +4378,6 @@ fn resuming_reads_again_first() {
 }
 
 #[test]
-fn actions_wait_for_their_tab_but_reading_does_not() {
-    let now = Instant::now();
-    let tabs = vec![tab(1, "https://shop.com/a"), tab(2, "https://shop.com/b")];
-    let mut setup = two_agents();
-    setup.tabs = tabs.clone();
-    let (mut task, _) = Task::start(setup, now);
-    let call_tool = |task: &mut Task, agent, id: &str, name: &str, args: &str, at| {
-        task.handle(
-            Input::Replied {
-                agent,
-                text: String::new(),
-                calls: vec![Call {
-                    id: id.into(),
-                    name: name.into(),
-                    arguments: args.into(),
-                }],
-            },
-            at,
-        )
-    };
-    let page_req = |out: &[Output]| {
-        out.iter()
-            .find_map(|o| match o {
-                Output::Page { request, .. } => Some(*request),
-                _ => None,
-            })
-            .expect("page request")
-    };
-    let read_ans = |request| {
-        Input::Page(PageNews::Answer {
-            tab: TAB,
-            request,
-            answer: PageAnswer::Read(shop()),
-        })
-    };
-
-    // Both agents read tab 1 while it is active.
-    let r0 = page_req(&call_tool(&mut task, 0, "r0", "read_page", "{}", now));
-    let r1 = page_req(&call_tool(&mut task, 1, "r1", "read_page", "{}", now));
-    task.handle(read_ans(r0), now);
-    task.handle(read_ans(r1), now);
-
-    // Person switches to tab 2.
-    let switch = |task: &mut Task, active, at| {
-        task.handle(
-            Input::Tabs {
-                tabs: tabs.clone(),
-                active: Some(active),
-            },
-            at,
-        )
-    };
-    let mut out = switch(&mut task, TabId(2), now);
-
-    // Agent 0 tries to click on tab 1 -> waits with "Waiting for you to return to Shop".
-    out.extend(call_tool(&mut task, 0, "c0", "click", r#"{"item":1}"#, now));
-    assert_eq!(acts(&out), 0);
-    assert!(
-        activities_of(&out, 0).contains(&"Waiting for you to return to Shop".to_string()),
-        "expected waiting-to-return activity, got: {:?}",
-        activities_of(&out, 0)
-    );
-
-    // Meanwhile agent 1 can still read tab 1 even while agent 0's action waits.
-    let r1_again = page_req(&call_tool(&mut task, 1, "r1-again", "read_page", "{}", now));
-    let r1_out = task.handle(read_ans(r1_again), now);
-    let r1_msgs = r1_out
-        .iter()
-        .find_map(|o| match o {
-            Output::Ask {
-                agent: 1, messages, ..
-            } => Some(messages),
-            _ => None,
-        })
-        .expect("agent 1 must be asked with its page reading while agent 0 waits");
-    assert!(
-        r1_msgs.iter().any(|m| m.to_string().contains("Buy now")),
-        "agent 1 reading missing from Ask messages: {r1_msgs:?}"
-    );
-
-    // Even past 15 seconds while the person stays on tab 2, the action still waits (never fails).
-    let later = now + ms(30_000);
-    let tick_out = task.handle(Input::Tick, later);
-    assert_eq!(acts(&tick_out), 0);
-    assert_eq!(
-        asks(&tick_out),
-        0,
-        "action must not time out while tab is hidden"
-    );
-
-    // Switching back to tab 1 lets the action proceed.
-    let loc_req = page_req(&switch(&mut task, TAB, later));
-    let seen = Seen {
-        item: shop().items[0].clone(),
-        form: Vec::new(),
-        form_action: None,
-    };
-    let rect = PageRect {
-        x: 1.0,
-        y: 2.0,
-        w: 3.0,
-        h: 4.0,
-    };
-    task.handle(
-        Input::Page(PageNews::Answer {
-            tab: TAB,
-            request: loc_req,
-            answer: PageAnswer::Located { seen, rect },
-        }),
-        later,
-    );
-    let acted = task.handle(Input::Tick, later + ms(600));
-    assert_eq!(acts(&acted), 1);
-}
-
-#[test]
 fn a_message_reaches_every_agent_once() {
     let now = Instant::now();
     let (mut task, _) = Task::start(three_agents(), now);
@@ -4602,9 +4462,12 @@ fn a_message_reaches_every_agent_once() {
 #[test]
 fn all_eighteen_tools_are_offered() {
     let play = Play::new();
-    let Output::Ask { tools, .. } = &play.log[2].1 else {
-        panic!("expected Ask, got {:?}", play.log[2].1);
-    };
+    let mut said = play.log.iter();
+    let tools = said.find_map(|(_, output)| match output {
+        Output::Ask { tools, .. } => Some(tools),
+        _ => None,
+    });
+    let tools = tools.expect("a question to the model");
     assert_eq!(tools.len(), 18, "all 18 tools should be offered");
     for name in ["open_tab", "switch_tab", "close_tab", "ask_user"] {
         assert!(
@@ -4703,7 +4566,6 @@ fn agents_close_only_their_own_tabs() {
         "same-site open_tab should not ask: {out:?}"
     );
     play.tabs.push(tab(9, "https://shop.com/cart"));
-    play.active = Some(TabId(9));
     play.tabs_changed();
     play.wait(ms(1_000));
 
@@ -4744,90 +4606,6 @@ fn close_tab_closes_before_unguarding() {
     assert!(
         close_at < unguard_at,
         "close must come before unguard: {out:?}"
-    );
-}
-
-#[test]
-fn your_tab_is_not_changed_while_you_type() {
-    let mut play = Play::with(
-        "Compare tabs",
-        vec![tab(1, "https://shop.com/a"), tab(2, "https://shop.com/b")],
-    );
-    play.put(Input::Typing(true));
-    let out = play.run("switch_tab", &json!({"tab": 2}));
-    assert!(
-        !out.iter()
-            .any(|o| matches!(o, Output::Browse(Browse::Switch(_)))),
-        "must not switch tab while typing: {out:?}"
-    );
-    // Still waiting even past 15s while typing.
-    let out = play.wait(ms(20_000));
-    assert!(
-        !out.iter()
-            .any(|o| matches!(o, Output::Browse(Browse::Switch(_)))),
-        "must not switch or time out while typing: {out:?}"
-    );
-
-    // Once typing stops, the switch happens.
-    let out = play.put(Input::Typing(false));
-    assert!(
-        out.iter()
-            .any(|o| matches!(o, Output::Browse(Browse::Switch(TabId(2))))),
-        "should switch tab once typing ends: {out:?}"
-    );
-}
-
-#[test]
-fn switch_tab_waits_when_user_moved_away_until_return_or_resume() {
-    // Returning to the agent's tab unblocks switch_tab.
-    let mut play = Play::with(
-        "Compare tabs",
-        vec![
-            tab(1, "https://shop.com/a"),
-            tab(2, "https://shop.com/b"),
-            tab(3, "https://shop.com/c"),
-        ],
-    );
-    play.active = Some(TabId(3));
-    play.tabs_changed();
-    let out = play.run("switch_tab", &json!({"tab": 2}));
-    assert!(
-        !out.iter()
-            .any(|o| matches!(o, Output::Browse(Browse::Switch(_)))),
-        "must wait when user moved away to tab 3: {out:?}"
-    );
-    play.active = Some(TabId(1));
-    let out = play.tabs_changed();
-    let mut all = out;
-    all.extend(play.wait(ms(1_000)));
-    assert!(
-        all.iter()
-            .any(|o| matches!(o, Output::Browse(Browse::Switch(TabId(2))))),
-        "should switch after user returned to tab 1: {all:?}"
-    );
-
-    // Pressing Resume also unblocks switch_tab.
-    let mut play = Play::with(
-        "Compare tabs",
-        vec![
-            tab(1, "https://shop.com/a"),
-            tab(2, "https://shop.com/b"),
-            tab(3, "https://shop.com/c"),
-        ],
-    );
-    play.active = Some(TabId(3));
-    play.tabs_changed();
-    let out = play.run("switch_tab", &json!({"tab": 2}));
-    assert!(
-        !out.iter()
-            .any(|o| matches!(o, Output::Browse(Browse::Switch(_))))
-    );
-    let mut all = play.put(Input::Resume);
-    all.extend(play.wait(ms(1_000)));
-    assert!(
-        all.iter()
-            .any(|o| matches!(o, Output::Browse(Browse::Switch(TabId(2))))),
-        "should switch after Resume: {all:?}"
     );
 }
 
@@ -4977,128 +4755,6 @@ fn stop_while_opening_tab_does_not_guard_or_leak() {
 }
 
 #[test]
-fn switch_tab_to_users_tab_does_not_clear_user_moved_away() {
-    let now = Instant::now();
-    let setup = Setup {
-        request: "Compare tabs".into(),
-        plan: Plan {
-            agents: vec![
-                Job {
-                    name: "One".into(),
-                    work: "First".into(),
-                },
-                Job {
-                    name: "Two".into(),
-                    work: "Second".into(),
-                },
-            ],
-            steps: vec!["Step".into()],
-        },
-        tabs: vec![
-            tab(1, "https://shop.com/a"),
-            tab(2, "https://shop.com/b"),
-            tab(3, "https://shop.com/c"),
-        ],
-        active: Some(TabId(1)),
-        search: "https://google.com/search?q={}".into(),
-    };
-    let (mut task, _) = Task::start(setup, now);
-    // User moves from tab 1 to tab 2.
-    task.handle(
-        Input::Tabs {
-            tabs: vec![
-                tab(1, "https://shop.com/a"),
-                tab(2, "https://shop.com/b"),
-                tab(3, "https://shop.com/c"),
-            ],
-            active: Some(TabId(2)),
-        },
-        now,
-    );
-    // Agent 0 targets tab 2 (where the user already is) — must NOT clear user_moved_away.
-    task.handle(
-        Input::Replied {
-            agent: 0,
-            text: String::new(),
-            calls: vec![Call {
-                id: "s0".into(),
-                name: "switch_tab".into(),
-                arguments: json!({"tab": 2}).to_string(),
-            }],
-        },
-        now,
-    );
-    // Agent 1 tries to switch away to tab 3 — must STILL wait!
-    let out = task.handle(
-        Input::Replied {
-            agent: 1,
-            text: String::new(),
-            calls: vec![Call {
-                id: "s1".into(),
-                name: "switch_tab".into(),
-                arguments: json!({"tab": 3}).to_string(),
-            }],
-        },
-        now,
-    );
-    assert!(
-        !out.iter()
-            .any(|o| matches!(o, Output::Browse(Browse::Switch(TabId(3))))),
-        "must not yank user away from tab 2 after agent 0 targeted tab 2: {out:?}"
-    );
-}
-
-#[test]
-fn failed_switch_tab_does_not_set_user_moved_away() {
-    let mut play = Play::with(
-        "Compare tabs",
-        vec![
-            tab(1, "https://shop.com/a"),
-            tab(2, "https://shop.com/b"),
-            tab(3, "https://shop.com/c"),
-        ],
-    );
-    play.call("switch_tab", &json!({"tab": 2}));
-    // Simulate app returning early without switching (active stays tab 1).
-    play.active = Some(TabId(1));
-    play.tabs_changed();
-    play.wait(ms(1_000));
-
-    // Subsequent switch_tab to tab 3 must NOT be blocked by a spurious user_moved_away.
-    let out = play.run("switch_tab", &json!({"tab": 3}));
-    assert!(
-        out.iter()
-            .any(|o| matches!(o, Output::Browse(Browse::Switch(TabId(3))))),
-        "failed switch_tab should not spuriously block future switches: {out:?}"
-    );
-}
-
-#[test]
-fn close_tab_waits_while_typing_on_active_tab() {
-    let mut play = Play::reading();
-    play.run("open_tab", &json!({"address": "https://shop.com/cart"}));
-    play.tabs.push(tab(9, "https://shop.com/cart"));
-    play.active = Some(TabId(9));
-    play.tabs_changed();
-    play.wait(ms(1_000));
-
-    play.put(Input::Typing(true));
-    let out = play.run("close_tab", &json!({"tab": 9}));
-    assert!(
-        !out.iter()
-            .any(|o| matches!(o, Output::Browse(Browse::Close(TabId(9))))),
-        "must not close active tab while user is typing: {out:?}"
-    );
-
-    let out = play.put(Input::Typing(false));
-    assert!(
-        out.iter()
-            .any(|o| matches!(o, Output::Browse(Browse::Close(TabId(9))))),
-        "should close tab once typing stops: {out:?}"
-    );
-}
-
-#[test]
 fn ask_user_rejects_blank_question() {
     let mut play = Play::new();
     let out = play.run("ask_user", &json!({"question": "   "}));
@@ -5146,126 +4802,89 @@ fn acted_in(out: &[Output]) -> Vec<TabId> {
         .collect()
 }
 
-fn switched(out: &[Output]) -> Vec<TabId> {
-    out.iter()
-        .filter_map(|one| match one {
-            Output::Browse(Browse::Switch(tab)) => Some(*tab),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Agent 0 has opened tab 2, which shows now. Both agents have read tab 1.
+/// Agent 0 has opened tab 2 behind tab 1, which you look at. Both agents have read tab 1.
 fn two_with_an_opened_tab() -> Play {
     let mut play = Play::starting(two_agents());
     play.read_all(2);
     play.call_as(0, "open_tab", &json!({"address": "https://shop.com/other"}));
     play.wait(ms(500));
     play.tabs.push(tab(2, "https://shop.com/other"));
-    play.active = Some(TabId(2));
     play.tabs_changed();
     play.wait(ms(2_000));
     play
 }
 
 #[test]
-fn an_agents_new_tab_does_not_stop_the_others() {
-    let mut play = two_with_an_opened_tab();
-    let out = play.call_as(1, "click", &json!({"item": 1}));
-    assert_eq!(switched(&out), [TAB], "it brings its own tab back");
-    assert!(acted_in(&out).is_empty(), "not before the tab shows");
+fn agents_act_wherever_you_look() {
+    let mut play = Play::reading();
+    play.tabs.push(tab(2, "https://shop.com/other"));
+    play.active = Some(TabId(2));
+    play.tabs_changed();
+    assert_eq!(acted_in(&play.run("click", &json!({"item": 1}))), [TAB]);
+    play.wait(ms(3_000));
+
+    // Nor does it matter if you go elsewhere just as it acts.
+    play.call("read_page", &json!({}));
+    play.call("click", &json!({"item": 1}));
+    play.wait(ms(300));
     play.active = Some(TAB);
     play.tabs_changed();
-    let out = play.wait(ms(3_000));
+    assert_eq!(acted_in(&play.wait(ms(700))), [TAB]);
+}
+
+#[test]
+fn each_agent_works_in_its_own_tab() {
+    let mut play = two_with_an_opened_tab();
+    let mut out = play.call_as(1, "click", &json!({"item": 1}));
+    out.extend(play.wait(ms(3_000)));
     assert_eq!(acted_in(&out), [TAB]);
-    assert!(switched(&out).is_empty());
-    // And the agent that opened the tab gets it back for its own action.
-    let out = play.call_as(0, "scroll", &json!({"down": 1.0}));
-    assert_eq!(switched(&out), [TabId(2)], "{out:?}");
+    play.call_as(0, "read_page", &json!({}));
+    let mut out = play.call_as(0, "click", &json!({"item": 1}));
+    out.extend(play.wait(ms(3_000)));
+    assert_eq!(acted_in(&out), [TabId(2)], "{}", play.told_to(0));
 }
 
 #[test]
-fn bringing_a_tab_back_waits_for_your_typing() {
-    let mut play = two_with_an_opened_tab();
-    play.put(Input::Typing(true));
-    let mut out = play.call_as(1, "click", &json!({"item": 1}));
-    out.extend(play.wait(ms(30_000)));
-    assert!(switched(&out).is_empty());
-    assert_eq!(
-        activities_of(&out, 1).last().map(String::as_str),
-        Some("Waiting for you to finish typing")
-    );
-    assert_eq!(switched(&play.put(Input::Typing(false))), [TAB]);
-}
-
-#[test]
-fn a_tab_is_not_brought_back_if_you_went_elsewhere() {
-    let mut play = two_with_an_opened_tab();
-    play.tabs.push(tab(3, "https://shop.com/mine"));
-    play.active = Some(TabId(3));
-    play.tabs_changed();
-    let mut out = play.call_as(1, "click", &json!({"item": 1}));
-    out.extend(play.wait(ms(30_000)));
-    assert!(switched(&out).is_empty());
-    assert!(acted_in(&out).is_empty());
-    // Also not after Resume: it is still you who chose this tab.
-    play.put(Input::Pause);
-    play.put(Input::Resume);
-    play.wait(ms(1_000));
-    play.call_as(1, "read_page", &json!({}));
-    let mut out = play.call_as(1, "click", &json!({"item": 1}));
-    out.extend(play.wait(ms(30_000)));
-    assert!(switched(&out).is_empty());
-    assert!(acted_in(&out).is_empty());
-}
-
-#[test]
-fn a_tab_that_can_not_be_brought_back_ends_the_action() {
-    let mut play = two_with_an_opened_tab();
-    let mut out = play.call_as(1, "click", &json!({"item": 1}));
-    // The browser didn't switch.
-    out.extend(play.tabs_changed());
-    out.extend(play.wait(ms(20_000)));
-    assert_eq!(switched(&out), [TAB], "asked for once");
-    assert!(acted_in(&out).is_empty());
-    assert!(play.told_to(1).contains("wasn't showing"));
-}
-
-#[test]
-fn a_waiting_action_lets_the_tab_you_look_at_go_first() {
+fn an_agent_that_goes_to_another_tab_reads_it_first() {
     let mut play = Play::starting(two_agents());
     play.tabs.push(tab(2, "https://shop.com/other"));
     play.tabs_changed();
     play.read_all(2);
+    let mut out = play.call_as(0, "switch_tab", &json!({"tab": 2}));
+    let is_browsing = |one: &Output| matches!(one, Output::Browse(_));
+    assert!(!out.iter().any(is_browsing), "your tab stays: {out:?}");
+    out.extend(play.wait(ms(2_000)));
+    assert!(play.told_to(0).contains("working in tab 2"));
+    assert!(play.task.used_tabs().contains(&TabId(2)), "so it wakes up");
     play.call_as(0, "switch_tab", &json!({"tab": 2}));
+    assert!(play.told_to(0).contains("already"));
+}
+
+#[test]
+fn a_tab_that_you_look_at_is_not_closed() {
+    let mut play = two_with_an_opened_tab();
     play.active = Some(TabId(2));
     play.tabs_changed();
-    play.wait(ms(2_000));
-    // You go back and forth yourself, and end up in tab 2 again by way of Resume.
+    let close = Output::Browse(Browse::Close(TabId(2)));
+    let out = play.call_as(0, "close_tab", &json!({"tab": 2}));
+    assert!(!out.contains(&close), "{out:?}");
+    assert!(play.told_to(0).contains("is looking at that tab"));
     play.active = Some(TAB);
     play.tabs_changed();
-    play.put(Input::Resume);
-    play.active = Some(TabId(2));
-    play.tabs_changed();
-    let out = play.call_as(1, "click", &json!({"item": 1}));
-    assert!(switched(&out).is_empty());
-    let mut out = play.call_as(0, "scroll", &json!({"down": 1.0}));
-    out.extend(play.wait(ms(3_000)));
-    assert!(
-        out.iter().any(|one| matches!(
-            one,
-            Output::Page {
-                tab: TabId(2),
-                what: PageRequest::ScrollPage { .. },
-                ..
-            }
-        )),
-        "{out:?}"
-    );
-    assert!(acted_in(&out).is_empty(), "the other still waits for you");
-    play.active = Some(TAB);
-    play.tabs_changed();
-    assert_eq!(acted_in(&play.wait(ms(3_000))), [TAB]);
+    let out = play.call_as(0, "close_tab", &json!({"tab": 2}));
+    assert!(out.contains(&close), "{out:?}");
+}
+
+#[test]
+fn a_tab_that_is_being_closed_hides_no_other_change() {
+    let mut play = two_with_an_opened_tab();
+    let mut out = play.call_as(0, "close_tab", &json!({"tab": 2}));
+    out.extend(play.call_as(1, "open_tab", &json!({"address": "https://shop.com/new"})));
+    assert!(out.contains(&Output::Browse(Browse::Close(TabId(2)))));
+    // The app tells of the closed tab before it opens the next.
+    assert_eq!(new_tabs(&out), 0);
+    play.tabs.pop();
+    assert_eq!(new_tabs(&play.tabs_changed()), 1);
 }
 
 #[test]
@@ -5305,226 +4924,44 @@ fn an_agent_can_not_ask_for_a_secret_by_just_saying_so() {
     }
 }
 
-#[test]
-fn a_tab_that_is_being_closed_hides_no_other_change() {
-    let mut play = two_with_an_opened_tab();
-    play.put(Input::Typing(true));
-    // Both wait until you have typed, and then go at once.
-    let mut out = play.call_as(0, "close_tab", &json!({"tab": 2}));
-    out.extend(play.call_as(1, "open_tab", &json!({"address": "https://shop.com/new"})));
-    out.extend(play.put(Input::Typing(false)));
-    assert!(out.contains(&Output::Browse(Browse::Close(TabId(2)))));
-    // The app tells of the closed tab before it opens the next.
-    assert_eq!(new_tabs(&out), 0);
-    play.tabs.pop();
-    play.active = Some(TAB);
-    assert_eq!(new_tabs(&play.tabs_changed()), 1);
-}
-
-/// Three tabs: agents opened the second, which was showing until you went to the third yourself.
-fn you_went_elsewhere(is_third_shared: bool) -> Play {
-    let mut play = two_with_an_opened_tab();
-    play.tabs.push(tab(3, "https://shop.com/mine"));
-    play.tabs[2].shared = is_third_shared;
-    play.active = Some(TabId(3));
-    play.tabs_changed();
-    play
-}
-
 fn new_tabs(out: &[Output]) -> usize {
     let is_new = |one: &&Output| matches!(one, Output::Browse(Browse::NewTab(_)));
     out.iter().filter(is_new).count()
 }
 
 #[test]
-fn closing_its_tab_gives_an_agent_no_right_to_take_you_away() {
-    let mut play = you_went_elsewhere(false);
-    let closed = play.call_as(0, "close_tab", &json!({"tab": 2}));
-    assert!(closed.contains(&Output::Browse(Browse::Close(TabId(2)))));
-    play.tabs.retain(|tab| tab.id != TabId(2));
-    play.tabs_changed();
-    // Neither by acting in a hidden tab, nor by a tool for tabs.
-    let mut out = play.call_as(1, "click", &json!({"item": 1}));
-    out.extend(play.call_as(0, "open_tab", &json!({"address": "https://shop.com/new"})));
-    out.extend(play.wait(ms(30_000)));
-    assert_eq!((switched(&out), new_tabs(&out)), (Vec::new(), 0));
-    assert!(acted_in(&out).is_empty());
-    // Until you go to a tab that agents work in.
-    play.active = Some(TAB);
-    let mut out = play.tabs_changed();
-    out.extend(play.wait(ms(5_000)));
-    assert_eq!((acted_in(&out), new_tabs(&out)), (vec![TAB], 1));
-}
-
-#[test]
-fn staying_where_the_agents_go_is_returning() {
-    let mut play = you_went_elsewhere(true);
-    play.call_as(0, "close_tab", &json!({"tab": 2}));
-    play.tabs.retain(|tab| tab.id != TabId(2));
-    // The agent goes on in the tab that shows, which is the one you chose.
-    play.tabs_changed();
-    let out = play.call_as(1, "click", &json!({"item": 1}));
-    assert!(switched(&out).is_empty(), "you chose this tab");
-    let out = play.call_as(0, "open_tab", &json!({"address": "https://shop.com/new"}));
-    assert_eq!(new_tabs(&out), 1, "nothing could wake it otherwise");
-}
-
-#[test]
-fn nobody_waits_for_a_tab_that_is_closed() {
-    for asked_first in [false, true] {
-        let mut play = Play::starting(two_agents());
-        play.tabs.push(TabInfo {
-            shared: false,
-            ..tab(3, "https://news.com/")
-        });
-        play.active = Some(TabId(3));
-        play.tabs_changed();
-        let mut out = Vec::new();
-        let open = |play: &mut Play| {
-            play.call_as(0, "open_tab", &json!({"address": "https://shop.com/new"}))
-        };
-        if asked_first {
-            out.extend(open(&mut play));
-        }
-        // You close the only shared tab from your own.
-        play.tabs.retain(|tab| tab.id != TAB);
-        out.extend(play.tabs_changed());
-        if !asked_first {
-            out.extend(open(&mut play));
-        }
-        out.extend(play.wait(ms(1_000)));
-        assert_eq!((switched(&out), new_tabs(&out)), (Vec::new(), 0));
-        // The agent hears of it, and nothing waits for you to return.
-        let told = play.told_to(0);
-        assert!(told.contains("Tab 1 is closed"), "{asked_first}: {told}");
-        let last = activities_of(&out, 0).last().cloned().unwrap_or_default();
-        assert!(
-            !last.starts_with("Waiting for you"),
-            "{asked_first}: {last}"
-        );
-    }
-}
-
-#[test]
-fn a_tab_tool_that_waits_for_you_lets_others_act() {
-    for typing in [false, true] {
-        let mut play = Play::starting(two_agents());
-        play.tabs.push(tab(3, "https://shop.com/mine"));
-        play.tabs_changed();
-        play.read_all(2);
-        if typing {
-            play.put(Input::Typing(true));
-        } else {
-            play.active = Some(TabId(3));
-            play.tabs_changed();
-            // The other agent works where you are.
-            play.call_as(1, "switch_tab", &json!({"tab": 3}));
-        }
-        let out = play.call_as(0, "open_tab", &json!({"address": "https://shop.com/new"}));
-        let what = if typing {
-            "Waiting for you to finish typing"
-        } else {
-            "Waiting for you to return to Shop"
-        };
-        assert_eq!(
-            activities_of(&out, 0).last().map(String::as_str),
-            Some(what)
-        );
-        let mut out = play.call_as(1, "scroll", &json!({"down": 1.0}));
-        out.extend(play.wait(ms(5_000)));
-        let is_scroll = |one: &Output| {
-            matches!(
-                one,
-                Output::Page {
-                    what: PageRequest::ScrollPage { .. },
-                    ..
-                }
-            )
-        };
-        assert!(out.iter().any(is_scroll), "typing: {typing}");
-        assert_eq!(new_tabs(&out), 0);
-        // And then it is still its turn.
-        play.active = Some(TAB);
-        let mut out = play.put(Input::Typing(false));
-        out.extend(play.tabs_changed());
-        out.extend(play.wait(ms(1_000)));
-        assert_eq!(new_tabs(&out), 1, "typing: {typing}");
-    }
-}
-
-#[test]
-fn a_tab_tool_says_which_tab_to_return_to() {
+fn an_agent_whose_only_tab_you_closed_opens_no_other() {
     let mut play = Play::starting(two_agents());
-    play.tabs.push(tab(3, "https://shop.com/mine"));
-    play.tabs[1].title = "Mine".into();
-    play.tabs[0].title = "Theirs".into();
+    play.tabs.push(TabInfo {
+        shared: false,
+        ..tab(3, "https://news.com/")
+    });
     play.active = Some(TabId(3));
     play.tabs_changed();
-    // It works in the tab that shows, but that isn't the one you left.
-    play.call_as(0, "switch_tab", &json!({"tab": 3}));
-    let out = play.call_as(0, "open_tab", &json!({"address": "https://shop.com/new"}));
-    assert_eq!(
-        activities_of(&out, 0).last().map(String::as_str),
-        Some("Waiting for you to return to Theirs")
-    );
-}
-
-#[test]
-fn an_action_that_let_another_go_first_has_its_whole_time() {
-    let mut play = Play::starting(two_agents());
-    play.tabs.push(tab(2, "https://shop.com/other"));
-    play.tabs_changed();
-    play.read_all(2);
-    play.call_as(1, "switch_tab", &json!({"tab": 2}));
-    play.active = Some(TabId(2));
-    play.tabs_changed();
-    play.wait(ms(2_000));
-    // You go back, where the page isn't in place yet, so its time begins.
-    play.active = Some(TAB);
-    play.tabs[0].address = AddressState::Requested;
-    play.tabs_changed();
-    play.put(Input::Resume);
-    play.call_as(0, "read_page", &json!({}));
-    play.call_as(0, "click", &json!({"item": 1}));
-    play.wait(ms(10_000));
-    // The other agent's action comes, and you go to its tab in between.
-    play.call_as(1, "scroll", &json!({"down": 1.0}));
-    play.active = Some(TabId(2));
-    play.tabs[0].address = AddressState::Confirmed;
-    play.tabs_changed();
-    play.wait(ms(100));
-    // That takes a while, and you are back before it is over.
-    play.tabs[1].loading = true;
-    play.active = Some(TAB);
+    play.tabs.retain(|tab| tab.id != TAB);
     let mut out = play.tabs_changed();
-    out.extend(play.wait(ms(20_000)));
-    assert_eq!(acted_in(&out), [TAB], "{}", play.told_to(0));
+    out.extend(play.call_as(0, "open_tab", &json!({"address": "https://shop.com/new"})));
+    out.extend(play.wait(ms(1_000)));
+    assert_eq!(new_tabs(&out), 0);
+    assert!(play.told_to(0).contains("Tab 1 is closed"));
 }
 
-/// Three agents that open, show and close tabs, while a person goes from tab to tab and types. It
-/// works out by itself when agents may change the tab that shows.
-#[allow(clippy::struct_excessive_bools)]
+/// Three agents that open, use and close tabs, while a person goes from tab to tab.
 struct Crew {
     task: Task,
     dice: Dice,
     now: Instant,
     tabs: Vec<TabInfo>,
     active: TabId,
-    /// The tab that the agents left showing, and whether the person has gone from it.
-    left: TabId,
-    is_away: bool,
-    /// The tab they left is closed.
-    is_lost: bool,
-    is_typing: bool,
     asked: Vec<usize>,
     inputs: VecDeque<Input>,
     requests: Vec<(TabId, RequestId, PageRequest)>,
     card: Option<u64>,
     is_done: bool,
     next: u64,
-    /// How far each scroll went that reached the tab that shows.
+    /// How far each scroll went that reached a page.
     scrolled: Vec<f32>,
-    /// Tabs opened, shown and closed by agents, and acts.
+    /// Tabs opened and closed by agents, acts, and those where nobody looked.
     seen: [usize; 4],
 }
 
@@ -5544,10 +4981,6 @@ impl Crew {
             now,
             tabs,
             active: TAB,
-            left: TAB,
-            is_away: false,
-            is_lost: false,
-            is_typing: false,
             asked: Vec::new(),
             inputs: VecDeque::new(),
             requests: Vec::new(),
@@ -5570,10 +5003,6 @@ impl Crew {
         }
     }
 
-    fn is_open(&self, tab: TabId) -> bool {
-        self.tabs.iter().any(|one| one.id == tab)
-    }
-
     fn check(&mut self, out: Vec<Output>) {
         for one in out {
             match one {
@@ -5582,8 +5011,10 @@ impl Crew {
                 Output::Done { .. } => self.is_done = true,
                 Output::Page { tab, request, what } => {
                     if let PageRequest::Act { .. } | PageRequest::ScrollPage { .. } = &what {
-                        assert_eq!(tab, self.active, "it acts where nobody sees it");
-                        self.seen[3] += 1;
+                        let is_shared = |one: &TabInfo| one.id == tab && one.shared;
+                        assert!(self.tabs.iter().any(is_shared), "it acts in {tab:?}");
+                        self.seen[2] += 1;
+                        self.seen[3] += usize::from(tab != self.active);
                     }
                     if let PageRequest::ScrollPage { down } = &what {
                         self.scrolled.push(*down);
@@ -5593,21 +5024,13 @@ impl Crew {
                 Output::Browse(browse) => {
                     match browse {
                         Browse::NewTab(url) => {
-                            self.may_change_tab("open");
                             self.seen[0] += 1;
                             self.next += 1;
                             self.tabs.push(tab(self.next, &url));
-                            self.active = TabId(self.next);
-                            self.is_theirs();
-                        }
-                        Browse::Switch(tab) => {
-                            self.may_change_tab("show");
-                            self.seen[1] += 1;
-                            self.active = tab;
-                            self.is_theirs();
                         }
                         Browse::Close(tab) => {
-                            self.seen[2] += 1;
+                            assert_ne!(tab, self.active, "the person looks at it");
+                            self.seen[1] += 1;
                             self.close(tab);
                         }
                         other => panic!("{other:?}"),
@@ -5621,11 +5044,6 @@ impl Crew {
         if !self.task.is_asking() {
             self.card = None;
         }
-    }
-
-    fn may_change_tab(&self, how: &str) {
-        assert!(!self.is_typing, "{how} while you type");
-        assert!(!self.is_away, "{how} while you are elsewhere");
     }
 
     fn all_tabs(&self) -> Input {
@@ -5642,33 +5060,7 @@ impl Crew {
         self.tabs.retain(|one| one.id != tab);
         if self.active == tab {
             self.active = self.dice.pick(&self.tabs).id;
-            if !self.is_away && !self.is_lost {
-                self.is_theirs();
-            }
         }
-        self.look_around();
-    }
-
-    /// The person goes to a tab.
-    fn go(&mut self, tab: TabId) {
-        self.active = tab;
-        self.look_around();
-    }
-
-    /// Being where the agents are is being back. If the tab that was left is closed, that can be any
-    /// shared one, until agents change the tab themselves.
-    fn look_around(&mut self) {
-        self.is_lost |= !self.is_open(self.left);
-        let is_shared = |one: &TabInfo| one.id == self.active && one.shared;
-        self.is_away =
-            self.active != self.left && !(self.is_lost && self.tabs.iter().any(is_shared));
-    }
-
-    /// Agents may have the tab that shows now.
-    fn is_theirs(&mut self) {
-        self.left = self.active;
-        self.is_lost = false;
-        self.is_away = false;
     }
 
     fn reply(&mut self, agent: usize, calls: &[(&str, Value)]) {
@@ -5747,13 +5139,8 @@ impl Crew {
                 // So that the numbers of items count.
                 self.reply(agent, &[("read_page", json!({})), call]);
             }
-            9 => {
-                self.is_typing = self.dice.roll(3) == 0;
-                self.put(Input::Typing(self.is_typing));
-            }
-            10 => {
-                let tab = self.dice.pick(&self.tabs).id;
-                self.go(tab);
+            9 | 10 => {
+                self.active = self.dice.pick(&self.tabs).id;
                 self.tell_tabs();
             }
             11 if self.dice.roll(4) == 0 => {
@@ -5763,17 +5150,13 @@ impl Crew {
                     self.tell_tabs();
                 }
             }
-            11 if self.dice.roll(8) == 0 => {
-                self.is_theirs();
-                self.put(Input::Resume);
-            }
             _ => self.go_on(),
         }
     }
 }
 
 #[test]
-fn no_order_of_tabs_takes_the_person_away_or_leaves_an_action_waiting() {
+fn no_order_of_tabs_leaves_an_action_waiting() {
     let mut seen = [0; 4];
     let mut waited = 0;
     for seed in 1..=400 {
@@ -5781,40 +5164,64 @@ fn no_order_of_tabs_takes_the_person_away_or_leaves_an_action_waiting() {
         for _ in 0..150 {
             crew.step();
         }
-        // The person stays where they are, as they are. Whoever still can acts there.
-        let is_shared = |one: &TabInfo| one.id == crew.active && one.shared;
-        if crew.tabs.iter().any(is_shared) {
-            let last = crew.now + ms(200_000);
-            let mut acting = Vec::new();
-            crew.scrolled.clear();
-            while !crew.is_done && crew.now < last {
-                let next = crew.asked.iter().find(|one| !acting.contains(*one));
-                if let Some(agent) = next.copied() {
-                    acting.push(agent);
-                    let here = json!({"tab": crew.active.0});
-                    let scroll = json!({"down": 0.5});
-                    crew.reply(agent, &[("switch_tab", here), ("scroll", scroll)]);
-                }
-                crew.go_on();
+        // Whoever still can acts in the first tab, wherever the person is.
+        let last = crew.now + ms(200_000);
+        let mut acting = Vec::new();
+        crew.scrolled.clear();
+        while !crew.is_done && crew.now < last {
+            let next = crew.asked.iter().find(|one| !acting.contains(*one));
+            if let Some(agent) = next.copied() {
+                acting.push(agent);
+                let there = json!({"tab": TAB.0});
+                let scroll = json!({"down": 0.5});
+                crew.reply(agent, &[("switch_tab", there), ("scroll", scroll)]);
             }
-            crew.scrolled.retain(|down| (*down - 0.5).abs() < 0.1);
-            assert!(
-                crew.is_done || crew.scrolled.len() == acting.len(),
-                "seed {seed}: {} of {} acted",
-                crew.scrolled.len(),
-                acting.len()
-            );
-            waited += acting.len();
+            crew.go_on();
         }
+        crew.scrolled.retain(|down| (*down - 0.5).abs() < 0.1);
+        assert!(
+            crew.is_done || crew.scrolled.len() == acting.len(),
+            "seed {seed}: {} of {} acted",
+            crew.scrolled.len(),
+            acting.len()
+        );
+        waited += acting.len();
         for (all, one) in seen.iter_mut().zip(crew.seen) {
             *all += one;
         }
     }
     println!("{seen:?}, {waited}");
-    let least = [300, 300, 100, 300];
+    let least = [300, 100, 300, 100];
     assert!(
         seen.iter().zip(least).all(|(seen, least)| *seen >= least),
         "{seen:?}"
     );
     assert!(waited >= 300, "{waited}");
+}
+
+#[test]
+fn a_cursor_shows_from_the_first_thought_to_the_end() {
+    let mut play = Play::new();
+    let seen = |play: &Play| -> Vec<Shown> {
+        let shown = play.log.iter().filter_map(|(_, output)| match output {
+            Output::Show(one @ (Shown::Roam { .. } | Shown::Point { .. } | Shown::Left { .. })) => {
+                Some(one.clone())
+            }
+            _ => None,
+        });
+        shown.collect()
+    };
+    let roam = |how| Shown::Roam {
+        agent: 0,
+        tab: TabId(1),
+        how,
+    };
+    assert_eq!(seen(&play), [roam(Roam::Thinking)]);
+    play.call("read_page", &json!({}));
+    assert_eq!(
+        seen(&play)[1..],
+        [roam(Roam::Reading), roam(Roam::Thinking)]
+    );
+    play.call("finish", &json!({ "result": "Done.", "done": true }));
+    assert_eq!(seen(&play).last(), Some(&Shown::Left { agent: 0 }));
 }

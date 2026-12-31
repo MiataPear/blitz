@@ -6,6 +6,7 @@
 use blitz_runtime::blitz_core::TabId;
 use blitz_runtime::blitz_core::page::plain_words;
 
+use crate::cursor::Roam;
 use crate::voice::Attachment;
 
 /// The longest name, label or activity that is kept, in characters. All of them come from a model.
@@ -115,6 +116,16 @@ pub enum AgentEvent {
         element: String,
         /// Click it on arrival.
         click: bool,
+    },
+    /// The agent has ended, and its cursor goes.
+    Left {
+        agent: usize,
+    },
+    /// The agent's cursor moves over a page without going to an element.
+    Roam {
+        agent: usize,
+        tab: TabId,
+        how: Roam,
     },
     Step {
         index: usize,
@@ -273,7 +284,10 @@ impl Task {
             }
             AgentEvent::Finished { result } => self.finish(&result),
             // Kept with the conversation and the page.
-            AgentEvent::Said(_) | AgentEvent::Point { .. } => {}
+            AgentEvent::Said(_)
+            | AgentEvent::Point { .. }
+            | AgentEvent::Roam { .. }
+            | AgentEvent::Left { .. } => {}
         }
     }
 

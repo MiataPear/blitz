@@ -11,7 +11,7 @@ workspace = true
 [features]
 default = []
 # Enable Servo + SpiderMonkey rendering engine (`cargo run -p blitz-app --features servo-backend`).
-servo-backend = ["dep:dpi", "dep:euclid", "dep:rustls", "dep:servo", "dep:url"]
+servo-backend = ["dep:dpi", "dep:euclid", "dep:rustls", "dep:servo", "dep:stylo_static_prefs", "dep:url"]
 
 [dependencies]
 blitz-adblock.workspace = true
@@ -22,9 +22,14 @@ euclid = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 serde_json.workspace = true
 servo = { workspace = true, optional = true }
+stylo_static_prefs = { workspace = true, optional = true }
 thiserror.workspace = true
 url = { workspace = true, optional = true }
 
 [[test]]
 name = "servo_page"
+required-features = ["servo-backend"]
+
+[[test]]
+name = "servo_masks"
 required-features = ["servo-backend"]

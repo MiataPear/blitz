@@ -18,6 +18,7 @@ use blitz_runtime::blitz_core::TabId;
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use taffy::prelude::*;
 
+use crate::cursor::PageCursor;
 use crate::expenses::EXPENSES_URL;
 use crate::geometry::Rect;
 use crate::icons::Icon;
@@ -31,7 +32,7 @@ use crate::theme::{self, bar};
 
 pub use ai::{
     AiMessageLayout, AiNoticeView, AiPanel, ApprovalView, AttachmentChip, ButterflyView,
-    HeaderButton, TaskView, TextBlock,
+    HeaderButton, RichBlock, TaskView, TextBlock,
 };
 pub(crate) use ai::{MORE_BELOW, approval_text_width};
 pub(crate) use chats::can_list_chats;
@@ -661,6 +662,24 @@ impl Scene {
             let item = items.find(|item| item.tab == tab && item.element == name)?;
             Some(item.rect)
         })
+    }
+
+    /// How large the part of the page is that can be seen.
+    pub(crate) fn page_size(&self) -> (f32, f32) {
+        let view = self.visible_page();
+        (view.w, view.h)
+    }
+
+    /// Where the element of a cursor is on the page, if that is known.
+    pub(crate) fn cursor_goal(&self, cursor: &PageCursor) -> Option<(f32, f32)> {
+        let rect = self.page_element(cursor.tab, cursor.element()?)?;
+        let is_sound = [rect.x, rect.y, rect.w, rect.h]
+            .into_iter()
+            .all(f32::is_finite)
+            && rect.w > 0.0
+            && rect.h > 0.0;
+        let (x, y) = PageCursor::tip(rect);
+        is_sound.then_some((x - self.page.x, y - self.page.y))
     }
 
     /// Topmost interactive region under a point.

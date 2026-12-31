@@ -10,8 +10,8 @@ use crate::paint::cursors::{cursor_path, half_cursor_path};
 use crate::paint::list::Ink;
 use crate::paint::{CELL, Painter};
 use crate::scene::{
-    AiPanel, BODY_TEXT, CAPTION_TEXT, LABEL, MESSAGE_TEXT, MORE_BELOW, READING_LINE, READING_TEXT,
-    Target, TaskView, TextBlock,
+    AiPanel, BODY_TEXT, CAPTION_TEXT, LABEL, MORE_BELOW, READING_LINE, READING_TEXT, Target,
+    TaskView, TextBlock,
 };
 use crate::text::{Face, TextStyle};
 use crate::theme::{self, mix, with_alpha};
@@ -161,7 +161,7 @@ impl Painter<'_> {
             self.text("Open", LABEL, color, left, rect.y + 20.0);
         }
         if let Some(result) = &view.result {
-            self.text_block(result, MESSAGE_TEXT, theme::TEXT_PRIMARY, READING_LINE);
+            self.rich_block(result);
         }
     }
 

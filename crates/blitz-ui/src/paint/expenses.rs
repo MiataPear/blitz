@@ -87,7 +87,7 @@ impl Painter<'_> {
     /// How far an agent is pressing `element` right now, in `0.0..=1.0`.
     fn page_press(&self, element: &str) -> f32 {
         let press = |c: &PageCursor| {
-            let ring = c.click(self.now).filter(|_| c.element == element)?;
+            let ring = c.click(self.now).filter(|_| c.element() == Some(element))?;
             Some(1.0 - ring)
         };
         self.ui.state.cursors.iter().find_map(press).unwrap_or(0.0)

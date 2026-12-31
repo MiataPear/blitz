@@ -2,7 +2,7 @@
 
 use femtovg::{Color, Path};
 
-use crate::agent::CursorStyle;
+use crate::agent::{Agent, CursorStyle};
 use crate::cursor::PageCursor;
 use crate::geometry::Rect;
 use crate::paint::Painter;
@@ -14,7 +14,7 @@ const PAPER: Color = Color::white();
 const INK: Color = grey(0.07);
 const MID: Color = grey(0.32);
 
-/// Widest name beside a cursor. A model chooses it.
+/// Widest name beside a cursor, and widest text about what it does. A model chooses them.
 const MAX_NAME: f32 = 180.0;
 
 pub(crate) const fn grey(v: f32) -> Color {
@@ -78,26 +78,21 @@ impl Painter<'_> {
             if cursor.tab != active_tab {
                 continue;
             }
-            let Some(element) = self.scene.page_element(cursor.tab, &cursor.element) else {
-                continue;
-            };
-            let is_sound = [element.x, element.y, element.w, element.h]
-                .into_iter()
-                .all(f32::is_finite)
-                && element.w > 0.0
-                && element.h > 0.0;
-            if !is_sound {
-                continue;
-            }
             let Some(agent) = agents.get(cursor.agent) else {
                 continue;
             };
-            let to = PageCursor::tip(element);
-            let to = (to.0 - page.x, to.1 - page.y);
-            let (x, y) = cursor.position(to, still, self.now);
+            let goal = self.scene.cursor_goal(&cursor);
+            let size = self.scene.page_size();
+            let Some((x, y)) = cursor.position(goal, size, still, self.now) else {
+                continue;
+            };
+            let name = cursor.element().filter(|_| goal.is_some());
+            let element = name.and_then(|name| self.scene.page_element(cursor.tab, name));
             self.list.save();
             self.list.set_alpha(cursor.opacity(self.now));
-            if still || cursor.arrived(self.now) {
+            if let Some(element) = element
+                && (still || cursor.arrived(self.now))
+            {
                 let (dark_w, inner_w) = match agent.cursor {
                     CursorStyle::Solid => (2.0, 1.5),
                     CursorStyle::Outlined => (1.5, 1.5),
@@ -105,7 +100,7 @@ impl Painter<'_> {
                 };
                 // Follow the element's own shape: buttons on the sample page are round.
                 let sample = self.scene.expenses.is_some();
-                let round = sample && matches!(cursor.element.as_str(), "submit" | "export");
+                let round = sample && matches!(name, Some("submit" | "export"));
                 let (gap, radius) = if round {
                     (3.0, element.h / 2.0 + 3.0)
                 } else {
@@ -126,7 +121,7 @@ impl Painter<'_> {
                 );
             }
             let tip = (page.x + x, page.y + y);
-            self.page_cursor(tip, &agent.name, agent.cursor, &cursor, view);
+            self.page_cursor(tip, agent, &cursor, view);
             self.list.restore();
         }
         self.list.restore();
@@ -134,24 +129,25 @@ impl Painter<'_> {
 
     /// Solid dark with white rim, outlined white with dark rim, or half-filled with dark rim:
     /// all three read clearly on both white and black pages.
-    fn page_cursor(
-        &mut self,
-        (x, y): (f32, f32),
-        name: &str,
-        style: CursorStyle,
-        cursor: &PageCursor,
-        view: Rect,
-    ) {
+    fn page_cursor(&mut self, (x, y): (f32, f32), agent: &Agent, cursor: &PageCursor, view: Rect) {
+        let style = agent.cursor;
         if let Some(ring) = cursor
             .click(self.now)
             .filter(|_| !self.ui.state.reduced_motion)
         {
-            let fade = 1.0 - ring;
-            for ink in [
-                Ink::line(with_alpha(PAPER, 0.55 * fade), 4.0),
-                Ink::line(with_alpha(INK, 0.7 * fade), 2.0),
-            ] {
-                self.list.circle(x, y, 4.0 + 16.0 * ring, ink);
+            // Two rings, the second a little later.
+            for ring in [ring, ring * 1.4 - 0.4] {
+                if ring < 0.0 {
+                    continue;
+                }
+                let fade = 1.0 - ring;
+                let out = 1.0 - fade * fade;
+                for ink in [
+                    Ink::line(with_alpha(PAPER, 0.6 * fade), 4.0),
+                    Ink::line(with_alpha(INK, 0.75 * fade), 2.0),
+                ] {
+                    self.list.circle(x, y, 4.0 + 22.0 * out, ink);
+                }
             }
         }
         let (tag_fill, tag_text, rim) = match style {
@@ -164,21 +160,33 @@ impl Painter<'_> {
         } else {
             PAPER
         };
+        let press = if self.ui.state.reduced_motion {
+            0.0
+        } else {
+            cursor.press(self.now)
+        };
+        let scale = 1.35 * (1.0 - 0.2 * press);
         // A light halo keeps the dark rim visible on dark pages.
         for ink in [
             Ink::line(PAPER, 5.0).round_corners(),
             Ink::line(rim, 3.0).round_corners(),
             Ink::Fill(fill),
         ] {
-            self.list.path(cursor_path(x, y, 1.35), ink);
+            self.list.path(cursor_path(x, y, scale), ink);
         }
         if style == CursorStyle::Half {
-            self.list.path(half_cursor_path(x, y, 1.35), Ink::Fill(INK));
+            self.list
+                .path(half_cursor_path(x, y, scale), Ink::Fill(INK));
         }
 
-        let mut label = self.ui.text.fit(name, LABEL, MAX_NAME);
+        let mut label = self.ui.text.fit(&agent.name, LABEL, MAX_NAME);
         if cursor.is_held() {
             label.push_str(", paused");
+        } else if !agent.activity.is_empty() {
+            // What it is doing there.
+            label.push_str(" · ");
+            let doing = self.ui.text.fit(&agent.activity, LABEL, MAX_NAME);
+            label.push_str(&doing);
         }
         let w = (self.ui.text.width(&label, LABEL).ceil() + 20.0).min((view.w - 8.0).max(0.0));
         // Below and to the right, or on the other side near an edge.

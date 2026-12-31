@@ -33,7 +33,8 @@ monochrome dark palette and driven by `blitz-runtime`.
 - `butterfly.rs` — how Bolt's ASCII butterfly and the voice waveform move in each state.
 - `wings.rs` — what the butterflies look like, on the new tab page, beside Bolt, and on pages that can't be shown.
 - `flock.rs` — the butterflies on the new tab page: how they fly, and which character goes where. This and `wings.rs` are adapted from the MIT-licensed [ascii-animals](https://github.com/DesignerStephen1/ascii-animals); keep `licenses/ascii-animals-MIT.txt` with them.
-- `cursor.rs` — the agents' cursors: travel, click, pause, and fade. Agents name a page element; `Scene::page_element` says where it is: on the sample page by itself, on web pages from `UiModel::page_items`. Items of other tabs, and places outside the page or that make no sense, show nothing.
+- `rich.rs` — Markdown in what Bolt says: headings, emphasis, lists, quotes, code, tables, and links. Everything else stays as it was written. A link shows where it leads and can't be clicked, and pictures never load, so a reply can't fetch anything. Copy gives the Markdown. Screen readers get the text without its marks (`spoken`).
+- `cursor.rs` — the agents' cursors: travel, click, pause, fade, and what they do in between (`Roam`: thinking, reading, scrolling). Where one is follows from when it set off, so nothing runs for it between frames. Agents name a page element; `Scene::page_element` says where it is: on the sample page by itself, on web pages from `UiModel::page_items`. Items of other tabs, and places outside the page or that make no sense, show nothing.
 - `expenses.rs`, `scene/expenses.rs` — the sample expenses page the demo works on.
 - `access.rs` — AccessKit tree built from `Scene::regions`.
 - `paint/` — modular FemtoVG painters:
@@ -43,6 +44,7 @@ monochrome dark palette and driven by `blitz-runtime`.
   - `popovers.rs` — suggestions dropdown, menus/panels, ad blocker monochrome card with rolling digits, and downloads empty/active rows.
   - `ai.rs` — Bolt side panel, disconnected state, inline tab checklist, staggered contextual chips, conversation (bubbles, quote cards, actions, notices), docked angled tabs, and tab flight arc.
   - `wallpaper.rs` — paints the butterflies from `flock.rs`.
+  - `ai.rs` also draws the blocks that `rich.rs` lays out.
   - `bolt.rs` — animated butterfly, agents with their cursors, steps, files, and the approval card.
   - `connect.rs` — the form that connects a model.
   - `expenses.rs` — the sample expenses page, and the agents' cursors on any page.
@@ -104,7 +106,8 @@ Chat scenes: `chat-connect`, `chat-connect-checking`, `chat-connect-failed`, `ch
 `chat-named`, `chats`, `chats-delete`.
 
 Scenes of a real task, with a model that can use pages: `task-start`, `task-cursor`,
-`task-approval`, `task-approval-long`, `task-answered`.
+`task-approval`, `task-approval-long`, `task-answered`. Cursors: `agents-three`, `agents-roaming`,
+`agents-paused`. Markdown: `ai-markdown`.
 
 ## Chatting with a model
 
@@ -158,8 +161,11 @@ as `Input`. `Bolt` there borrows all it needs from the app, so tests can run it 
 
 ### What agents may do
 
-- One to three agents plan side by side, and act one at a time. Whoever wants the page waits in line,
-  and an agent brings its own tab back when its turn comes, unless you went elsewhere or are typing.
+- One to three agents plan side by side, and act one at a time.
+- Each works in its own tab, whether or not that tab shows. Agents never switch the tab you look at,
+  never close it, and open new ones behind it. `switch_tab` only changes where an agent works. A tab
+  that sleeps is woken where it is (`BrowserCommand::WakeTab`). Hidden pages can be read and used,
+  but their animations stand still and their timers run slower, as in other browsers.
 - Each has 40 replies before Blitz asks whether to go on, up to 8 steps to show, and stops after the
   same failure three times in a row. A page has 15 seconds to answer.
 - They read (`read_page`, `find`, `wait_for`, `list_tabs`), act (`click`, `type`, `fill_form`,
@@ -372,8 +378,9 @@ keyboard, and input methods go to the page when nothing in the interface wants t
 - Bolt's butterfly runs at 12 fps and stops when the window loses focus, while it waits for your
   OK, and while a task is paused. While the model is writing it keeps moving in the
   background too, because it is the only sign of progress.
-- The agents' cursors only ask for frames while they travel, click, or fade on the page being
-  shown.
+- The agents' cursors only ask for frames while they move, click, or fade on the page being shown.
+  One that reads or thinks rests between two moves, and for good after 40 of them. With "Reduce
+  motion" they are where they go at once.
 - Reduced motion stops movement and wallpaper animation while keeping the 180 ms opacity fade.
 - System fonts are only scanned when text needs a character the embedded fonts do not have.
 

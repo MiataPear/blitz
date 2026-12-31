@@ -803,7 +803,7 @@ fn sharing_and_leaving_tabs_is_told_at_once() {
 fn tasks_hear_of_the_tabs_also_if_nothing_came_of_it() {
     let mut play = Play::working();
     play.rig.runner.log.clear();
-    let nothing = Output::Browse(Browse::Switch(play.tab));
+    let nothing = Output::Browse(Browse::Close(TabId(99)));
     play.rig.bolt().carry_out(1, vec![nothing]);
     play.rig.bolt().tabs_changed();
     let told = &play.rig.runner.log[1].1;
@@ -1011,9 +1011,13 @@ fn a_stopped_task_hears_on_but_says_nothing_more() {
 #[test]
 fn a_new_task_is_told_when_a_stopped_task_refuses_its_load() {
     let mut play = Play::working();
+    // The page never says what came of the click, so the stopped task keeps its guard, however
+    // long this test takes.
+    play.answers_acts = false;
     play.click(1);
     play.until("the click", |play| play.acts() == 1);
     play.rig.press(Target::AiStop);
+    play.answers_acts = true;
     assert_eq!(play.rig.runner.count(), 1);
     while !play.waiting.is_empty() {
         play.waiting.pop_front();
@@ -1845,75 +1849,63 @@ fn open_tab_guards_before_loading_and_shares_tab() {
     );
 }
 
+/// Agents work in tabs that nobody looks at, and the person's own stays where it is.
 #[test]
-fn switch_tab_switches_active_tab_and_typing_waits() {
+fn agents_go_from_tab_to_tab_without_taking_the_person_along() {
     let mut play = Play::working();
+    let mine = play.tab;
     let open = BrowserCommand::OpenTab {
         url: "https://shop.example/other".to_string(),
         title: None,
         activate: false,
     };
     play.rig.run(UiCommand::Browser(open));
-    let other = play
-        .rig
-        .backend
-        .model
-        .tabs
-        .iter()
-        .map(|tab| tab.id)
-        .find(|id| *id != play.tab)
-        .expect("other tab");
+    let mut tabs = play.rig.backend.model.tabs.iter().map(|tab| tab.id);
+    let other = tabs.find(|id| *id != mine).expect("other tab");
     play.rig.press(Target::AiTabCheck(other));
     play.turn();
+    let is_live = |play: &Play, tab: TabId| {
+        let tab = play.rig.backend.model.tab(tab).expect("it");
+        tab.state.is_live()
+    };
+    assert!(!is_live(&play, other));
 
-    play.rig.bolt().agent_input(Input::Typing(true));
     play.reply("switch_tab", &json!({ "tab": other.0 }));
-    play.quiet();
-    assert_eq!(play.rig.tab(), play.tab, "tab must not change while typing");
-
-    play.rig.bolt().agent_input(Input::Typing(false));
-    play.until("switched to other tab", |play| play.rig.tab() == other);
-    assert_eq!(play.rig.tab(), other);
-
-    // Idle timer automatically clears note_typing so agents never stay stuck waiting.
-    play.rig.bolt().note_typing();
-    play.reply("switch_tab", &json!({ "tab": play.tab.0 }));
-    play.rig.later(Duration::from_secs(1));
-    play.turn();
-    assert_eq!(
-        play.rig.tab(),
-        other,
-        "tab must not change before typing idle expires"
-    );
-    play.rig.later(Duration::from_secs(2));
-    play.until("switched back after typing idle", |play| {
-        play.rig.tab() == play.tab
-    });
-    assert_eq!(play.rig.tab(), play.tab);
+    play.until("the other tab to load", |play| is_live(play, other));
+    assert_eq!(play.rig.tab(), mine);
+    play.reply("read_page", &json!({}));
+    play.click(1);
+    play.until("the click", |play| play.acts() == 1);
+    let is_there = |call: &MockCall| matches!(call, MockCall::Page(tab, _, PageRequest::Act { .. }) if *tab == other);
+    assert!(play.engine.iter().any(is_there), "{:?}", play.engine);
+    assert_eq!(play.rig.tab(), mine);
 }
 
 #[test]
-fn an_agents_new_tab_does_not_stop_the_others() {
+fn an_agents_new_tab_stays_behind_yours() {
     let mut play = Play::new();
     play.rig.say("Look at the shop");
     let agents = json!([{ "name": "Buyer", "work": "Look" }, { "name": "Reader", "work": "Read" }]);
     let answer = json!({ "agents": agents, "steps": ["Look around"] });
     play.reply("start_task", &answer);
-    let first = play.tab;
+    let mine = play.tab;
     for _ in 0..2 {
         play.reply("read_page", &json!({}));
     }
     play.until("both to be asked", |play| play.waiting.len() == 2);
+    let count = play.rig.backend.model.tabs.len();
 
     // Whoever is first opens a tab, and the other still has something to do in the first one.
     let url = "https://shop.example/cart";
     play.reply("open_tab", &json!({ "address": url }));
-    play.until("the new tab", |play| play.rig.tab() != first);
-    let second = play.rig.tab();
+    play.until("the new tab", |play| {
+        play.rig.backend.model.tabs.len() > count
+    });
+    let new = play.rig.backend.model.tabs.last().expect("the new tab");
+    assert!(new.state.is_live(), "it loads although nobody looks at it");
     play.click(1);
     play.until("the click", |play| play.acts() == 1);
-    assert_eq!(play.rig.tab(), first, "its tab came back for it");
-    assert_ne!(first, second);
+    assert_eq!(play.rig.tab(), mine);
 }
 
 #[test]

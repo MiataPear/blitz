@@ -284,6 +284,32 @@ pub fn shown(text: &str, most: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// The same for longer words, which keep their lines, so that a list stays one.
+#[must_use]
+pub(crate) fn shown_lines(text: &str, most: usize) -> String {
+    let seen = plain_words(text, usize::MAX);
+    let mut lines = String::new();
+    let mut is_apart = false;
+    for line in seen.lines() {
+        let line: String = line.chars().filter_map(visible).collect();
+        let line = unpiled(&line);
+        let line = line.trim_end();
+        if line.is_empty() {
+            is_apart = !lines.is_empty();
+            continue;
+        }
+        if !lines.is_empty() {
+            lines.push_str(if is_apart { "\n\n" } else { "\n" });
+        }
+        is_apart = false;
+        lines.push_str(line);
+    }
+    match lines.char_indices().nth(most) {
+        Some((end, _)) => format!("{}…", lines[..end].trim_end()),
+        None => lines,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,6 +813,9 @@ mod tests {
         );
         assert_eq!(shown(&"é ".repeat(100), 10), "é é é é é…");
         assert_eq!(shown("exactly", 7), "exactly");
+        let list = "\n# A \u{202e}\n\n\n\n- b\u{200b}\n  - c\n";
+        assert_eq!(shown_lines(list, 100), "# A\n\n- b\n  - c");
+        assert_eq!(shown_lines(list, 6), "# A\n\n-…");
         let piled = format!("\u{301}\u{302}e{}x", "\u{301}".repeat(100));
         assert_eq!(shown(&piled, 100), "e\u{301}\u{301}\u{301}x");
         assert_eq!(shown("a\u{e000}b\u{f0000}c\u{1d159}d", 100), "abcd");

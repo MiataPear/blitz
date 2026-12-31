@@ -14,6 +14,7 @@ use femtovg::{Canvas, Color, FontId, Paint, PositionedGlyph, Renderer, TextConte
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::geometry::Rect;
+use crate::rich::{Rich, lay_out};
 
 const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
@@ -303,6 +304,8 @@ pub struct TextEngine {
     advances: Known<StyleKey, f32>,
     /// By style and width.
     wrapped: Known<(StyleKey, u32), Rc<Wrapped>>,
+    /// Markdown, by width.
+    rich: Known<u32, Rc<Rich>>,
     system_fonts_loaded: bool,
 }
 
@@ -341,6 +344,7 @@ impl TextEngine {
             lines: Known::default(),
             advances: Known::default(),
             wrapped: Known::default(),
+            rich: Known::default(),
             system_fonts_loaded: false,
         }
     }
@@ -356,6 +360,7 @@ impl TextEngine {
         self.lines = Known::default();
         self.advances = Known::default();
         self.wrapped = Known::default();
+        self.rich = Known::default();
     }
 
     /// Forget texts that are no longer in use. Whatever one frame needs, the next one still finds,
@@ -364,6 +369,7 @@ impl TextEngine {
         self.lines.tidy(MAX_LINES);
         self.advances.tidy(MAX_WORDS);
         self.wrapped.tidy(MAX_WRAPPED);
+        self.rich.tidy(MAX_WRAPPED);
     }
 
     /// Shape a single line, unless that has been done already.
@@ -380,7 +386,7 @@ impl TextEngine {
     }
 
     /// How far `word` moves the one after it.
-    fn advance(&mut self, word: &str, style: TextStyle) -> f32 {
+    pub(crate) fn advance(&mut self, word: &str, style: TextStyle) -> f32 {
         let key = style.key();
         if let Some(advance) = self.advances.get(key, word) {
             return advance;
@@ -519,6 +525,17 @@ impl TextEngine {
         });
         self.wrapped.insert(key, text, Rc::clone(&wrapped));
         wrapped
+    }
+
+    /// Lay out Markdown in `width`, unless that has been done already.
+    pub fn rich(&mut self, text: &str, width: f32) -> Rc<Rich> {
+        if let Some(rich) = self.rich.get(width.to_bits(), text) {
+            return rich;
+        }
+        let rich = Rc::new(lay_out(self, text, width));
+        self.rich
+            .insert(width.to_bits(), text.into(), Rc::clone(&rich));
+        rich
     }
 
     fn break_lines(&mut self, text: &str, style: TextStyle, max_width: f32) -> Vec<Range<usize>> {
@@ -719,11 +736,20 @@ const fn closes(c: char) -> bool {
 }
 
 /// Pieces of `text` that a line may end after: words with their closing punctuation, and spaces.
-fn words(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
     let mut parts = text.split_word_bound_indices().peekable();
     std::iter::from_fn(move || {
         let (start, first) = parts.next()?;
         let mut end = start + first.len();
+        // An opening bracket or quote stays with what follows it.
+        let opens = ['(', '[', '{', '“', '‘'];
+        let mut last = first;
+        while last.starts_with(opens)
+            && let Some((at, part)) = parts.next_if(|(_, part)| !part.contains(char::is_whitespace))
+        {
+            end = at + part.len();
+            last = part;
+        }
         if !first.contains(char::is_whitespace) {
             while let Some((at, part)) = parts.next_if(|(_, part)| part.starts_with(closes)) {
                 end = at + part.len();
@@ -758,6 +784,15 @@ mod tests {
         assert!(short.ends_with('…'));
         assert!(engine.width(&short, LABEL) <= 90.0);
         assert_eq!(engine.fit("Notes", LABEL, 2.0), "");
+    }
+
+    #[test]
+    fn an_opening_bracket_never_ends_a_line() {
+        let all: Vec<&str> = words("the (one) [“two”] ( (").collect();
+        assert_eq!(
+            all,
+            ["the", " ", "(one)", " ", "[“two”]", " ", "(", " ", "("]
+        );
     }
 
     #[test]

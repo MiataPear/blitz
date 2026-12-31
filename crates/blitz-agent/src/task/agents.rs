@@ -9,11 +9,11 @@ use serde_json::Value;
 
 use super::{
     Call, Look, MAX_CALLS, MAX_FAILURES, MAX_RESULT, MAX_SAID, MAX_WHY, Output, PAGE_PATIENCE,
-    Poll, Question, RETRY_AFTER, Shown, State, Task, Went, late, new_request, out_of_reach,
+    Poll, Question, RETRY_AFTER, Roam, Shown, State, Task, Went, late, new_request, out_of_reach,
     settles,
 };
 use crate::card::quoted;
-use crate::rules::{asks_for_secret, shown};
+use crate::rules::{asks_for_secret, shown, shown_lines};
 use crate::talk::{Text, tab_line};
 use crate::tools::{StepMark, Tool, definitions, parse};
 use crate::turn::{Turn, Work};
@@ -101,7 +101,9 @@ impl Task {
         agent.is_stale = false;
         agent.went_wrong = false;
         let messages = agent.talk.messages();
+        let tab = agent.tab;
         self.show_activity(index, "Thinking");
+        self.roam(index, tab, Roam::Thinking);
         self.out.push(Output::Ask {
             agent: index,
             messages,
@@ -138,7 +140,7 @@ impl Task {
             let result = if line.is_empty() {
                 "Stopped: it gave no answer.".to_string()
             } else {
-                shown(text, MAX_RESULT)
+                shown_lines(text, MAX_RESULT)
             };
             self.end(index, result, false);
             return;
@@ -214,6 +216,7 @@ impl Task {
         }
         self.drop_replies_question(index);
         self.show_activity(index, &activity);
+        self.out.push(Output::Show(Shown::Left { agent: index }));
     }
 
     /// Run a call. It ends in [`Task::answer`], now or later.
@@ -251,7 +254,7 @@ impl Task {
                     // It isn't the call that is wrong.
                     return self.answer(index, Went::Dropped, &Text::ours(text), None);
                 }
-                return self.end(index, shown(&result, MAX_RESULT), done);
+                return self.end(index, shown_lines(&result, MAX_RESULT), done);
             }
             tool => Work::of(tool),
         };
@@ -314,6 +317,7 @@ impl Task {
         }
         let title = if title.is_empty() { "a page" } else { &title };
         self.show_activity(index, &format!("Reading {title}"));
+        self.roam(index, tab, Roam::Reading);
         self.out.push(Output::Page { tab, request, what });
     }
 
@@ -436,6 +440,10 @@ impl Task {
                 }
             }
         }
+    }
+
+    pub(crate) fn roam(&mut self, agent: usize, tab: TabId, how: Roam) {
+        self.out.push(Output::Show(Shown::Roam { agent, tab, how }));
     }
 
     pub(crate) fn show_activity(&mut self, index: usize, text: &str) {

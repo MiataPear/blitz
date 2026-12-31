@@ -20,12 +20,13 @@ use blitz_runtime::blitz_core::page::{ControlId, DialogAnswer};
 use crate::agent::{self, AgentCommand, AgentEvent, StepState, Task, TaskStatus};
 use crate::butterfly::{self, Mood};
 use crate::chat::{ChatCommand, ConnectForm, ConnectStatus};
-use crate::cursor::PageCursor;
+use crate::cursor::{PageCursor, Roam, Start};
 use crate::field::{Motion, TextField};
 use crate::flock::Flock;
 use crate::geometry::Rect;
 use crate::model::{BOOKMARKS_BAR_FOLDER, NEW_TAB_URL, UiModel, is_doubtful, site_icon, tab_title};
 use crate::motion::{self, Easing, RollingCounter, TabFlight, Transition};
+use crate::rich::spoken;
 use crate::scene::{ContextMenu, PROMPT_TEXT, RowAction, Scene, Target, ai_chips, can_list_chats};
 use crate::text::TextEngine;
 use crate::voice::{Attachment, VoiceCommand, VoiceInput, VoicePhase};
@@ -428,7 +429,7 @@ impl UiState {
             return self.chat_announcement();
         };
         if let Some(result) = &task.result {
-            return Some(result.clone());
+            return Some(spoken(result));
         }
         if task.status() == TaskStatus::Paused {
             return Some("Task paused".to_string());
@@ -459,7 +460,7 @@ impl UiState {
                 .conversation
                 .last()
                 .filter(|message| !message.from_user)
-                .map(|message| message.text.clone()),
+                .map(|message| spoken(&message.text)),
             AiStatus::Reading | AiStatus::Stopped => None,
         }
     }
@@ -917,7 +918,7 @@ impl Ui {
             || self
                 .ai_suggestion_stagger
                 .is_some_and(|s| now.saturating_duration_since(s) < motion::STAGGER_MAX)
-            || self.cursors_move(now)
+            || self.cursors_move(now).is_some_and(|at| at <= now)
         {
             return Some(now);
         }
@@ -929,6 +930,9 @@ impl Ui {
 
         if self.has_spinner() {
             consider(now + SPINNER_FRAME);
+        }
+        if let Some(at) = self.cursors_move(now) {
+            consider(at);
         }
         if self.wallpaper_playing() {
             consider(self.wallpaper_tick.unwrap_or(now) + WALLPAPER_FRAME);
@@ -2231,66 +2235,132 @@ impl Ui {
         } = event
         {
             self.point(agent, tab, element, click, now);
+        } else if let AgentEvent::Left { agent } = event {
+            for cursor in &mut self.state.cursors {
+                if cursor.agent == agent {
+                    cursor.leave(now);
+                }
+            }
+        } else if let AgentEvent::Roam { agent, tab, how } = event {
+            self.roam(agent, tab, how, now);
         } else if let Some(task) = self.state.active_task_mut() {
             task.apply(event);
         }
         self.sync_cursors(now);
     }
 
+    /// Whether an agent's cursor may be in a tab.
+    fn may_point(&self, agent: usize, tab: TabId) -> bool {
+        let task = self.state.active_task();
+        task.is_some_and(|task| agent < task.agents.len()) && self.state.shared_tabs.contains(&tab)
+    }
+
+    /// Whether the page of a tab is on screen.
+    fn shows_page(&self, tab: TabId) -> bool {
+        let sample = self.scene.expenses.as_ref();
+        self.scene.web_tab == Some(tab) || sample.is_some_and(|page| page.tab == tab)
+    }
+
+    /// Take an agent's cursor away to send it elsewhere in `tab`, with where it sets off from.
+    fn take_cursor(
+        &mut self,
+        agent: usize,
+        tab: TabId,
+        now: Instant,
+    ) -> (Option<PageCursor>, Option<Start>) {
+        let mut cursors = self.state.cursors.iter();
+        let old = cursors.position(|cursor| cursor.agent == agent);
+        let old = old.map(|at| self.state.cursors.remove(at));
+        let old = old.filter(|old| old.tab == tab && !old.is_leaving());
+        let page = self.scene.page_size();
+        let from = match &old {
+            Some(old) => old.motion(
+                self.scene.cursor_goal(old),
+                page,
+                self.state.reduced_motion,
+                now,
+            ),
+            // New cursors come from Bolt's side of the page, if there is someone to see it.
+            None => self.shows_page(tab).then(|| Start {
+                at: (page.0 + 20.0, page.1 * 0.5),
+                ..Start::default()
+            }),
+        };
+        (old, from)
+    }
+
     /// Send an agent's cursor to an element, from wherever it is now.
     fn point(&mut self, agent: usize, tab: TabId, element: String, click: bool, now: Instant) {
-        let known = self
-            .state
-            .active_task()
-            .is_some_and(|task| agent < task.agents.len());
-        if !known || !self.state.shared_tabs.contains(&tab) {
+        if !self.may_point(agent, tab) {
             return;
         }
-        let page = self.scene.page;
-        let old = self.state.cursors.iter().position(|c| c.agent == agent);
-        let old = old.map(|at| self.state.cursors.remove(at));
-        // The place of an item on a real page may only be known from the next frame on.
-        let is_showing =
-            self.scene.web_tab == Some(tab) || self.scene.page_element(tab, &element).is_some();
-        let from = if !is_showing {
-            None // Its page is not on screen, so there is nothing to see it cross.
-        } else if let Some(old) = old.filter(|old| old.tab == tab) {
-            self.scene.page_element(tab, &old.element).map(|rect| {
-                let tip = PageCursor::tip(rect);
-                let to = (tip.0 - page.x, tip.1 - page.y);
-                old.position(to, self.state.reduced_motion, now)
-            })
-        } else {
-            // New cursors come from Bolt's side of the page.
-            let visible = self.scene.visible_page();
-            Some((visible.w + 20.0, visible.h * 0.5))
-        };
-        self.state
-            .cursors
-            .push(PageCursor::new(agent, tab, element, click, from, now));
+        let (old, from) = self.take_cursor(agent, tab, now);
+        let mut cursor = PageCursor::to_element(agent, tab, element, click, from, now);
+        if let Some(old) = &old {
+            cursor = cursor.after(old);
+        }
+        self.state.cursors.push(cursor);
+    }
+
+    /// Let an agent's cursor go over the page.
+    fn roam(&mut self, agent: usize, tab: TabId, how: Roam, now: Instant) {
+        if !self.may_point(agent, tab) {
+            return;
+        }
+        let mut cursors = self.state.cursors.iter();
+        let old = cursors.find(|cursor| cursor.agent == agent && cursor.tab == tab);
+        // Reading is over long before anyone could see it, so it goes on while the model thinks.
+        let goes_on = matches!(
+            (old.and_then(PageCursor::roams), how),
+            (Some(Roam::Reading), Roam::Thinking | Roam::Reading)
+                | (Some(Roam::Thinking), Roam::Thinking)
+        );
+        if goes_on && old.is_some_and(|old| !old.is_leaving()) {
+            return;
+        }
+        let page = self.scene.page_size();
+        let (old, from) = self.take_cursor(agent, tab, now);
+        // The first time, each agent has a place of its own.
+        let own = agent as f32;
+        let home = (page.0 * (0.62 - 0.14 * own), page.1 * (0.32 + 0.16 * own));
+        let anchor = from.filter(|_| old.is_some()).map_or(home, |from| from.at);
+        let mut cursor = PageCursor::roaming(agent, tab, how, anchor, from, now);
+        if let Some(old) = &old {
+            cursor = cursor.after(old);
+        }
+        self.state.cursors.push(cursor);
     }
 
     /// Keep cursors in step with their task: frozen while it is paused, gone once it is over or
     /// their tab is no longer shared.
     pub(crate) fn sync_cursors(&mut self, now: Instant) {
         let status = self.state.active_task().map(Task::status);
-        for cursor in &mut self.state.cursors {
+        let goals: Vec<_> = self
+            .state
+            .cursors
+            .iter()
+            .map(|one| self.scene.cursor_goal(one))
+            .collect();
+        for (cursor, goal) in self.state.cursors.iter_mut().zip(goals) {
             if status.is_none() || !self.state.shared_tabs.contains(&cursor.tab) {
                 cursor.leave(now);
             }
             cursor.hold(status == Some(TaskStatus::Paused), now);
+            if let Some(goal) = goal {
+                cursor.see(goal);
+            }
         }
         self.state.cursors.retain(|cursor| !cursor.is_gone(now));
     }
 
-    fn cursors_move(&self, now: Instant) -> bool {
-        self.state.cursors.iter().any(|cursor| {
-            cursor.moves(now)
-                && self
-                    .scene
-                    .page_element(cursor.tab, &cursor.element)
-                    .is_some()
-        })
+    /// When a cursor on screen needs its next frame.
+    fn cursors_move(&self, now: Instant) -> Option<Instant> {
+        let still = self.state.reduced_motion;
+        let cursors = self.state.cursors.iter();
+        cursors
+            .filter(|cursor| self.shows_page(cursor.tab))
+            .filter_map(|cursor| cursor.next_frame(still, now))
+            .min()
     }
 
     /// The agents' cursors.

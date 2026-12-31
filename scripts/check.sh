@@ -42,6 +42,7 @@ if command -v cargo >/dev/null 2>&1; then
     warn_skipped
   else
     echo "--> Servo tests on real pages (a few minutes)"
+    servo_test cargo test -p blitz-engine --features servo-backend --test servo_masks -- --ignored
     servo_test cargo test -p blitz-engine --features servo-backend --test servo_page -- --ignored
     servo_test cargo test -p blitz-app -- --ignored
   fi

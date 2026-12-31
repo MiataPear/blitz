@@ -7,12 +7,13 @@ use crate::icons::Icon;
 use crate::motion;
 use crate::paint::Painter;
 use crate::paint::list::{Ink, Shadow};
+use crate::rich::{CHIP, Mark};
 use crate::scene::{
     AiMessageLayout, AiNoticeView, AiPanel, BODY_TEXT, CAPTION_TEXT, LABEL, MESSAGE_TEXT,
-    PANEL_HEADING, PANEL_TITLE, READING_LINE, READING_TEXT, Target, TextBlock,
+    PANEL_HEADING, PANEL_TITLE, READING_LINE, READING_TEXT, RichBlock, Target, TextBlock,
 };
 use crate::state::AiStatus;
-use crate::text::TextStyle;
+use crate::text::{Face, TextStyle};
 use crate::theme;
 
 impl Painter<'_> {
@@ -111,6 +112,60 @@ impl Painter<'_> {
             if self.sees_rows(top - line_height, top + 2.0 * line_height) {
                 self.text(line, style, color, block.x, top);
             }
+        }
+    }
+
+    /// Draw something that Bolt wrote. Lines that can't be seen are not even shaped.
+    pub(crate) fn rich_block(&mut self, block: &RichBlock) {
+        for mark in &block.text.marks {
+            self.rich_mark(*mark, block.x, block.top);
+        }
+        for row in &block.text.rows {
+            let top = block.top + row.top;
+            if !self.sees_rows(top - row.height, top + 2.0 * row.height) {
+                continue;
+            }
+            let base = TextStyle::new(Face::Regular, 14.0).baseline();
+            for span in &row.spans {
+                let x = block.x + span.x;
+                let mut top = top;
+                if span.look.code {
+                    let chip = Rect::new(x - CHIP, top + 0.5, span.width + 2.0 * CHIP, 18.0);
+                    self.shape(chip, 4.0, Corner::Round, theme::SURFACE_CONTROL);
+                    top += base - span.style.baseline();
+                }
+                let color = if span.look.muted {
+                    theme::TEXT_SECONDARY
+                } else {
+                    theme::TEXT_PRIMARY
+                };
+                self.text(&span.text, span.style, color, x, top);
+                let baseline = top + span.style.baseline();
+                if span.look.link {
+                    let line = Rect::new(x, baseline + 2.0, span.width, 1.0);
+                    self.rect(line, theme::TEXT_MUTED);
+                }
+                if span.look.struck {
+                    let line = Rect::new(x, baseline - 0.32 * span.style.size, span.width, 1.0);
+                    self.rect(line, color);
+                }
+            }
+        }
+    }
+
+    fn rich_mark(&mut self, mark: Mark, x: f32, top: f32) {
+        let moved = |rect: Rect| Rect::new(rect.x + x, rect.y + top, rect.w, rect.h);
+        match mark {
+            Mark::Dot(cx, cy) => self.circle(cx + x, cy + top, 2.0, theme::TEXT_SECONDARY),
+            Mark::Bar(bar) => self.shape(moved(bar), 1.0, Corner::Round, theme::STROKE_WINDOW),
+            Mark::Rule(line) => self.rect(moved(line), theme::STROKE_ADDRESS),
+            Mark::Code(card) => self.card(
+                moved(card),
+                theme::RADIUS_ROW,
+                theme::SURFACE_PAGE,
+                theme::STROKE_ADDRESS,
+                1.0,
+            ),
         }
     }
 
@@ -276,7 +331,7 @@ impl Painter<'_> {
 
     fn ai_answer(&mut self, index: usize, message: &AiMessageLayout, area: Rect) {
         let color = theme::TEXT_PRIMARY;
-        self.text_block(&message.text, MESSAGE_TEXT, color, READING_LINE);
+        self.rich_block(&message.answer);
         if let Some(quote) = &message.quote {
             let card = quote.rect;
             let hovered = quote.tab_id.is_some() && self.hovered(Target::AiQuote(index));

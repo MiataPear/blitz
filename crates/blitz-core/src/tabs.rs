@@ -351,6 +351,18 @@ impl TabManager {
         })
     }
 
+    /// Bring a sleeping tab to life behind the one that shows. Gives the tabs that go to sleep for
+    /// it, or `None` if it isn't asleep.
+    pub fn wake(&mut self, id: TabId, now_secs: u64) -> Option<Vec<TabId>> {
+        let tab = self.tabs.iter_mut().find(|tab| tab.id == id)?;
+        if tab.state.is_live() {
+            return None;
+        }
+        tab.state = TabState::Background;
+        tab.last_active_secs = now_secs;
+        Some(self.enforce_live_tab_cap())
+    }
+
     /// Remember where a tab is, as it is about to be asked to go elsewhere. See [`Self::stayed`].
     pub fn leaving(&mut self, id: TabId) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
@@ -615,6 +627,22 @@ impl TabManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waking_a_tab_leaves_the_one_that_shows() {
+        let mut mgr = TabManager::new(test_policy());
+        let (front, _) = mgr.open_tab("https://a.test", "A", true, 0);
+        let (behind, _) = mgr.open_tab("https://b.test", "B", false, 0);
+        let (third, _) = mgr.open_tab("https://c.test", "C", false, 0);
+        assert_eq!(mgr.wake(behind, 1), Some(Vec::new()));
+        assert_eq!(mgr.wake(behind, 1), None, "it is awake");
+        assert_eq!(mgr.active_tab_id(), Some(front));
+        // Two may be live, and the one that shows is never put to sleep.
+        assert_eq!(mgr.wake(third, 2), Some(vec![behind]));
+        assert_eq!(mgr.active_tab_id(), Some(front));
+        assert!(mgr.tab(front).is_some_and(|tab| tab.state.is_live()));
+        assert_eq!(mgr.wake(TabId(99), 3), None);
+    }
 
     fn test_policy() -> TabPolicy {
         TabPolicy {

@@ -467,6 +467,7 @@ fn pages_in_servo() {
     clicks_are_real(&mut browser);
     keys_are_pressed(&mut browser);
     pages_and_panes_scroll(&mut browser);
+    a_hidden_tab_is_worked_in(&mut browser);
     secrets_are_never_typed(&mut browser);
     an_item_that_changed_is_left_alone(&mut browser);
     typing_never_lands_elsewhere(&mut browser);
@@ -984,12 +985,60 @@ fn clicks_are_real(browser: &mut Browser) {
     let first = browser.send(act.clone());
     assert_eq!(browser.ask(act.clone()), failed(PageFailure::NotReady));
     assert_eq!(browser.answer_to(first), PageAnswer::Acted);
-    // Nor is anything clicked in a hidden tab.
-    browser.engine.set_active_tab(None);
-    assert_eq!(browser.ask(act), failed(PageFailure::NotReady));
-    browser.engine.set_active_tab(Some(TAB));
     let text = browser.read(0).text;
     assert!(text.contains("Counted 2"), "{text}");
+}
+
+/// Agents work while the person looks at another tab, and neither gets in the other's way.
+fn a_hidden_tab_is_worked_in(browser: &mut Browser) {
+    const FRONT: TabId = TabId(5);
+    browser.open("tricky.html");
+    let url = format!("{}/keys.html", browser.site);
+    let made = browser.engine.create_webview(FRONT, &url, VIEW);
+    made.expect("a web view");
+    browser.wait_for_load("keys.html");
+
+    assert_eq!(browser.act("Count", PageAction::Click), PageAnswer::Acted);
+    assert_eq!(browser.act("Count", PageAction::Click), PageAnswer::Acted);
+    let text = browser.read(0).text;
+    assert!(text.contains("Counted 2"), "{text}");
+
+    // The person's click in front leaves the agent's action alone.
+    let act = PageRequest::Act {
+        seen: browser.see("Count"),
+        action: PageAction::Click,
+    };
+    let request = browser.send(act.clone());
+    let corner = DevicePoint::new(2.0, 2.0).into();
+    for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+        let event = MouseButtonEvent::new(action, MouseButton::Primary, corner);
+        browser
+            .engine
+            .send_input_event(InputEvent::MouseButton(event));
+    }
+    assert_eq!(browser.answer_to(request), PageAnswer::Acted);
+
+    // Nor does it matter if the person comes to look, or goes away again.
+    let request = browser.send(act.clone());
+    browser.engine.set_active_tab(Some(TAB));
+    assert_eq!(browser.answer_to(request), PageAnswer::Acted);
+    let request = browser.send(act);
+    browser.engine.set_active_tab(None);
+    assert_eq!(browser.answer_to(request), PageAnswer::Acted);
+    let text = browser.read(0).text;
+    assert!(text.contains("Counted 5"), "{text}");
+
+    browser.engine.set_active_tab(Some(FRONT));
+    browser.open("form.html");
+    let typed = browser.act("Name", type_in("Ada Lovelace", true));
+    assert_eq!(typed, PageAnswer::Acted);
+    assert_eq!(browser.value("Name"), "Ada Lovelace");
+    let chosen = browser.act("Country", choose("Japan"));
+    assert_eq!(chosen, PageAnswer::Acted);
+    assert_eq!(browser.value("Country"), "Japan");
+
+    browser.engine.destroy_webview(FRONT);
+    browser.engine.set_active_tab(Some(TAB));
 }
 
 fn keys_are_pressed(browser: &mut Browser) {

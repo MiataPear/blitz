@@ -213,7 +213,9 @@ impl Scene {
             if !agents.contains(&cursor.agent) {
                 agents.push(cursor.agent);
             }
-            if let Some(rect) = self.page_element(tab, &cursor.element)
+            if let Some(rect) = cursor
+                .element()
+                .and_then(|name| self.page_element(tab, name))
                 && [rect.x, rect.y, rect.w, rect.h]
                     .into_iter()
                     .all(f32::is_finite)

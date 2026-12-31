@@ -19,8 +19,8 @@ use blitz_ui::geometry::Rect;
 use blitz_ui::{
     Agent, AgentEvent, AiNotice, AiQuote, AiStatus, Approval, ConnectStatus, CursorStyle,
     DownloadItem, DownloadState, EXPENSES_URL, ExpensesPage, Key, Message, ModelInfo, Modifiers,
-    NEW_TAB_URL, PageDialog, PageDropdown, PageError, PageItem, PopoverKind, Protection, StepState,
-    Target, Ui,
+    NEW_TAB_URL, PageDialog, PageDropdown, PageError, PageItem, PopoverKind, Protection, Roam,
+    StepState, Target, Ui,
 };
 #[cfg(not(feature = "servo-backend"))]
 use femtovg::Canvas;
@@ -170,7 +170,12 @@ impl Capture {
             ui.state.prompt.set(SAMPLE_TASK);
             return;
         }
-        if self.url.is_some() && !matches!(self.scene.as_str(), "agents-three" | "agents-paused") {
+        if self.url.is_some()
+            && !matches!(
+                self.scene.as_str(),
+                "agents-three" | "agents-paused" | "agents-roaming"
+            )
+        {
             return;
         }
         // Far enough back that every transition has already finished.
@@ -181,9 +186,9 @@ impl Capture {
             "typing-address" | "address" => 2,
             "page" | "bookmarked" | "right-page" | "address-in-doubt" | "page-error"
             | "ai-one-tab" | "ai-two-tabs" | "ai-typing" | "ai-reading" | "ai-answer"
-            | "ai-error" | "page-dropdown" | "page-dialog" | "task-start" | "task-cursor"
-            | "task-approval" | "task-approval-long" | "task-answered" | "agents-three"
-            | "agents-paused" => 1,
+            | "ai-markdown" | "ai-error" | "page-dropdown" | "page-dialog" | "task-start"
+            | "task-cursor" | "task-approval" | "task-approval-long" | "task-answered"
+            | "agents-three" | "agents-paused" | "agents-roaming" => 1,
             _ if self.works_on_expenses() => backend.model.tabs.len() - 1,
             _ => 0,
         };
@@ -463,6 +468,22 @@ fn stage_downloads(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant) {
     ui.open_popover(PopoverKind::Downloads, past);
 }
 
+/// A question, and an answer with all kinds of Markdown.
+fn sample_answer() -> Vec<Message> {
+    vec![
+        Message {
+            from_user: true,
+            text: "What does this page say?".to_string(),
+            ..Message::default()
+        },
+        Message {
+            text: SAMPLE_MARKDOWN.to_string(),
+            show_actions: true,
+            ..Message::default()
+        },
+    ]
+}
+
 fn stage_ai(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &str) {
     match scene {
         "ai-disconnected" => {
@@ -525,6 +546,12 @@ fn stage_ai(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &s
                     ..Message::default()
                 },
             ];
+            ui.state.ai_status = AiStatus::Idle;
+        }
+        "ai-markdown" => {
+            ui.set_ai_open(true, past);
+            ui.state.shared_tabs = vec![model.tabs[1].id];
+            ui.state.conversation = sample_answer();
             ui.state.ai_status = AiStatus::Idle;
         }
         "ai-error" => {
@@ -633,6 +660,30 @@ fn stage_chat(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: 
     }
 }
 
+/// Everything an answer can have.
+const SAMPLE_MARKDOWN: &str = "\
+## The shape of letters
+
+The essay argues that **smaller text** needs *wider* proportions, with `font-optical-sizing: auto`.
+
+- **Counters** stay open, so letters are told apart on coarse screens
+  - Most of all in `a`, `e` and `s`
+- **Contrast** between strokes goes down
+
+1. Pick a size
+2. Compare it with [the specimen](https://typejournal.design/specimen)
+
+> At 13 px, generous counters matter more than dramatic stroke contrast.
+
+| Size | Tracking | Use |
+|---|---|---|
+| 13 px | +1% | Labels |
+| 40 px | −2% | Headings of a page |
+
+```css
+p { font-size: 13px; }
+```";
+
 /// Three agents working on the same page with all three cursor styles and the page pill.
 fn stage_agents(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: &str) {
     stage_chat(ui, model, past, scene);
@@ -727,11 +778,40 @@ fn stage_agents(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene
     for event in events {
         ui.agent_event(event, past);
     }
+    if scene == "agents-roaming" {
+        stage_roaming(ui, tab, past);
+    }
     settle(ui, model, size);
     if scene == "agents-paused" {
         ui.activate(Target::PagePause, model, past);
         settle(ui, model, size);
     }
+}
+
+/// Three agents in the middle of what they do.
+fn stage_roaming(ui: &mut Ui, tab: blitz_runtime::blitz_core::TabId, past: Instant) {
+    // One reads, one thinks beside the item it was at, and one has just clicked.
+    let ago = |millis| {
+        let then = Instant::now().checked_sub(Duration::from_millis(millis));
+        then.unwrap_or(past)
+    };
+    let does = |agent, text: &str| AgentEvent::Activity {
+        agent,
+        text: text.to_string(),
+    };
+    let roam = |agent, how| AgentEvent::Roam { agent, tab, how };
+    ui.agent_event(does(0, "Reading The shape of letters"), past);
+    ui.agent_event(roam(0, Roam::Reading), ago(1_900));
+    ui.agent_event(does(1, "Thinking"), past);
+    ui.agent_event(roam(1, Roam::Thinking), ago(1_700));
+    ui.agent_event(does(2, "Clicking “Specimen”"), past);
+    let click = AgentEvent::Point {
+        agent: 2,
+        tab,
+        element: "1:3".to_string(),
+        click: true,
+    };
+    ui.agent_event(click, ago(700));
 }
 
 /// Bolt with a connected model that can use pages, and a task it was handed in the chat.

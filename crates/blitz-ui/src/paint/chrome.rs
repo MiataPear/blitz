@@ -8,6 +8,7 @@ use crate::geometry::{Corner, Rect, angled_tab_path};
 use crate::icons::Icon;
 use crate::model::{NEW_TAB_URL, WindowControlsStyle, display_url, shown_address};
 use crate::paint::Painter;
+use crate::paint::cursors::cursor_path;
 use crate::paint::list::Ink;
 use crate::scene::{BAR_ADDRESS, BAR_LABEL, TabItem, Target};
 use crate::theme::{self, bar, with_alpha};
@@ -182,7 +183,15 @@ impl Painter<'_> {
 
         // Shared with Bolt's white sparkle badge.
         let badge = icon_rect.child(bar(8.0), bar(7.0), bar(14.0), bar(14.0));
-        if tab.shared_with_ai {
+        let mut cursors = self.ui.state.cursors.iter();
+        let is_worked_in = cursors.any(|cursor| cursor.tab == tab.id && !cursor.is_leaving());
+        if is_worked_in && !tab.selected {
+            // An agent works there, unseen. On screen its cursor says so.
+            let at = |scale| cursor_path(badge.x + bar(3.0), badge.y + bar(1.0), scale);
+            let line = Ink::line(theme::SURFACE_TABS, bar(4.0)).round_corners();
+            self.list.path(at(bar(0.8)), line);
+            self.list.path(at(bar(0.8)), Ink::Fill(theme::TEXT_PRIMARY));
+        } else if tab.shared_with_ai {
             let icon = if tab.selected {
                 Icon::SharedBadgeSelected
             } else {

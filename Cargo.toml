@@ -13,6 +13,7 @@ members = [
     "crates/blitz-voice",
     "crates/blitz-agent",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -74,6 +75,8 @@ dpi = "0.1"
 euclid = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 servo = { version = "0.9.0", default-features = false, features = ["aws-lc-rs", "baked-in-resources", "harfrust", "js_jit", "multiprocess"] }
+# Switches of Servo's style system that Servo has no preference for. Goes with the version of Servo.
+stylo_static_prefs = "0.25.0"
 url = "2.5"
 
 # Internal Workspace Crates
@@ -87,6 +90,11 @@ blitz-engine = { path = "crates/blitz-engine" }
 blitz-runtime = { path = "crates/blitz-runtime" }
 blitz-ui = { path = "crates/blitz-ui" }
 blitz-voice = { path = "crates/blitz-voice" }
+
+# Servo's own, each with a small addition. See `vendor/README.md`.
+[patch.crates-io]
+servo-paint = { path = "vendor/servo-paint" }
+servo-layout = { path = "vendor/servo-layout" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"

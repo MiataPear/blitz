@@ -109,8 +109,6 @@ pub enum Input {
         tabs: Vec<TabInfo>,
         active: Option<TabId>,
     },
-    /// The person is typing somewhere in Blitz, or has stopped.
-    Typing(bool),
     /// The person is about to click or type on the page in a tab, or to take it elsewhere.
     PersonActed(TabId),
     /// A stopped task was still guarding `tab` and refused a load belonging to this task.
@@ -171,17 +169,33 @@ pub enum Output {
     Done {
         result: String,
         record: String,
+        /// The name of each agent and what it says it found or did, as Markdown for the person.
+        reports: Vec<(String, String)>,
     },
 }
 
 /// Something to do with tabs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Browse {
-    Open { tab: TabId, url: String },
-    Travel { tab: TabId, how: Travel },
+    Open {
+        tab: TabId,
+        url: String,
+    },
+    Travel {
+        tab: TabId,
+        how: Travel,
+    },
+    /// Behind the tab that shows. Agents never change that one.
     NewTab(String),
-    Switch(TabId),
     Close(TabId),
+}
+
+/// What an agent does with a page when it isn't at an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Roam {
+    Thinking,
+    Reading,
+    Scrolling { down: bool },
 }
 
 /// Something for the person to see. All of it is plain text.
@@ -194,6 +208,16 @@ pub enum Shown {
     Activity {
         agent: usize,
         text: String,
+    },
+    /// An agent's cursor moves over a page without going to an item.
+    Roam {
+        agent: usize,
+        tab: TabId,
+        how: Roam,
+    },
+    /// An agent has ended, and its cursor goes.
+    Left {
+        agent: usize,
     },
     /// An agent's cursor goes to an item.
     Point {
@@ -404,18 +428,6 @@ pub struct Task {
     /// A tab was closed, and `Input::Tabs` hasn't told of it yet. Nothing else is done to tabs until
     /// then, or that news would be taken for the outcome of the next change.
     pub(crate) is_closing: bool,
-    /// Set while waiting for `Input::Tabs` to confirm `Browse::Switch`.
-    pub(crate) switching_to: Option<TabId>,
-    /// Whether the person is currently typing somewhere in Blitz.
-    pub(crate) is_typing: bool,
-    /// The tab that should be active unless the person moved away themselves.
-    pub(crate) expected_active: Option<TabId>,
-    /// Whether the person switched to another tab themselves.
-    pub(crate) user_moved_away: bool,
-    /// The tab they left is closed, so going to any that agents work in is returning.
-    any_tab_returns: bool,
-    /// An agent opened or switched to the tab that shows, so agents may also bring back another.
-    pub(crate) agents_moved: bool,
     pub(crate) is_paused: bool,
     /// No agent does anything any more. What is left is to turn the guards off.
     is_over: bool,
@@ -483,12 +495,6 @@ impl Task {
             used: HashSet::new(),
             opening_tab: None,
             is_closing: false,
-            switching_to: None,
-            is_typing: false,
-            expected_active: active,
-            user_moved_away: false,
-            any_tab_returns: false,
-            agents_moved: false,
             is_paused: false,
             is_over: false,
             is_done: false,
@@ -503,6 +509,7 @@ impl Task {
                          the tab to work in, and to say when they have. Then start the task again."
                         .to_string(),
                 record: String::new(),
+                reports: Vec::new(),
             });
             let out = std::mem::take(&mut task.out);
             return (task, out);
@@ -568,7 +575,6 @@ impl Task {
             Input::ReplyFailed { agent, why, again } => self.reply_failed(agent, &why, again, now),
             Input::Page(news) => self.on_page(news, now),
             Input::Tabs { tabs, active } => self.on_tabs(tabs, active, now),
-            Input::Typing(typing) => self.is_typing = typing,
             Input::Tick => {}
             Input::PersonActed(tab) => self.person_acted(tab, now),
             Input::LoadRefused { tab, what } => self.on_load_refused(tab, &what),
@@ -674,7 +680,12 @@ impl Task {
         if self.is_over && !self.is_done && self.guards.is_empty() {
             self.is_done = true;
             let (result, record) = self.report();
-            self.out.push(Output::Done { result, record });
+            let reports = self.reports();
+            self.out.push(Output::Done {
+                result,
+                record,
+                reports,
+            });
         }
     }
 
@@ -688,26 +699,10 @@ impl Task {
         self.info(tab).is_some_and(|tab| tab.shared)
     }
 
-    /// If `tab` is shared and not currently showing, returns a safe display title for it.
-    pub(crate) fn hidden_title(&self, tab: TabId) -> Option<String> {
-        if self.active == Some(tab) {
-            return None;
-        }
-        let info = self.info(tab).filter(|one| one.shared)?;
-        let title = shown(&info.title, 60);
-        Some(if title.is_empty() {
-            "the tab".to_string()
-        } else {
-            title
-        })
-    }
-
     /// Whether an act may reach the page in a tab now.
     pub(crate) fn can_act(&self, tab: TabId) -> bool {
-        self.active == Some(tab)
-            && self
-                .info(tab)
-                .is_some_and(|tab| tab.shared && tab.address == AddressState::Confirmed)
+        self.info(tab)
+            .is_some_and(|tab| tab.shared && tab.address == AddressState::Confirmed)
     }
 
     /// The site of the page in a tab, if it is certain and agents can go there at all.
@@ -726,10 +721,9 @@ impl Task {
     fn on_tabs(&mut self, tabs: Vec<TabInfo>, active: Option<TabId>, now: Instant) {
         let before = std::mem::replace(&mut self.tabs, tabs);
         self.is_closing = false;
-        let has_gone = std::mem::replace(&mut self.active, active) != active;
+        self.active = active;
         if self.is_over {
             self.opening_tab = None;
-            self.switching_to = None;
         } else if let Some((agent, before_ids)) = self.opening_tab.take() {
             let new_tab = self
                 .tabs
@@ -742,33 +736,10 @@ impl Task {
                 if let Some(a) = self.agents.get_mut(agent) {
                     a.tab = new_id;
                 }
-                self.expected_active = active;
-                self.user_moved_away = false;
-                self.agents_moved = true;
                 self.finish_opening_tab(new_id, now);
             } else {
                 self.fail_opening_tab();
             }
-        } else if let Some(target) = self.switching_to.take() {
-            if active == Some(target) {
-                self.expected_active = Some(target);
-                self.user_moved_away = false;
-                self.agents_moved = true;
-            }
-            // If the switch didn't take effect (e.g. target was unshared/closed), don't treat
-            // staying on the old tab as the user moving away.
-        } else if active != self.expected_active {
-            let expected_still_open = self
-                .expected_active
-                .is_some_and(|exp| self.tabs.iter().any(|one| one.id == exp));
-            if expected_still_open {
-                self.any_tab_returns &= self.user_moved_away;
-                self.user_moved_away = true;
-            } else if !self.user_moved_away {
-                self.expected_active = active;
-            }
-        } else if self.user_moved_away {
-            self.user_moved_away = false;
         }
         for old in &before {
             let new = self.info(old.id);
@@ -814,40 +785,6 @@ impl Task {
                 agent.tab = next;
                 agent.talk.note(&Text::ours(text), None);
             }
-        }
-        self.keep_the_persons_choice(has_gone);
-    }
-
-    /// The tab that a person left can be closed while they are elsewhere. That is no leave to take
-    /// them away: they return by going to a tab that agents work in. `has_gone` is whether another
-    /// tab shows than before.
-    fn keep_the_persons_choice(&mut self, has_gone: bool) {
-        if !self.user_moved_away || self.is_over {
-            return;
-        }
-        let is_open = self
-            .expected_active
-            .is_some_and(|tab| self.info(tab).is_some());
-        if is_open && !self.any_tab_returns {
-            return;
-        }
-        let mut theirs = self
-            .agents
-            .iter()
-            .filter(|agent| !matches!(agent.state, State::Ended))
-            .map(|agent| agent.tab)
-            .filter(|tab| self.is_shared(*tab));
-        let next = theirs.clone().next();
-        let is_there = theirs.any(|tab| Some(tab) == self.active);
-        // Agents that came to the person's tab afterwards don't count, or they could go on and take
-        // the person along. If they are there from the start, nothing else could be waited for.
-        if is_there && (has_gone || !is_open) {
-            self.expected_active = self.active;
-            self.user_moved_away = false;
-            self.agents_moved = false;
-        } else if !is_open {
-            self.expected_active = next;
-            self.any_tab_returns = true;
         }
     }
 
@@ -1109,10 +1046,6 @@ impl Task {
     }
 
     fn resume(&mut self) {
-        // If the person chose the tab that shows, it stays.
-        self.agents_moved &= !self.user_moved_away;
-        self.user_moved_away = false;
-        self.expected_active = self.active;
         if !self.is_paused || self.is_over {
             return;
         }
@@ -1139,7 +1072,6 @@ impl Task {
         }
         self.is_over = true;
         self.opening_tab = None;
-        self.switching_to = None;
         self.refuse_all(now, |_| true);
         self.turn = None;
         self.queue.clear();
@@ -1168,7 +1100,10 @@ impl Task {
             })
             .collect();
         for agent in &self.agents {
-            record.push(format!("{}: {}", called_first(&agent.name), agent.result.0));
+            // Lines of its own if there are several, or a list would start in the middle of one.
+            let result = &agent.result.0;
+            let gap = if result.contains('\n') { "\n" } else { " " };
+            record.push(format!("{}:{gap}{result}", called_first(&agent.name)));
         }
         let is_done = self.agents.iter().all(|agent| agent.result.1);
         let state = if is_done {
@@ -1182,6 +1117,14 @@ impl Task {
              it.\n{record}"
         );
         (result, record)
+    }
+
+    /// What each agent says it found or did, under its name.
+    fn reports(&self) -> Vec<(String, String)> {
+        let agents = self.agents.iter();
+        agents
+            .map(|agent| (shown(&agent.name, MAX_WHY), agent.result.0.clone()))
+            .collect()
     }
 
     /// Answer what still comes from pages after the end.
@@ -1227,10 +1170,7 @@ pub(crate) fn out_of_reach(tab: TabId) -> Text {
 /// Why a page couldn't do something, for the model. Also whether that leaves open if it happened.
 pub(crate) fn failure(why: &PageFailure) -> (Text, bool) {
     let (text, is_open) = match why {
-        PageFailure::Asleep => (
-            "The tab is asleep until the user looks at it. Tell them if you need it.",
-            false,
-        ),
+        PageFailure::Asleep => ("The tab was asleep, and loads now. Try again.", false),
         PageFailure::NotReady => ("The page wasn't ready.", true),
         PageFailure::Gone => (
             "There is no such item on the page any more. Read the page again for its numbers.",

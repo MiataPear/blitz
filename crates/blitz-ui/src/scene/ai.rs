@@ -13,6 +13,7 @@ use super::{
 use crate::agent::{Task, TaskStatus};
 use crate::geometry::Rect;
 use crate::model::{NEW_TAB_URL, UiModel, host, site_icon, tab_title};
+use crate::rich::Rich;
 use crate::state::{AiNotice, AiStatus, UiState};
 use crate::text::{TextEngine, TextStyle, Wrapped};
 use crate::theme;
@@ -83,6 +84,14 @@ impl TextBlock {
     }
 }
 
+/// Something Bolt wrote, at a fixed position.
+#[derive(Debug, Clone, Default)]
+pub struct RichBlock {
+    pub x: f32,
+    pub top: f32,
+    pub text: Rc<Rich>,
+}
+
 /// A text button in the panel header.
 #[derive(Debug, Clone)]
 pub struct HeaderButton {
@@ -109,7 +118,10 @@ pub struct AiMessageLayout {
     pub bottom: f32,
     /// The person wrote it, so it is in a bubble at the right.
     pub from_user: bool,
+    /// What the person wrote, as they wrote it.
     pub text: TextBlock,
+    /// What Bolt wrote.
+    pub answer: RichBlock,
     /// Names of files sent with it.
     pub files: Option<String>,
     pub quote: Option<AiQuoteView>,
@@ -136,7 +148,7 @@ pub struct TaskView {
     pub card: Rect,
     pub steps: Vec<Rect>,
     pub files: Vec<Rect>,
-    pub result: Option<TextBlock>,
+    pub result: Option<RichBlock>,
 }
 
 /// The question that waits for a click, pinned above the chat bar.
@@ -690,8 +702,13 @@ impl AiPanel {
                 y += 24.0;
             }
         } else {
-            layout.text = block(text, &message.text, MESSAGE_TEXT, (area.x, y, area.w));
-            y += layout.text.rows() as f32 * READING_LINE + 16.0;
+            layout.answer = RichBlock {
+                x: area.x,
+                top: y,
+                text: text.rich(&message.text, area.w),
+            };
+            // Where the words will be, there is room for a line already.
+            y += layout.answer.text.height.max(READING_LINE) + 16.0;
 
             if let Some(quote) = &message.quote {
                 let at = (area.x + 16.0, y + 14.0, area.w - 32.0);
@@ -760,9 +777,14 @@ impl AiPanel {
         }
         if let Some(result) = &task.result {
             y += 4.0;
-            let result = block(text, result, MESSAGE_TEXT, (area.x, y, area.w));
-            y += result.rows() as f32 * READING_LINE;
-            view.result = Some(result);
+            let result = text.rich(result, area.w);
+            let height = result.height;
+            view.result = Some(RichBlock {
+                x: area.x,
+                top: y,
+                text: result,
+            });
+            y += height;
         }
         self.tasks.push(view);
         y + 16.0

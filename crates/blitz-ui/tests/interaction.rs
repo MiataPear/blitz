@@ -12,7 +12,7 @@ use blitz_ui::{
     Agent, AgentCommand, AgentEvent, AiNotice, AiQuote, AiStatus, Approval, Artwork, ChatCommand,
     ChatEvent, ConnectRequest, ConnectStatus, ContextMenu, CursorStyle, EXPENSES_URL, ExpensesPage,
     Key, MIN_WINDOW, Message, ModelInfo, Modifiers, NEW_TAB_URL, PageCommand, PageDialog,
-    PageDropdown, PageItem, PopoverKind, StepState, Target, Task, TaskFile, TaskStatus, Ui,
+    PageDropdown, PageItem, PopoverKind, Roam, StepState, Target, Task, TaskFile, TaskStatus, Ui,
     UiCommand, UiModel, VoiceCommand, WindowCommand, access_tree, default_shortcuts,
     target_for_node,
 };
@@ -1227,14 +1227,15 @@ fn cursors_travel_pause_and_leave_with_their_task() {
     app.ui.state.motion_paused = true;
 
     paint_at(&mut app, 200);
-    let to = (100.0, 100.0);
+    let to = Some((100.0, 100.0));
+    let size = (900.0, 700.0);
     app.click(Target::AiPause);
     paint_at(&mut app, 0);
-    let held = app.ui.cursors()[0].position(to, false, app.now);
+    let held = app.ui.cursors()[0].position(to, size, false, app.now);
     paint_at(&mut app, 5000);
     let cursor = &app.ui.cursors()[0];
     assert!(cursor.is_held() && !cursor.arrived(app.now));
-    assert_eq!(cursor.position(to, false, app.now), held);
+    assert_eq!(cursor.position(to, size, false, app.now), held);
 
     app.click(Target::AiPause);
     paint_at(&mut app, 0);
@@ -1259,6 +1260,35 @@ fn cursors_only_go_where_bolt_may() {
     paint_at(&mut app, 0);
     paint_at(&mut app, 500);
     assert!(app.ui.cursors().is_empty(), "no longer shared");
+}
+
+#[test]
+fn a_moving_cursor_changes_the_picture_and_one_that_rests_does_not() {
+    let mut app = real_task();
+    app.ui.state.motion_paused = true;
+    app.event(approval()); // The butterfly holds still too.
+    app.item(1, "9:4", Rect::new(100.0, 50.0, 80.0, 30.0));
+    app.ui.focus_on(Target::Send, false, &app.model, app.now);
+    let mut canvas = Canvas::new_with_text_context(Void, app.ui.text_context()).expect("canvas");
+    let mut artwork = Artwork::default();
+    canvas.set_size(1440, 900, 1.0);
+    let mut paint = |app: &mut Harness, millis| {
+        app.now += Duration::from_millis(millis);
+        let ui = &mut app.ui;
+        let changed = ui.paint(&mut canvas, &mut artwork, &app.model, 1.0, app.now);
+        canvas.flush_to_output(());
+        changed
+    };
+    app.ui.window_focus(false, app.now); // No caret that blinks.
+    for _ in 0..5 {
+        paint(&mut app, 200);
+    }
+    assert!(!paint(&mut app, 20), "nothing else moves");
+    app.event(point(0, 1, "9:4"));
+    paint(&mut app, 200); // It has faded in.
+    assert!(paint(&mut app, 20) && paint(&mut app, 20), "on its way");
+    paint(&mut app, 2_000);
+    assert!(!paint(&mut app, 20), "it rests");
 }
 
 #[test]
@@ -3083,7 +3113,8 @@ fn a_cursor_follows_its_item_on_a_real_page() {
     let first = Rect::new(page.x + 100.0, page.y + 50.0, 80.0, 30.0);
     assert_eq!(place(&app), Some(first));
     assert!(paint_at(&mut app, 10).is_some(), "travelling");
-    let start = app.ui.cursors()[0].position((0.0, 0.0), false, app.now);
+    let start = app.ui.cursors()[0].position(Some((0.0, 0.0)), (900.0, 700.0), false, app.now);
+    let start = start.expect("somewhere");
     assert!(start.0 > 500.0, "from Bolt’s side: {start:?}");
 
     app.item(1, "9:4", Rect::new(100.0, 250.0, 80.0, 30.0));
@@ -3106,7 +3137,8 @@ fn a_cursor_sets_off_although_its_item_is_not_laid_out_yet() {
     }];
     app.event(point(0, 1, "9:4"));
     assert!(!app.ui.cursors()[0].arrived(app.now));
-    let at = app.ui.cursors()[0].position((0.0, 0.0), false, app.now);
+    let at = app.ui.cursors()[0].position(Some((0.0, 0.0)), (900.0, 700.0), false, app.now);
+    let at = at.expect("somewhere");
     assert!(at.0 > 500.0, "{at:?}");
 }
 
@@ -4409,6 +4441,51 @@ fn three_agents_have_three_cursors() {
 
     // Painting all three cursors (Solid, Outlined, Half) + pill works cleanly.
     paint_at(&mut app, 1000);
+}
+
+#[test]
+fn cursors_are_there_as_soon_as_agents_work() {
+    let mut app = three_agent_task(&["https://a.example", "https://b.example"]);
+    let roam = |agent, tab, how| AgentEvent::Roam {
+        agent,
+        tab: TabId(tab),
+        how,
+    };
+    app.event(roam(0, 1, Roam::Thinking));
+    app.event(roam(1, 2, Roam::Reading));
+    app.event(roam(2, 9, Roam::Reading));
+    let tabs: Vec<TabId> = app.ui.cursors().iter().map(|one| one.tab).collect();
+    assert_eq!(tabs, [TabId(1), TabId(2)], "only in tabs that Bolt may use");
+    assert_eq!(app.ui.scene().page_pill.as_ref().expect("pill").count, 1);
+    assert!(paint_at(&mut app, 100).is_some());
+
+    // Reading goes on while the model takes it in, and then the cursor sets off from where it is.
+    app.event(roam(0, 1, Roam::Reading));
+    app.event(roam(0, 1, Roam::Thinking));
+    let first = |app: &Harness| {
+        let mut cursors = app.ui.cursors().iter();
+        cursors.find(|one| one.agent == 0).expect("it").clone()
+    };
+    assert_eq!(first(&app).roams(), Some(Roam::Reading));
+    paint_at(&mut app, 400);
+    let size = (app.ui.scene().page.w, app.ui.scene().page.h);
+    let before = first(&app).position(None, size, false, app.now);
+    app.item(1, "9:4", Rect::new(100.0, 50.0, 80.0, 30.0));
+    app.event(point(0, 1, "9:4"));
+    let goal = Some((140.0, 65.0));
+    assert_eq!(first(&app).position(goal, size, false, app.now), before);
+    paint_at(&mut app, 1_200);
+    // It doesn't vanish when a new page takes the item away.
+    app.model.page_items.clear();
+    app.layout();
+    paint_at(&mut app, 10);
+    assert_eq!(first(&app).position(None, size, false, app.now), goal);
+
+    // An agent that is done takes its cursor along. The others stay.
+    app.event(AgentEvent::Left { agent: 0 });
+    paint_at(&mut app, 500);
+    let left: Vec<usize> = app.ui.cursors().iter().map(|one| one.agent).collect();
+    assert_eq!(left, [1]);
 }
 
 #[test]

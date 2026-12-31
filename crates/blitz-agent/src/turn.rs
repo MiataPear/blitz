@@ -15,11 +15,11 @@ use blitz_core::page::{
 };
 
 use crate::card::{self, Words};
-use crate::rules::{Reason, Verdict, on_address, on_item_on_page, shown};
+use crate::rules::{Reason, Verdict, on_address, on_item_on_page};
 use crate::talk::{Text, changed};
 use crate::task::{
-    ActQuestion, Browse, MAX_GUARDS, Output, PAGE_PATIENCE, QUIET, Question, Shown, Task, Went,
-    failure, new_request, out_of_reach, settles,
+    ActQuestion, Browse, MAX_GUARDS, Output, PAGE_PATIENCE, QUIET, Question, Roam, Shown, Task,
+    Went, failure, new_request, out_of_reach, settles,
 };
 use crate::tools::{Tool, Travel};
 
@@ -174,8 +174,6 @@ pub(crate) struct Turn {
     pub covers_until: Option<Instant>,
     /// The person paused after its act, so nothing more is done.
     pub is_stopped: bool,
-    /// Its tab was asked for once already.
-    has_switched: bool,
     kind: Kind,
     /// The deed at hand.
     at: usize,
@@ -216,7 +214,6 @@ impl Turn {
             act_by: None,
             covers_until: None,
             is_stopped: false,
-            has_switched: false,
             kind,
             at: 0,
             is_judged: false,
@@ -378,7 +375,7 @@ impl Task {
             self.turn = self.queue.pop_front();
             return self.turn.is_some();
         };
-        let (tab, agent) = (turn.tab, turn.agent);
+        let tab = turn.tab;
         let is_start = matches!(turn.phase, Phase::Start);
         let is_tab_tool = matches!(
             turn.kind,
@@ -386,17 +383,6 @@ impl Task {
         );
         if is_start && is_tab_tool {
             return self.move_tab_turn(now);
-        }
-        let has_switched = turn.has_switched;
-        if is_start && let Some(title) = self.hidden_title(tab) {
-            if self.user_moved_away || !self.agents_moved {
-                let what = format!("Waiting for you to return to {title}");
-                return self.wait_for_person(agent, &what);
-            }
-            if !has_switched {
-                return self.bring_tab_back(agent, tab, now);
-            }
-            // It didn't come, so the time of the act runs out.
         }
         let can_act = self.can_act(tab);
         let Some(turn) = &mut self.turn else {
@@ -409,7 +395,7 @@ impl Task {
                 let text = if can_act {
                     "Not done: for 15 seconds the page kept asking for other things."
                 } else {
-                    "Not done: for 15 seconds the tab wasn't showing, or its page wasn't in place."
+                    "Not done: for 15 seconds the page of the tab wasn't in place."
                 };
                 self.fail(&Text::ours(text));
                 true
@@ -460,73 +446,6 @@ impl Task {
         }
     }
 
-    /// Show the tab of the turn again, after agents have worked in another.
-    fn bring_tab_back(&mut self, agent: usize, tab: TabId, now: Instant) -> bool {
-        let Some(turn) = &mut self.turn else {
-            return false;
-        };
-        if self.is_typing {
-            turn.act_by = None;
-            return self.wait_for_person(agent, "Waiting for you to finish typing");
-        }
-        turn.has_switched = true;
-        turn.act_by = Some(now + PAGE_PATIENCE);
-        self.switching_to = Some(tab);
-        self.show_activity(agent, "Switching tab");
-        self.out.push(Output::Browse(Browse::Switch(tab)));
-        true
-    }
-
-    /// Say what the turn waits for, unless another can go first. Gives whether one can.
-    fn wait_for_person(&mut self, agent: usize, what: &str) -> bool {
-        // Neither the time that people take is the turn's, nor that of another that goes first.
-        if let Some(turn) = &mut self.turn {
-            turn.act_by = None;
-        }
-        self.show_activity(agent, what);
-        self.let_showing_tab_go_first()
-    }
-
-    /// Whether a turn that waits in the queue would only wait for the person too.
-    fn would_wait(&self, turn: &Turn) -> bool {
-        let is_free = !self.is_typing && !self.user_moved_away;
-        match turn.kind {
-            Kind::OpenTab(_) => !is_free,
-            Kind::SwitchTab(target) => !is_free && self.active != Some(target),
-            Kind::CloseTab(target) => self.is_typing && self.active == Some(target),
-            _ => false,
-        }
-    }
-
-    /// Put a turn that waits for the person behind one that can go on without them, if nothing of
-    /// it is done.
-    fn let_showing_tab_go_first(&mut self) -> bool {
-        let is_new = self
-            .turn
-            .as_ref()
-            .is_some_and(|turn| turn.done == 0 && turn.deed().is_none_or(|deed| deed.ok.is_none()));
-        if !is_new || self.is_paused {
-            return false;
-        }
-        let active = self.active;
-        let Some(next) = self.queue.iter().position(|turn| {
-            let needs_no_tab = match turn.kind {
-                Kind::SwitchTab(target) => active == Some(target),
-                Kind::CloseTab(_) => true,
-                _ => false,
-            };
-            (needs_no_tab || Some(turn.tab) == active) && !self.would_wait(turn)
-        }) else {
-            return false;
-        };
-        let next = self.queue.remove(next);
-        let waiting = std::mem::replace(&mut self.turn, next);
-        if let Some(waiting) = waiting {
-            self.queue.push_front(waiting);
-        }
-        true
-    }
-
     fn move_tab_turn(&mut self, now: Instant) -> bool {
         enum TabOp {
             Open(String),
@@ -544,28 +463,10 @@ impl Task {
             _ => return false,
         };
         match op {
-            TabOp::Close(target) => self.close_tab(agent, target, now),
+            TabOp::Close(target) => self.close_tab(target, now),
             TabOp::Switch(target) => self.switch_tab_turn(agent, target, now),
             TabOp::Open(url) => self.open_tab_turn(agent, url, now),
         }
-    }
-
-    /// What a tool that changes the tab that shows has to wait for.
-    fn before_changing_tab(&self) -> Option<String> {
-        if self.is_typing {
-            return Some("Waiting for you to finish typing".to_string());
-        }
-        if !self.user_moved_away {
-            return None;
-        }
-        // The tab of the agent can be another, or even the one that shows.
-        let title = self
-            .expected_active
-            .and_then(|tab| self.info(tab))
-            .map(|tab| shown(&tab.title, 60))
-            .filter(|title| !title.is_empty());
-        let title = title.as_deref().unwrap_or("the tab you left");
-        Some(format!("Waiting for you to return to {title}"))
     }
 
     fn switch_tab_turn(&mut self, agent: usize, target: TabId, now: Instant) -> bool {
@@ -573,35 +474,27 @@ impl Task {
             self.fail(&out_of_reach(target));
             return true;
         }
-        if self.active == Some(target) {
-            // Do not clear `user_moved_away` here: only the user returning to `expected_active`
-            // or pressing Resume clears it.
-            if let Some(a) = self.agents.get_mut(agent) {
-                a.tab = target;
-            }
-            if let Some(turn) = self.turn.take() {
-                let text = Text::ours(format!("You are now working in tab {}.", target.0));
-                self.answer(turn.agent, Went::Acted, &text, None);
-            }
+        let Some(one) = self.agents.get_mut(agent) else {
+            return false;
+        };
+        let was_there = std::mem::replace(&mut one.tab, target) == target;
+        let Some(turn) = &mut self.turn else {
+            return false;
+        };
+        if was_there {
+            let text = Text::ours(format!("You are working in tab {} already.", target.0));
+            self.turn = None;
+            self.answer(agent, Went::Acted, &text, None);
             return true;
         }
-        if let Some(what) = self.before_changing_tab() {
-            return self.wait_for_person(agent, &what);
-        }
-        self.switching_to = Some(target);
-        if let Some(a) = self.agents.get_mut(agent) {
-            a.tab = target;
-        }
-        if let Some(turn) = &mut self.turn {
-            turn.tab = target;
-            turn.tell_first(&Text::ours(format!(
-                "Switched to tab {}. Read it before acting.",
-                target.0
-            )));
-            turn.settle(now);
-        }
-        self.show_activity(agent, "Switching tab");
-        self.out.push(Output::Browse(Browse::Switch(target)));
+        // It can be asleep, and wakes now that an agent works in it. The person's tab stays.
+        turn.tab = target;
+        turn.tell_first(&Text::ours(format!(
+            "You are now working in tab {}. Read it before acting.",
+            target.0
+        )));
+        turn.settle(now);
+        self.show_activity(agent, "Going to another tab");
         true
     }
 
@@ -623,9 +516,6 @@ impl Task {
             ));
             return true;
         }
-        if let Some(what) = self.before_changing_tab() {
-            return self.wait_for_person(agent, &what);
-        }
         let before_ids = self.tabs.iter().map(|t| t.id).collect();
         self.opening_tab = Some((agent, before_ids));
         if let Some(turn) = &mut self.turn {
@@ -637,7 +527,7 @@ impl Task {
         true
     }
 
-    fn close_tab(&mut self, agent: usize, target: TabId, now: Instant) -> bool {
+    fn close_tab(&mut self, target: TabId, now: Instant) -> bool {
         if !self.owned_tabs.contains(&target) {
             let text = format!(
                 "You can't close tab {}: you can only close tabs that you opened. The user's own \
@@ -651,8 +541,10 @@ impl Task {
             self.fail(&Text::ours(format!("Tab {} is already closed.", target.0)));
             return true;
         }
-        if self.active == Some(target) && self.is_typing {
-            return self.wait_for_person(agent, "Waiting for you to finish typing");
+        if self.active == Some(target) {
+            let text = "Not done: the user is looking at that tab, so it stays open.";
+            self.fail(&Text::ours(text));
+            return true;
         }
         self.refuse_about(target, now);
         self.owned_tabs.remove(&target);
@@ -725,8 +617,10 @@ impl Task {
                 self.out.push(Output::Page { tab, request, what });
             }
             Kind::Scroll(down) => {
-                let what = PageRequest::ScrollPage { down: *down };
+                let down = *down;
+                let what = PageRequest::ScrollPage { down };
                 self.show_activity(agent, "Scrolling");
+                self.roam(agent, tab, Roam::Scrolling { down: down > 0.0 });
                 self.send_act(what, now);
             }
             Kind::Open(url) => match on_address(url, &self.known) {

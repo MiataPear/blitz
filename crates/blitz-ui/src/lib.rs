@@ -24,6 +24,7 @@ pub mod icons;
 pub mod model;
 pub mod motion;
 pub mod paint;
+pub mod rich;
 pub mod scene;
 pub mod state;
 pub mod text;
@@ -37,7 +38,7 @@ pub use agent::{
 };
 pub use blitz_runtime::blitz_config::{SearchEngine, Shortcut};
 pub use chat::{ChatCommand, ChatEvent, ConnectForm, ConnectRequest, ConnectStatus, ModelInfo};
-pub use cursor::{PageCursor, TRAVEL};
+pub use cursor::{PageCursor, Roam, TRAVEL};
 pub use expenses::{EXPENSES_URL, ExpensesPage};
 pub use model::{
     DownloadItem, DownloadState, NEW_TAB_URL, PageDialog, PageDropdown, PageError, PageItem,

@@ -35,6 +35,7 @@ Blitz is a native desktop web browser written in Rust focused on minimal RAM/CPU
 
 ## Profiling & Testing
 
+- **Altered engine parts:** `vendor/` has copies of two Servo crates with small changes. `vendor/README.md` says which, why, and what to do with a new Servo version.
 - **Local quality gate:** `./scripts/check.sh` runs `rustfmt`, `clippy --all-features -- -D warnings`, workspace unit + UI interaction tests, the Servo tests on real pages (on Windows on a hidden desktop), and `blitz-backend --smoke`.
 - **DHAT heap profiling:**
   ```bash

@@ -230,6 +230,8 @@ mod live {
         blocker: RefCell<Rc<ContentBlocker>>,
         events: RefCell<Vec<EngineEvent>>,
         active_cursor: Cell<PageCursor>,
+        /// The tab that shows.
+        showing: Cell<Option<TabId>>,
         animating_views: RefCell<HashMap<WebViewId, bool>>,
         /// Opened by pages, and not in a tab yet. Dropping one closes it.
         unadopted: RefCell<VecDeque<WebView>>,
@@ -273,6 +275,7 @@ mod live {
                 blocker: RefCell::new(Rc::default()),
                 events: RefCell::new(Vec::new()),
                 active_cursor: Cell::new(PageCursor::Default),
+                showing: Cell::new(None),
                 animating_views: RefCell::new(HashMap::new()),
                 unadopted: RefCell::new(VecDeque::new()),
                 waiting: RefCell::new(Vec::new()),
@@ -784,8 +787,11 @@ mod live {
 
         fn notify_cursor_changed(&self, webview: WebView, cursor: Cursor) {
             let mapped = map_cursor(cursor);
-            self.shared.active_cursor.set(mapped);
             if let Some(tab_id) = self.shared.tab_for(&webview) {
+                // An agent's mouse in a hidden tab doesn't change the person's.
+                if self.shared.showing.get() == Some(tab_id) {
+                    self.shared.active_cursor.set(mapped);
+                }
                 self.shared.push(EngineEvent::CursorChanged {
                     tab_id,
                     cursor: mapped,
@@ -883,6 +889,8 @@ mod live {
 
             let opts = build_low_ram_opts();
             let preferences = build_low_ram_preferences(&config);
+            // Pages with `mask-image` only get icons with `vendor/servo-layout`, which draws them.
+            stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
             let servo = ServoBuilder::default()
                 .opts(opts)
                 .preferences(preferences)
@@ -1412,8 +1420,7 @@ mod live {
                 if let Err(why) = check_action(seen, action) {
                     return fail(why);
                 }
-                // A hidden page would keep the input until it is shown again.
-                if self.act.is_some() || self.active_tab != Some(tab) {
+                if self.act.is_some() {
                     return fail(PageFailure::NotReady);
                 }
             }
@@ -1628,6 +1635,7 @@ mod live {
         }
 
         fn sync_visibility(&self) {
+            self.shared.showing.set(self.active_tab);
             for (&id, webview) in &self.views {
                 if Some(id) == self.active_tab {
                     webview.show();
@@ -1677,12 +1685,6 @@ mod live {
                 if !self.shared.is_waiting(act.request) {
                     self.let_go();
                     return;
-                }
-                if self.active_tab != Some(act.tab) {
-                    let request = act.request;
-                    self.shared
-                        .give_up(&PageFailure::NotReady, |one| one.request == request);
-                    continue;
                 }
                 let Some(arrival) = self.shared.arrivals.borrow_mut().pop_front() else {
                     if act.has_rested(Instant::now()) {
@@ -1795,10 +1797,14 @@ mod live {
             self.shared.release_guard(act.tab, act.request, act.holding);
         }
 
-        /// Cancel any running agent action and swap or remove its page guard before a person's
-        /// input event reaches Servo.
+        /// Cancel any agent action in the tab that shows, and swap or remove its page guard before a
+        /// person's input event reaches Servo. What agents do in other tabs goes on.
         fn cancel_act_for_person(&mut self) {
-            self.shared.arrivals.borrow_mut().clear();
+            let is_elsewhere = |act: &Act| Some(act.tab) != self.active_tab;
+            let goes_on = self.act.as_deref().is_some_and(is_elsewhere);
+            if !goes_on {
+                self.shared.arrivals.borrow_mut().clear();
+            }
             if let Some(tab) = self.active_tab {
                 let mut swap_for_up = Vec::new();
                 let mut letting_go = self.shared.letting_go.borrow_mut();
@@ -1828,7 +1834,7 @@ mod live {
                     }
                 }
             }
-            let Some(act) = self.act.take() else {
+            let Some(act) = self.act.take_if(|_| !goes_on) else {
                 self.end_guards();
                 return;
             };

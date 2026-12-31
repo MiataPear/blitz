@@ -45,6 +45,8 @@ pub enum BrowserCommand {
     CloseTab(TabId),
     /// Focus/activate a tab, hydrating it if unloaded or hibernated.
     ActivateTab(TabId),
+    /// Load a sleeping tab behind the one that shows.
+    WakeTab(TabId),
     /// Navigate a tab using a raw omnibox input (URL or search query).
     Navigate { tab_id: TabId, input: String },
     /// Navigate one step backward in a tab's navigation stack.
@@ -298,6 +300,7 @@ impl<E: WebEngine> BrowserController<E> {
                 self.loading.retain(|tab| *tab != id);
                 Ok(Vec::new())
             }
+            BrowserCommand::WakeTab(id) => self.handle_wake_tab(id, now_secs),
             BrowserCommand::SetPinned { tab_id, pinned } => {
                 if !self.tabs.set_pinned(tab_id, pinned) {
                     return Err(RuntimeError::UnknownTab(tab_id));
@@ -722,6 +725,32 @@ impl<E: WebEngine> BrowserController<E> {
         Ok(events)
     }
 
+    fn handle_wake_tab(
+        &mut self,
+        id: TabId,
+        now_secs: u64,
+    ) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        let Some(url) = self.tabs.tab(id).map(|tab| tab.url.clone()) else {
+            return Err(RuntimeError::UnknownTab(id));
+        };
+        let Some(evicted) = self.tabs.wake(id, now_secs) else {
+            return Ok(Vec::new());
+        };
+        for evicted_id in &evicted {
+            self.engine.destroy_webview(*evicted_id);
+        }
+        self.load(id, &url)?;
+        let slept = (!evicted.is_empty()).then_some(BrowserEvent::TabsHibernated(evicted));
+        Ok(slept.into_iter().collect())
+    }
+
+    /// Give a tab a new WebView, wherever the tab is. Engines show the one they make.
+    fn load(&mut self, tab: TabId, url: &str) -> Result<(), RuntimeError> {
+        self.engine.create_webview(tab, url, self.viewport)?;
+        self.engine.set_active_tab(self.tabs.active_tab_id());
+        Ok(())
+    }
+
     fn handle_navigate(
         &mut self,
         tab_id: TabId,
@@ -739,8 +768,7 @@ impl<E: WebEngine> BrowserController<E> {
         if tab_state.is_live() {
             self.engine.navigate(tab_id, &resolved)?;
         } else {
-            self.engine
-                .create_webview(tab_id, &resolved, self.viewport)?;
+            self.load(tab_id, &resolved)?;
         }
         self.record_visit_if_navigable(&resolved, &title, now_secs)?;
 
@@ -798,7 +826,7 @@ impl<E: WebEngine> BrowserController<E> {
         if tab.state.is_live() {
             self.engine.reload(tab_id, &url)?;
         } else {
-            self.engine.create_webview(tab_id, &url, self.viewport)?;
+            self.load(tab_id, &url)?;
         }
         Ok(vec![BrowserEvent::Navigated { tab_id, url }])
     }
@@ -976,6 +1004,34 @@ mod tests {
         let storage = Storage::open_in_memory().expect("in-memory sqlite");
         let engine = MockEngine::new(EngineConfig::from(&config.security));
         BrowserController::new(config, storage, engine)
+    }
+
+    #[test]
+    fn a_tab_wakes_behind_the_one_that_shows() {
+        let mut ctrl = test_controller();
+        for (url, activate) in [
+            ("https://servo.org", true),
+            ("https://rust-lang.org", false),
+        ] {
+            let open = BrowserCommand::OpenTab {
+                url: url.to_string(),
+                title: None,
+                activate,
+            };
+            ctrl.dispatch(open, 10).expect("open");
+        }
+        let before = ctrl.snapshot();
+        let asleep = before.tabs[1].id;
+        assert_eq!((before.live_tab_count, before.live_webview_count), (1, 1));
+        for _ in 0..2 {
+            ctrl.dispatch(BrowserCommand::WakeTab(asleep), 11)
+                .expect("wake");
+            let after = ctrl.snapshot();
+            assert_eq!((after.live_tab_count, after.live_webview_count), (2, 2));
+            assert_eq!(after.active_tab, before.active_tab, "nobody is taken along");
+        }
+        let unknown = ctrl.dispatch(BrowserCommand::WakeTab(TabId(99)), 12);
+        assert!(matches!(unknown, Err(RuntimeError::UnknownTab(TabId(99)))));
     }
 
     #[test]

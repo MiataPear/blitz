@@ -7,7 +7,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use blitz_agent::{Browse, Call, Input, Output, Setup, Shown, StepMark, TabInfo, Task, Travel};
+use blitz_agent::{
+    Browse, Call, Input, Output, Roam, Setup, Shown, StepMark, TabInfo, Task, Travel,
+};
 use blitz_assistant::{Assistant, Line, Problem, Reply, ToolCall};
 use blitz_runtime::blitz_core::TabId;
 use blitz_runtime::blitz_core::page::{
@@ -15,6 +17,7 @@ use blitz_runtime::blitz_core::page::{
 };
 use blitz_runtime::{BrowserCommand, EngineSync};
 use blitz_ui::geometry::Rect;
+use blitz_ui::rich::escaped;
 use blitz_ui::{
     Agent, AgentCommand, AgentEvent, Approval, ChatEvent, CursorStyle, PageDialog, PageItem,
     StepState, Ui, UiCommand, UiModel,
@@ -28,8 +31,6 @@ const OWN_REQUESTS: u64 = 1 << 63;
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// How many calls in a row that start nothing are answered before giving up.
 const MAX_REFUSALS: usize = 3;
-/// How long after the person's last keystroke they count as still typing.
-const TYPING_IDLE: Duration = Duration::from_secs(2);
 /// The one tool that Bolt itself has.
 const START_TASK: &str = "start_task";
 
@@ -85,8 +86,6 @@ pub(super) struct Runner {
     may_start: bool,
     /// Calls in a row that started nothing.
     refusals: usize,
-    /// When the person stops counting as typing.
-    typing_until: Option<Instant>,
     places: Places,
     #[cfg(test)]
     pub(super) log: Vec<(u64, Step)>,
@@ -150,10 +149,7 @@ impl Runner {
     /// When to call [`Bolt::catch_up`] next, if nothing else happens before.
     pub(super) fn next_wake(&self) -> Option<Instant> {
         let tasks = self.tasks.iter().filter_map(|one| one.task.next_wake());
-        tasks
-            .chain(self.places.wakes_at())
-            .chain(self.typing_until)
-            .min()
+        tasks.chain(self.places.wakes_at()).min()
     }
 
     /// How many tasks aren't over yet, the stopped ones included.
@@ -211,36 +207,11 @@ impl Bolt<'_> {
         self.agent_input(Input::PersonActed(tab));
     }
 
-    /// Note that the person is typing. Agents won't switch tabs until they pause.
-    pub(super) fn note_typing(&mut self) {
-        if self.runner.tasks.is_empty() {
-            return;
-        }
-        let was = self.runner.typing_until.is_some();
-        self.runner.typing_until = Some(self.now + TYPING_IDLE);
-        if !was {
-            self.agent_input(Input::Typing(true));
-        }
-    }
-
-    /// Note that the person stopped typing (Enter, Escape, blur, etc.).
-    pub(super) fn stop_typing(&mut self) {
-        if self.runner.typing_until.take().is_some() {
-            self.agent_input(Input::Typing(false));
-        }
-    }
-
     fn agent_command(&mut self, command: AgentCommand) {
         match command {
-            AgentCommand::Steer { text, .. } => {
-                self.stop_typing();
-                self.agent_input(Input::Steer(text));
-            }
+            AgentCommand::Steer { text, .. } => self.agent_input(Input::Steer(text)),
             AgentCommand::Pause => self.agent_input(Input::Pause),
-            AgentCommand::Resume => {
-                self.stop_typing();
-                self.agent_input(Input::Resume);
-            }
+            AgentCommand::Resume => self.agent_input(Input::Resume),
             AgentCommand::Approve(id) => self.agent_input(Input::Approve(id)),
             AgentCommand::Decline(id) => self.agent_input(Input::Decline(id)),
             // The panel has said already that it stopped.
@@ -259,11 +230,7 @@ impl Bolt<'_> {
         }
         self.tell_tabs(false);
         let to = match input {
-            Input::Page(_)
-            | Input::Tabs { .. }
-            | Input::PersonActed(_)
-            | Input::Typing(_)
-            | Input::Tick => None,
+            Input::Page(_) | Input::Tabs { .. } | Input::PersonActed(_) | Input::Tick => None,
             // From the panel or a model, which only the current task has.
             _ => match self.runner.current {
                 Some(id) => Some(id),
@@ -318,7 +285,19 @@ impl Bolt<'_> {
         }
         let current = self.runner.current.and_then(|id| self.runner.task(id));
         let used = current.map(Task::used_tabs).unwrap_or_default();
-        self.backend.keep_awake(used);
+        self.backend.keep_awake(used.clone());
+        // Agents need no one to look at a tab. Loading it changes what the tasks know of it.
+        for tab in used {
+            let is_asleep = self
+                .backend
+                .model
+                .tab(tab)
+                .is_some_and(|tab| !tab.state.is_live());
+            if is_asleep {
+                self.backend.dispatch(BrowserCommand::WakeTab(tab));
+                *self.stale = true;
+            }
+        }
         // Without a task of the runner's, a card is the demo's.
         if current.is_some_and(|task| !task.is_asking()) {
             self.ui.clear_approval();
@@ -373,15 +352,16 @@ impl Bolt<'_> {
                         self.show_agents(shown);
                     }
                 }
-                Output::Done { result, record } => {
+                Output::Done {
+                    result,
+                    record,
+                    reports,
+                } => {
                     self.runner.tasks.retain(|one| one.id != id);
-                    if self.runner.tasks.is_empty() {
-                        self.runner.typing_until = None;
-                    }
                     if self.runner.current == Some(id) {
                         self.runner.current = None;
                         self.runner.lines.clear();
-                        self.finished(&result, &record);
+                        self.finished(&result, &record, &reports);
                     }
                 }
             }
@@ -422,17 +402,9 @@ impl Bolt<'_> {
                 if let Some(new_tab) = new_tab {
                     self.backend.set_guarded(new_tab, true);
                     self.ui.share_tab(new_tab);
-                    self.backend.dispatch(BrowserCommand::ActivateTab(new_tab));
+                    // The person's own tab stays where it is.
+                    self.backend.dispatch(BrowserCommand::WakeTab(new_tab));
                 }
-            }
-            Browse::Switch(tab) => {
-                if !is_current
-                    || self.backend.model.tab(tab).is_none()
-                    || !self.ui.state.shared_tabs.contains(&tab)
-                {
-                    return;
-                }
-                self.backend.dispatch(BrowserCommand::ActivateTab(tab));
             }
         }
     }
@@ -458,13 +430,6 @@ impl Bolt<'_> {
 
     /// Do what has come due.
     pub(super) fn catch_up(&mut self) {
-        if self
-            .runner
-            .typing_until
-            .is_some_and(|until| self.now >= until)
-        {
-            self.stop_typing();
-        }
         let is_due = |one: &Running| one.task.next_wake().is_some_and(|at| at <= self.now);
         let due: Vec<u64> = self
             .runner
@@ -548,13 +513,17 @@ impl Bolt<'_> {
     }
 
     /// The current task ended by itself. Bolt writes the closing words.
-    fn finished(&mut self, result: &str, record: &str) {
+    fn finished(&mut self, result: &str, record: &str, reports: &[(String, String)]) {
         self.runner.places.clear();
-        // The steps show already.
-        let reports: Vec<&str> = record.lines().skip(self.runner.steps.len()).collect();
-        let event = AgentEvent::Finished {
-            result: reports.join("\n"),
+        let words = if let [(_, report)] = reports {
+            // Its name shows above, and there is no other.
+            report.clone()
+        } else {
+            let one =
+                |(name, report): &(String, String)| format!("### {}\n{report}", escaped(name));
+            reports.iter().map(one).collect::<Vec<_>>().join("\n\n")
         };
+        let event = AgentEvent::Finished { result: words };
         self.ui.agent_event(event, self.now);
         self.assistant.answer_call(result, record);
         self.ui.await_reply();
@@ -890,6 +859,16 @@ fn event(shown: Shown, steps: &[String]) -> AgentEvent {
             }
         }
         Shown::Activity { agent, text } => AgentEvent::Activity { agent, text },
+        Shown::Left { agent } => AgentEvent::Left { agent },
+        Shown::Roam { agent, tab, how } => AgentEvent::Roam {
+            agent,
+            tab,
+            how: match how {
+                Roam::Thinking => blitz_ui::Roam::Thinking,
+                Roam::Reading => blitz_ui::Roam::Reading,
+                Roam::Scrolling { down } => blitz_ui::Roam::Scrolling { down },
+            },
+        },
         Shown::Point {
             agent,
             tab,

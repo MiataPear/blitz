@@ -17,5 +17,5 @@ mod words;
 
 pub use rules::{Reason, Verdict, on_address, on_item, on_item_on_page, shown};
 pub use sites::{Site, bare, named_in, site};
-pub use task::{Browse, Call, Input, Output, Setup, Shown, TabInfo, Task};
+pub use task::{Browse, Call, Input, Output, Roam, Setup, Shown, TabInfo, Task};
 pub use tools::{Entry, Job, Plan, StepMark, Tool, Travel, definitions, parse, plan, start_task};

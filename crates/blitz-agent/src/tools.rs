@@ -339,14 +339,14 @@ fn moving() -> Vec<Value> {
         ),
         tool(
             "open_tab",
-            "Open an address in a new tab. The user is asked before a site that is new to this \
+            "Open an address in a new tab, behind the one that the user looks at, and work in it. The user is asked before a site that is new to this \
              task.",
             &json!({ "address": text(MAX_ADDRESS, ADDRESS) }),
             &["address"],
         ),
         tool(
             "switch_tab",
-            "Show another tab and work in it.",
+            "Work in another tab. The tab that the user looks at stays the same.",
             &json!({ "tab": number("The tab's number from list_tabs.") }),
             &["tab"],
         ),
@@ -384,7 +384,7 @@ fn reporting() -> Vec<Value> {
             "finish",
             "End your job and report the result.",
             &json!({
-                "result": text(MAX_RESULT, "What you found or did, and what is not done."),
+                "result": text(MAX_RESULT, "What you found or did, and what is not done. Short Markdown, for the user to read."),
                 "done": flag("True only if the whole job is done."),
             }),
             &["result", "done"],
