@@ -1204,11 +1204,13 @@ impl Painter {
 
         // BLITZ: the page changed while its animations were paused. What it shows now may start
         // out invisible and fade in, so animate again. The last frame before the pause arrives
-        // late and does not count.
+        // late and does not count. Neither does a page that only has endless animations: it sends
+        // their next frame whenever one of its timers runs, and would never rest.
         if self
             .animations_paused_at
             .get()
-            .is_some_and(|at| at.elapsed() >= LAST_FRAME_ARRIVES)
+            .is_some_and(|at| at.elapsed() >= LAST_FRAME_ARRIVES) &&
+            pixels::has_ending_animation()
         {
             self.keep_animating(ANIMATE_AFTER_CHANGE);
         }

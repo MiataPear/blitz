@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+mod animations;
 mod decoding;
 mod pictures;
 mod snapshot;
@@ -21,6 +22,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSharedMemory;
+pub use animations::{has_ending_animation, note_ending_animation};
 pub use pictures::{Picture, picture_for, release_unused_pictures};
 pub use snapshot::*;
 use webrender_api::units::DeviceIntSize;

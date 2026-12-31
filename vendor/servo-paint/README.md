@@ -12,7 +12,8 @@ draws again.
 
 **Paused animations.** A page with one endless CSS animation redraws forever and never gets to free
 anything. CSS animations stop 20 seconds after the last input to the page. They go on at the next
-input, or for 5 seconds when the page changes. A new page gets the full 20 seconds. Before
+input, or for 5 seconds when the page changes and something in it moves that will stop by itself, such as
+a fade. A new page gets the full 20 seconds. Before
 the next memory release, one more frame is drawn, so nothing that was fading in stays invisible. Pages that use `requestAnimationFrame` are left alone. While paused, the
 painter does not ask the script for the cursor either: that alone makes it draw the animations again.
 

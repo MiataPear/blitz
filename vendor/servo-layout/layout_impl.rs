@@ -54,7 +54,7 @@ use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::pref;
 use servo_url::ServoUrl;
-use style::animation::DocumentAnimationSet;
+use style::animation::{AnimationState, DocumentAnimationSet, KeyframesIterationState};
 use style::context::{
     QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
 };
@@ -1700,6 +1700,11 @@ impl LayoutThread {
             .collect();
         *self.pending_container_timing_records.borrow_mut() = container_timing_records;
 
+        // BLITZ
+        if has_ending_animation(&reflow_request.animations) {
+            pixels::note_ending_animation();
+        }
+
         self.paint_api.send_display_list(
             self.webview_id,
             &stacking_context_tree.paint_info,
@@ -2180,4 +2185,23 @@ struct StylistStylesheetUpdate {
     invalidation_set: StylesheetInvalidationSet,
     /// A list of changes to the set of web fonts.
     changed_web_fonts: WebFontSetDifference,
+}
+
+/// BLITZ: whether something moves that will stop by itself. The painter lets animations rest while
+/// nobody uses the page, but these have to reach their end.
+fn has_ending_animation(animations: &DocumentAnimationSet) -> bool {
+    let moves =
+        |state: &AnimationState| matches!(state, AnimationState::Pending | AnimationState::Running);
+    animations.sets.read().values().any(|set| {
+        set.transitions
+            .iter()
+            .any(|transition| moves(&transition.state)) ||
+            set.animations.iter().any(|animation| {
+                moves(&animation.state) &&
+                    matches!(
+                        animation.iteration_state,
+                        KeyframesIterationState::Finite(..)
+                    )
+            })
+    })
 }
