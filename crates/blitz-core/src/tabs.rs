@@ -430,6 +430,26 @@ impl TabManager {
         hibernated
     }
 
+    /// Hibernate the background tab that has gone unused the longest, unless it is pinned or was
+    /// in front less than `min_idle_secs` ago.
+    pub fn hibernate_oldest_tab(&mut self, now_secs: u64, min_idle_secs: u64) -> Option<TabId> {
+        if !self.policy.auto_hibernate {
+            return None;
+        }
+        let tab = self
+            .tabs
+            .iter_mut()
+            .filter(|tab| {
+                tab.state == TabState::Background
+                    && !tab.pinned
+                    && now_secs.saturating_sub(tab.last_active_secs) >= min_idle_secs
+            })
+            .min_by_key(|tab| tab.last_active_secs)?;
+        tab.state = TabState::Hibernated;
+        tab.shrink_memory();
+        Some(tab.id)
+    }
+
     /// Shrink excess buffer capacity across all hibernated and unloaded tabs.
     pub fn shrink_hibernated_memory(&mut self) {
         for tab in &mut self.tabs {
@@ -518,6 +538,26 @@ mod tests {
 
         let swept = mgr.hibernate_idle_tabs(500);
         assert!(!swept.contains(&t2));
+    }
+
+    #[test]
+    fn hibernates_the_oldest_background_tab_first() {
+        let mut mgr = TabManager::new(TabPolicy {
+            max_live_tabs: 5,
+            ..test_policy()
+        });
+        let (pinned, _) = mgr.open_tab("https://a.example", "A", true, 0);
+        mgr.set_pinned(pinned, true);
+        let (older, _) = mgr.open_tab("https://b.example", "B", true, 10);
+        let (newer, _) = mgr.open_tab("https://c.example", "C", true, 20);
+        mgr.open_tab("https://d.example", "D", true, 30);
+
+        assert_eq!(mgr.hibernate_oldest_tab(24, 5), None);
+        assert_eq!(mgr.hibernate_oldest_tab(31, 5), Some(older));
+        assert_eq!(mgr.hibernate_oldest_tab(31, 5), None);
+        assert_eq!(mgr.hibernate_oldest_tab(40, 5), Some(newer));
+        assert_eq!(mgr.hibernate_oldest_tab(99, 5), None);
+        assert_eq!(mgr.live_tab_count(), 2);
     }
 
     #[test]

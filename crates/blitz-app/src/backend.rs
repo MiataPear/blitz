@@ -386,6 +386,23 @@ impl Backend {
         }
     }
 
+    /// Put a background tab to sleep if Blitz uses too much memory. Says whether it did.
+    #[cfg(feature = "servo-backend")]
+    pub fn sleep_tab_over_budget(&mut self) -> bool {
+        let Some(used) = blitz_runtime::blitz_engine::memory_in_use() else {
+            return false;
+        };
+        let slept = match self.controller.as_mut() {
+            Some(EngineController::Mock(ctrl)) => ctrl.sleep_tab_over_budget(used, unix_now()),
+            Some(EngineController::Servo(ctrl)) => ctrl.sleep_tab_over_budget(used, unix_now()),
+            None => false,
+        };
+        if slept {
+            self.refresh();
+        }
+        slept
+    }
+
     /// The model people connected earlier.
     pub fn assistant(&self) -> Option<Details> {
         let saved = &self.config.assistant;

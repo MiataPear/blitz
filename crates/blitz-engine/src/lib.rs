@@ -199,6 +199,43 @@ pub trait WebEngine {
     fn live_view_count(&self) -> usize;
 }
 
+/// The memory this process uses, in bytes, as the system's own tools show it.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)] // The system has no safe way to ask for this.
+#[must_use]
+pub fn memory_in_use() -> Option<u64> {
+    /// `RUSAGE_INFO_V4` from <sys/resource.h>, and where its `ri_phys_footprint` is.
+    const VERSION: i32 = 4;
+    const FOOTPRINT: usize = 9;
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, version: i32, usage: *mut u64) -> i32;
+    }
+    let pid = i32::try_from(std::process::id()).ok()?;
+    let mut usage = [0_u64; 64];
+    // SAFETY: version 4 of the structure takes 296 bytes, and `usage` has room for 512.
+    let failed = unsafe { proc_pid_rusage(pid, VERSION, usage.as_mut_ptr()) } != 0;
+    (!failed).then_some(usage[FOOTPRINT])
+}
+
+/// The memory this process uses, in bytes, as the system's own tools show it.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn memory_in_use() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let kibibytes: u64 = line.split_whitespace().next()?.parse().ok()?;
+    Some(kibibytes * 1024)
+}
+
+/// Not known on this system yet.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[must_use]
+pub const fn memory_in_use() -> Option<u64> {
+    None
+}
+
 /// Lightweight deterministic backend used until Servo's native toolchain is enabled,
 /// and for fast headless unit/integration tests in Docker and CI.
 #[derive(Debug)]
@@ -367,6 +404,16 @@ impl WebEngine for MockEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn memory_in_use_counts_what_we_allocate() {
+        let before = memory_in_use().expect("this system can tell");
+        let block = std::hint::black_box(vec![1_u8; 64 << 20]);
+        let after = memory_in_use().expect("this system can tell");
+        assert!(after >= before + (48 << 20), "{before} {after}");
+        drop(block);
+    }
 
     #[test]
     fn mock_engine_lifecycle_and_https_upgrade() {

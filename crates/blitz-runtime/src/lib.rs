@@ -753,6 +753,24 @@ impl<E: WebEngine> BrowserController<E> {
         vec![BrowserEvent::TabsHibernated(hibernated)]
     }
 
+    /// Put the oldest background tab to sleep if Blitz uses more memory than the budget allows.
+    /// Says whether it did. The memory comes back a few seconds later, so wait before asking again.
+    pub fn sleep_tab_over_budget(&mut self, used_bytes: u64, now_secs: u64) -> bool {
+        /// Going back to the tab one just left should not load it again.
+        const JUST_LEFT_SECS: u64 = 5;
+
+        let budget = self.config.performance.memory_budget_mb * 1024 * 1024;
+        if budget == 0 || used_bytes <= budget {
+            return false;
+        }
+        let Some(tab_id) = self.tabs.hibernate_oldest_tab(now_secs, JUST_LEFT_SECS) else {
+            return false;
+        };
+        self.engine.destroy_webview(tab_id);
+        self.reclaim_memory();
+        true
+    }
+
     fn handle_save_session(&mut self) -> Result<Vec<BrowserEvent>, RuntimeError> {
         const MAX_PERSISTED_HISTORY: usize = 25;
 
@@ -1352,5 +1370,34 @@ mod tests {
         assert_eq!(after.tabs[2].state, TabState::Hibernated);
         assert_eq!(after.tabs[3].state, TabState::Hibernated);
         assert_eq!(after.tabs[4].state, TabState::Active);
+    }
+
+    #[test]
+    fn a_background_tab_sleeps_when_memory_is_over_budget() {
+        const MIB: u64 = 1024 * 1024;
+        let mut ctrl = BrowserController::new(
+            BlitzConfig::default(),
+            Storage::open_in_memory().expect("in-memory storage"),
+            MockEngine::new(EngineConfig::from(&BlitzConfig::default().security)),
+        );
+        for (url, now) in [("https://a.example", 0), ("https://b.example", 10)] {
+            ctrl.dispatch(
+                BrowserCommand::OpenTab {
+                    url: url.to_string(),
+                    title: None,
+                    activate: true,
+                },
+                now,
+            )
+            .expect("open tab");
+        }
+        assert!(!ctrl.sleep_tab_over_budget(800 * MIB, 60));
+        assert!(!ctrl.sleep_tab_over_budget(900 * MIB, 12));
+        assert_eq!(ctrl.snapshot().live_webview_count, 2);
+        assert!(ctrl.sleep_tab_over_budget(900 * MIB, 60));
+        assert_eq!(ctrl.snapshot().live_webview_count, 1);
+        assert_eq!(ctrl.snapshot().tabs[0].state, TabState::Hibernated);
+        // The page in front is never put to sleep.
+        assert!(!ctrl.sleep_tab_over_budget(900 * MIB, 90));
     }
 }

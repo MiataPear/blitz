@@ -114,6 +114,13 @@ fn release_after(now: Instant, last: Option<Instant>) -> Instant {
     last.map_or(quiet, |last| quiet.max(last + RELEASE_INTERVAL))
 }
 
+/// How often to look at the memory in use while pages are busy.
+#[cfg(feature = "servo-backend")]
+const MEMORY_CHECK: Duration = Duration::from_secs(1);
+/// How long a tab that was put to sleep takes to give its memory back.
+#[cfg(feature = "servo-backend")]
+const TAB_FALLS_ASLEEP: Duration = Duration::from_secs(4);
+
 /// The running browser.
 #[allow(clippy::struct_excessive_bools)] // Unrelated facts, not one state.
 pub struct App {
@@ -138,6 +145,8 @@ pub struct App {
     /// When to free the memory used to draw the page. `None` if nothing was drawn since.
     next_release: Option<Instant>,
     last_release: Option<Instant>,
+    #[cfg(feature = "servo-backend")]
+    next_memory_check: Instant,
     visible: bool,
     /// The last frame showed a live web page.
     live_page: bool,
@@ -183,6 +192,8 @@ impl App {
             next_hibernation: now + HIBERNATION_SWEEP_INTERVAL,
             next_release: None,
             last_release: None,
+            #[cfg(feature = "servo-backend")]
+            next_memory_check: Instant::now(),
             visible: true,
             live_page: false,
             viewport: None,
@@ -261,9 +272,26 @@ impl App {
         self.backend.release_idle_memory();
     }
 
+    /// Put a background tab to sleep if Blitz uses too much memory. Runs when the engine has done
+    /// something, so a browser at rest is not woken for it.
+    #[cfg(feature = "servo-backend")]
+    fn keep_to_memory_budget(&mut self, now: Instant) {
+        if now < self.next_memory_check {
+            return;
+        }
+        self.next_memory_check = now + MEMORY_CHECK;
+        if self.backend.sleep_tab_over_budget() {
+            self.next_memory_check = now + TAB_FALLS_ASLEEP;
+            self.next_release = Some(release_after(now, self.last_release));
+            self.stale = true;
+        }
+    }
+
     /// Pump Servo and refresh chrome / request redraw when page state or frames update.
     fn sync_engine(&mut self) {
         let sync = self.backend.spin_and_sync();
+        #[cfg(feature = "servo-backend")]
+        self.keep_to_memory_budget(Instant::now());
         if sync.ui_changed {
             self.refresh();
         } else {
