@@ -738,7 +738,7 @@ mod live {
         // - Trim worker thread pools (Stylo, Tokio, WebRender, GlobalPool, Canvas) and disable
         //   unused WebXR/Gamepad APIs to cut thread-stack and arena overhead.
         // - Use a Servo 0.9 feature-accurate desktop User-Agent (`Firefox/109.0`, the last
-        //   release prior to CSS `@container` queries, which Servo 0.9 does not yet evaluate).
+        //   release prior to CSS `@container` queries, whose support in Servo 0.9 is experimental).
         let disk_cache = config
             .http_disk_cache_path
             .as_ref()
@@ -771,6 +771,16 @@ mod live {
             dom_webxr_glwindow_enabled: false,
             dom_webxr_openxr_enabled: false,
             dom_webxr_hands_enabled: false,
+            // Servo keeps these off as experimental, but sites count on them. Without them GitHub
+            // never fills in its file list, for example.
+            dom_adoptedstylesheet_enabled: true,
+            dom_fontface_enabled: true,
+            dom_intersection_observer_enabled: true,
+            dom_visual_viewport_enabled: true,
+            layout_css_aspect_ratio_enabled: true,
+            layout_css_columns_enabled: true,
+            layout_css_container_queries_enabled: true,
+            layout_css_font_variations_enabled: true,
             embedder_name: "Blitz".to_string(),
             user_agent: compatibility_user_agent().to_string(),
             shell_background_color_rgba: PAGE_BACKGROUND_RGBA,
