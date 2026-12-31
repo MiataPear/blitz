@@ -112,6 +112,10 @@ pub(crate) struct Painter {
 
     /// BLITZ: when CSS animations were paused, if they are.
     animations_paused_at: Cell<Option<Instant>>,
+    /// BLITZ: whether paused CSS animations are still to be drawn once more.
+    draw_paused_animations: Cell<bool>,
+    /// BLITZ: whether to free memory right after the next paint.
+    release_after_paint: Cell<bool>,
 
     /// The WebRender [`RenderApi`] interface used to communicate with WebRender.
     pub(crate) webrender_api: RenderApi,
@@ -319,6 +323,8 @@ impl Painter {
             animation_refresh_driver_observer,
             animate_until: Cell::new(Instant::now() + ANIMATE_AFTER_INPUT),
             animations_paused_at: Cell::new(None),
+            draw_paused_animations: Cell::new(false),
+            release_after_paint: Cell::new(false),
             webrender_renderer: Some(webrender_renderer),
             webrender_api,
             webrender_document,
@@ -354,6 +360,16 @@ impl Painter {
             return;
         }
         self.memory_releases_seen = releases;
+        // Free the memory after the frame, or drawing it would fill the memory again.
+        if self.draw_paused_animations_once() {
+            self.release_after_paint.set(true);
+            return;
+        }
+        self.release_memory();
+    }
+
+    /// BLITZ
+    fn release_memory(&mut self) {
         self.large_pictures.borrow_mut().release();
         pixels::release_unused_pictures();
 
@@ -488,8 +504,29 @@ impl Painter {
         let pause = Instant::now() >= self.animate_until.get() && !self.animation_callbacks_running();
         if pause {
             self.animations_paused_at.set(Some(Instant::now()));
+            self.draw_paused_animations.set(true);
         }
         pause
+    }
+
+    /// BLITZ: draw paused CSS animations once more. A pause can hit something that was fading in,
+    /// and it would stay invisible. Animations follow the clock, so by now it has faded in.
+    ///
+    /// Returns whether a frame was asked for.
+    fn draw_paused_animations_once(&self) -> bool {
+        if !self.draw_paused_animations.take() || self.animations_paused_at.get().is_none() {
+            return false;
+        }
+        let animating_webviews = self.animating_webviews();
+        if animating_webviews.is_empty() {
+            return false;
+        }
+        // The frame this makes is no change of the page.
+        self.animations_paused_at.set(Some(Instant::now()));
+        self.send_to_constellation(EmbedderToConstellationMessage::TickAnimation(
+            animating_webviews,
+        ));
+        true
     }
 
     /// BLITZ: run CSS animations for at least this long, and start them again if they are paused.
@@ -563,6 +600,10 @@ impl Painter {
 
         self.screenshot_taker.maybe_take_screenshots(self);
         self.send_pending_paint_metrics_messages_after_composite();
+        // BLITZ
+        if self.release_after_paint.take() {
+            self.release_memory();
+        }
     }
 
     fn clear_background(&self) {
@@ -1190,6 +1231,8 @@ impl Painter {
         let old_scale = webview_renderer.device_pixels_per_page_pixel();
         let pipeline_id = display_list_info.pipeline_id;
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
+        // BLITZ: only the first display list of a page finds no scale here.
+        let new_page = details.viewport_scale.is_none();
 
         details.install_new_scroll_tree_and_iframes(
             display_list_info.scroll_tree,
@@ -1247,6 +1290,11 @@ impl Painter {
 
         self.update_transaction_with_all_scroll_offsets(&mut transaction);
         self.send_transaction(transaction);
+
+        // BLITZ
+        if new_page && is_root_pipeline {
+            self.keep_animating(ANIMATE_AFTER_INPUT);
+        }
     }
 
     pub(crate) fn generate_frame_for_script(&mut self) {
