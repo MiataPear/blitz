@@ -6,6 +6,7 @@ use std::cell::{Cell, LazyCell};
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use dpi::PhysicalSize;
@@ -67,6 +68,13 @@ use crate::web_content_animation::WebContentAnimator;
 use crate::webrender_external_images::WebGLExternalImages;
 use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
 
+/// BLITZ: how long CSS animations go on after the last input to the page.
+const ANIMATE_AFTER_INPUT: Duration = Duration::from_secs(20);
+/// BLITZ: how long paused CSS animations run again after the page itself changes something.
+const ANIMATE_AFTER_CHANGE: Duration = Duration::from_secs(5);
+/// BLITZ: how long after a pause the last animation frame may still arrive.
+const LAST_FRAME_ARRIVES: Duration = Duration::from_millis(500);
+
 /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
 /// This holds all of the WebRender specific data structures and state necessary for painting
 /// and handling events that happen to `WebView`s that use a particular [`RenderingContext`].
@@ -97,6 +105,12 @@ pub(crate) struct Painter {
 
     /// A [`RefreshDriverObserver`] for WebView content animations.
     animation_refresh_driver_observer: Rc<AnimationRefreshDriverObserver>,
+
+    /// BLITZ: CSS animations run until this time, unless something happens before that.
+    animate_until: Cell<Instant>,
+
+    /// BLITZ: when CSS animations were paused, if they are.
+    animations_paused_at: Cell<Option<Instant>>,
 
     /// The WebRender [`RenderApi`] interface used to communicate with WebRender.
     pub(crate) webrender_api: RenderApi,
@@ -293,6 +307,8 @@ impl Painter {
             screenshot_taker: Default::default(),
             refresh_driver,
             animation_refresh_driver_observer,
+            animate_until: Cell::new(Instant::now() + ANIMATE_AFTER_INPUT),
+            animations_paused_at: Cell::new(None),
             webrender_renderer: Some(webrender_renderer),
             webrender_api,
             webrender_document,
@@ -441,6 +457,36 @@ impl Painter {
                 }
             })
             .collect()
+    }
+
+    /// BLITZ: whether to pause CSS animations now, because nobody has used the page for a while.
+    /// Pages that use `requestAnimationFrame` are left alone: they may be games or video players.
+    pub(crate) fn pause_animations_if_idle(&self) -> bool {
+        let pause = Instant::now() >= self.animate_until.get() && !self.animation_callbacks_running();
+        if pause {
+            self.animations_paused_at.set(Some(Instant::now()));
+        }
+        pause
+    }
+
+    /// BLITZ: run CSS animations for at least this long, and start them again if they are paused.
+    /// They follow the clock, so they go on from where they would have been.
+    fn keep_animating(&self, time: Duration) {
+        self.animate_until
+            .set(self.animate_until.get().max(Instant::now() + time));
+        if self.animations_paused_at.take().is_none() {
+            return;
+        }
+        let mut start = false;
+        for webview_renderer in self.webview_renderers.values() {
+            start |= self
+                .animation_refresh_driver_observer
+                .notify_animation_state_changed(webview_renderer);
+        }
+        if start {
+            self.refresh_driver
+                .add_observer(self.animation_refresh_driver_observer.clone());
+        }
     }
 
     pub(crate) fn send_to_constellation(&self, message: EmbedderToConstellationMessage) {
@@ -902,6 +948,10 @@ impl Painter {
         {
             return;
         }
+        self.keep_animating(ANIMATE_AFTER_CHANGE);
+        let Some(webview_renderer) = self.webview_renderers.get(&webview_id) else {
+            return;
+        };
         if !self
             .animation_refresh_driver_observer
             .notify_animation_state_changed(webview_renderer)
@@ -940,6 +990,10 @@ impl Painter {
         if !webview_renderer.set_throttled(pipeline_id, throttled) {
             return;
         }
+        self.keep_animating(ANIMATE_AFTER_INPUT);
+        let Some(webview_renderer) = self.webview_renderers.get(&webview_id) else {
+            return;
+        };
 
         if self
             .animation_refresh_driver_observer
@@ -1082,6 +1136,17 @@ impl Painter {
         let Ok(display_list_data) = display_list_data_receiver.recv() else {
             return log::error!("Could not receive display list data");
         };
+
+        // BLITZ: the page changed while its animations were paused. What it shows now may start
+        // out invisible and fade in, so animate again. The last frame before the pause arrives
+        // late and does not count.
+        if self
+            .animations_paused_at
+            .get()
+            .is_some_and(|at| at.elapsed() >= LAST_FRAME_ARRIVES)
+        {
+            self.keep_animating(ANIMATE_AFTER_CHANGE);
+        }
 
         let items_data = display_list_data.items_data;
         let spatial_tree = display_list_data.spatial_tree;
@@ -1481,6 +1546,7 @@ impl Painter {
         webview_id: WebViewId,
         event: InputEventAndId,
     ) -> bool {
+        self.keep_animating(ANIMATE_AFTER_INPUT);
         self.webview_renderers
             .get_mut(&webview_id)
             .is_some_and(|webview_renderer| {
@@ -1510,6 +1576,7 @@ impl Painter {
         scroll: Scroll,
         point: WebViewPoint,
     ) {
+        self.keep_animating(ANIMATE_AFTER_INPUT);
         if let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) {
             webview_renderer.notify_scroll_event(scroll, point);
         }
@@ -1599,7 +1666,11 @@ impl Painter {
     pub(crate) fn handle_new_webrender_frame_ready(&self, repaint_needed: bool) {
         if repaint_needed {
             self.frame_released.set(false); // BLITZ
-            self.refresh_cursor()
+            // BLITZ: this wakes the page's script, which then draws its animations once more, so
+            // with the mouse over the page a pause would never last.
+            if self.animations_paused_at.get().is_none() {
+                self.refresh_cursor()
+            }
         }
 
         if repaint_needed || self.animation_callbacks_running() {

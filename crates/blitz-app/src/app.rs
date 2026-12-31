@@ -41,9 +41,6 @@ use crate::pace::Pace;
 const RESIZE_BORDER: f32 = 5.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
-/// Frame interval while an active web page is running CSS/RAF animations (~60 fps).
-#[cfg(feature = "servo-backend")]
-const ENGINE_ANIMATION_FRAME: Duration = Duration::from_millis(16);
 /// Pixels scrolled by one notch of the mouse wheel.
 const WHEEL_NOTCH: f32 = 64.0;
 /// Periodic sweep interval for hibernating idle background tabs.
@@ -392,10 +389,6 @@ impl App {
         let last = self.pace.last();
         let due = [
             self.ui.next_frame(last),
-            #[cfg(feature = "servo-backend")]
-            self.backend
-                .is_engine_animating()
-                .then(|| last + ENGINE_ANIMATION_FRAME),
             #[cfg(feature = "capture")]
             self.live_capture_ready.or(self.live_capture_deadline),
         ];

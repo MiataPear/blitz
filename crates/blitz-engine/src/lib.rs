@@ -171,11 +171,6 @@ pub trait WebEngine {
         false
     }
 
-    /// Whether any active WebView currently has CSS/RAF animations running.
-    fn is_animating(&self) -> bool {
-        false
-    }
-
     /// Drain asynchronous events emitted by the engine since the last call.
     fn drain_events(&mut self) -> Vec<EngineEvent> {
         Vec::new()

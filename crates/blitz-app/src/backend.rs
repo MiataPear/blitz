@@ -292,19 +292,6 @@ impl Backend {
         let _ = target_rect;
     }
 
-    /// Whether the active Servo WebView currently has CSS/RAF animations running.
-    #[cfg(feature = "servo-backend")]
-    #[must_use]
-    pub fn is_engine_animating(&self) -> bool {
-        match self.controller.as_ref() {
-            Some(EngineController::Servo(ctrl)) => {
-                use blitz_runtime::blitz_engine::WebEngine;
-                ctrl.engine().is_animating()
-            }
-            _ => false,
-        }
-    }
-
     /// Notify the active Servo WebView whether page content has keyboard focus.
     #[allow(clippy::unused_self)] // No-op when `servo-backend` is disabled.
     pub fn set_page_focused(&self, focused: bool) {

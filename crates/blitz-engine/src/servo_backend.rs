@@ -76,7 +76,6 @@ mod live {
         blocker: RefCell<Rc<ContentBlocker>>,
         events: RefCell<Vec<EngineEvent>>,
         active_cursor: Cell<PageCursor>,
-        animating_views: RefCell<HashMap<WebViewId, bool>>,
     }
 
     impl SharedState {
@@ -89,7 +88,6 @@ mod live {
                 blocker: RefCell::new(Rc::default()),
                 events: RefCell::new(Vec::new()),
                 active_cursor: Cell::new(PageCursor::Default),
-                animating_views: RefCell::new(HashMap::new()),
             }
         }
 
@@ -182,20 +180,6 @@ mod live {
                     tab_id,
                     cursor: mapped,
                 });
-            }
-        }
-
-        fn notify_animating_changed(&self, webview: WebView, animating: bool) {
-            if animating {
-                self.shared
-                    .animating_views
-                    .borrow_mut()
-                    .insert(webview.id(), true);
-            } else {
-                self.shared
-                    .animating_views
-                    .borrow_mut()
-                    .remove(&webview.id());
             }
         }
 
@@ -521,10 +505,6 @@ mod live {
                     .expecting_host_nav
                     .borrow_mut()
                     .remove(&webview.id());
-                self.shared
-                    .animating_views
-                    .borrow_mut()
-                    .remove(&webview.id());
                 drop(webview);
                 if self.views.is_empty() {
                     self.shrink_offscreen_surface();
@@ -550,15 +530,6 @@ mod live {
 
         fn paints_page(&self) -> bool {
             true
-        }
-
-        fn is_animating(&self) -> bool {
-            self.active_webview().is_some_and(|view| {
-                self.shared
-                    .animating_views
-                    .borrow()
-                    .contains_key(&view.id())
-            })
         }
 
         fn drain_events(&mut self) -> Vec<EngineEvent> {
@@ -588,7 +559,6 @@ mod live {
             self.shared.webview_urls.borrow_mut().shrink_to_fit();
             self.shared.last_history_index.borrow_mut().shrink_to_fit();
             self.shared.expecting_host_nav.borrow_mut().shrink_to_fit();
-            self.shared.animating_views.borrow_mut().shrink_to_fit();
         }
 
         fn release_idle_memory(&mut self) {

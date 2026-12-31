@@ -171,7 +171,8 @@ impl RefreshDriverObserver for AnimationRefreshDriverObserver {
 
         // If nothing is animating any longer, update our state and exit early without requesting
         // any new frames.
-        if animating_webviews.is_empty() {
+        // BLITZ: the same goes for animations that go on while nobody uses the page.
+        if animating_webviews.is_empty() || painter.pause_animations_if_idle() {
             self.animating.set(false);
             return false;
         }
