@@ -163,6 +163,11 @@ pub trait WebEngine {
     /// Notify the engine which tab is currently visible in the viewport.
     fn set_active_tab(&mut self, _tab_id: Option<TabId>) {}
 
+    /// Whether a page holds text someone typed, which would be gone if its WebView was destroyed.
+    fn has_typed_text(&self, _tab_id: TabId) -> bool {
+        false
+    }
+
     /// Update the `HiDPI` scale factor for all live WebViews.
     fn set_scale_factor(&mut self, _scale: f32) {}
 
@@ -245,6 +250,7 @@ pub struct MockEngine {
     dns: DnsResolver,
     blocker: Rc<ContentBlocker>,
     blocks_requests: bool,
+    typed_text: Option<TabId>,
 }
 
 #[derive(Debug, Clone)]
@@ -262,7 +268,13 @@ impl MockEngine {
             dns: DnsResolver::system(256, 600),
             blocker: Rc::default(),
             blocks_requests: false,
+            typed_text: None,
         }
+    }
+
+    /// Pretend someone typed into the page in `tab_id`, for tests.
+    pub const fn set_typed_text(&mut self, tab_id: Option<TabId>) {
+        self.typed_text = tab_id;
     }
 
     /// Act like an engine that loads resources and honours the blocker, for tests.
@@ -333,6 +345,10 @@ impl MockEngine {
 }
 
 impl WebEngine for MockEngine {
+    fn has_typed_text(&self, tab_id: TabId) -> bool {
+        self.typed_text == Some(tab_id)
+    }
+
     fn backend_name(&self) -> &'static str {
         "Blitz MockEngine (Servo-compatible trait boundary)"
     }

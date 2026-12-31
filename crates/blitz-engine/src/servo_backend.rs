@@ -45,9 +45,10 @@ mod live {
     use euclid::Scale;
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
     use servo::{
-        ClipboardDelegate, Cursor, EventLoopWaker, InputEvent, LoadStatus,
-        OffscreenRenderingContext, Opts, Preferences, RenderingContext, Servo, ServoBuilder,
-        WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+        ClipboardAction, ClipboardDelegate, Cursor, EventLoopWaker, ImeEvent, InputEvent, JSValue,
+        Key, KeyState, LoadStatus, Modifiers, OffscreenRenderingContext, Opts, Preferences,
+        RenderingContext, Servo, ServoBuilder, WebResourceLoad, WebResourceResponse, WebView,
+        WebViewBuilder, WebViewDelegate, WebViewId,
     };
     use url::Url;
 
@@ -58,6 +59,20 @@ mod live {
 
     /// What is behind a page that sets no background. Such pages count on white: their text is black.
     const PAGE_BACKGROUND_RGBA: [f64; 4] = [1.0; 4];
+
+    /// Whether any text field of a page has something in it. Frames and components can hide their
+    /// fields from this, so if one of those has the focus, the answer is yes.
+    const HAS_TYPED_TEXT: &str = r#"(() => {
+        const focus = document.activeElement;
+        if (focus && (focus.tagName === "IFRAME" || focus.shadowRoot)) return true;
+        const other = ["hidden", "checkbox", "radio", "button", "submit", "reset", "image", "range",
+            "color", "file"];
+        for (const field of document.querySelectorAll("input, textarea"))
+            if (field.value && !other.includes(field.type)) return true;
+        for (const field of document.querySelectorAll('[contenteditable]:not([contenteditable="false"])'))
+            if (field.textContent.trim()) return true;
+        return false;
+    })()"#;
 
     static RUSTLS_INIT: Once = Once::new();
 
@@ -76,6 +91,8 @@ mod live {
         blocker: RefCell<Rc<ContentBlocker>>,
         events: RefCell<Vec<EngineEvent>>,
         active_cursor: Cell<PageCursor>,
+        /// Pages someone typed into. A page is taken off once it says that no text is left.
+        typed_into: RefCell<HashSet<WebViewId>>,
     }
 
     impl SharedState {
@@ -88,6 +105,7 @@ mod live {
                 blocker: RefCell::new(Rc::default()),
                 events: RefCell::new(Vec::new()),
                 active_cursor: Cell::new(PageCursor::Default),
+                typed_into: RefCell::new(HashSet::new()),
             }
         }
 
@@ -165,6 +183,9 @@ mod live {
         }
 
         fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+            if status == LoadStatus::Started {
+                self.shared.typed_into.borrow_mut().remove(&webview.id());
+            }
             if let Some(tab_id) = self.shared.tab_for(&webview) {
                 let loading = matches!(status, LoadStatus::Started | LoadStatus::HeadParsed);
                 self.shared
@@ -322,6 +343,9 @@ mod live {
         /// Forward a DOM input event (mouse, wheel, keyboard, IME, clipboard) to the active page.
         pub fn send_input_event(&self, event: InputEvent) {
             if let Some(webview) = self.active_webview() {
+                if enters_text(&event) {
+                    self.shared.typed_into.borrow_mut().insert(webview.id());
+                }
                 webview.notify_input_event(event);
             }
         }
@@ -337,6 +361,31 @@ mod live {
         #[must_use]
         pub fn active_cursor(&self) -> PageCursor {
             self.shared.active_cursor.get()
+        }
+
+        fn switch_to(&mut self, tab_id: Option<TabId>) {
+            if tab_id != self.active_tab {
+                self.look_for_typed_text();
+                self.active_tab = tab_id;
+            }
+        }
+
+        /// If someone typed into the active page, ask it whether any of that is still there. Until
+        /// it answers, it counts as if there was.
+        fn look_for_typed_text(&self) {
+            let Some(webview) = self.active_webview() else {
+                return;
+            };
+            let id = webview.id();
+            if !self.shared.typed_into.borrow().contains(&id) {
+                return;
+            }
+            let shared = Rc::clone(&self.shared);
+            webview.evaluate_javascript(HAS_TYPED_TEXT, move |answer| {
+                if matches!(answer, Ok(JSValue::Boolean(false))) {
+                    shared.typed_into.borrow_mut().remove(&id);
+                }
+            });
         }
 
         fn active_webview(&self) -> Option<&WebView> {
@@ -435,7 +484,7 @@ mod live {
             }
             self.resize_surface(viewport);
             let parsed = Url::parse(url).map_err(|_| EngineError::InvalidUrl(url.to_string()))?;
-            self.active_tab = Some(tab_id);
+            self.switch_to(Some(tab_id));
             let _ = self.ensure_webview(tab_id, parsed, Some(viewport));
             self.sync_visibility();
             Ok(())
@@ -497,6 +546,7 @@ mod live {
                     .borrow_mut()
                     .remove(&webview.id());
                 self.shared.webview_urls.borrow_mut().remove(&webview.id());
+                self.shared.typed_into.borrow_mut().remove(&webview.id());
                 self.shared
                     .last_history_index
                     .borrow_mut()
@@ -513,8 +563,14 @@ mod live {
         }
 
         fn set_active_tab(&mut self, tab_id: Option<TabId>) {
-            self.active_tab = tab_id;
+            self.switch_to(tab_id);
             self.sync_visibility();
+        }
+
+        fn has_typed_text(&self, tab_id: TabId) -> bool {
+            self.views
+                .get(&tab_id)
+                .is_some_and(|webview| self.shared.typed_into.borrow().contains(&webview.id()))
         }
 
         fn set_scale_factor(&mut self, scale: f32) {
@@ -604,6 +660,22 @@ mod live {
                     webview.set_focused(false);
                 }
             }
+        }
+    }
+
+    fn enters_text(event: &InputEvent) -> bool {
+        match event {
+            InputEvent::Keyboard(keyboard) => {
+                let event = &keyboard.event;
+                event.state == KeyState::Down
+                    && matches!(event.key, Key::Character(_))
+                    && !event
+                        .modifiers
+                        .intersects(Modifiers::CONTROL | Modifiers::META)
+            }
+            InputEvent::Ime(ImeEvent::Commit(_))
+            | InputEvent::EditingAction(ClipboardAction::Paste) => true,
+            _ => false,
         }
     }
 

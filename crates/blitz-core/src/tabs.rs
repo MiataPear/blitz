@@ -35,6 +35,8 @@ pub struct Tab {
     pub url: String,
     pub title: String,
     pub pinned: bool,
+    /// Holds text someone typed, which would be gone after a reload.
+    pub has_typed_text: bool,
     pub scroll_y: f32,
     pub state: TabState,
     pub last_active_secs: u64,
@@ -65,6 +67,12 @@ impl Tab {
     #[must_use]
     pub const fn history_index(&self) -> usize {
         self.history_index
+    }
+
+    /// Whether this tab may be put to sleep to save memory.
+    #[must_use]
+    pub fn may_sleep(&self) -> bool {
+        self.state == TabState::Background && !self.pinned && !self.has_typed_text
     }
 
     /// Release spare heap capacity on metadata buffers (called on hibernation).
@@ -190,6 +198,7 @@ impl TabManager {
             url: url_str,
             title: title.into(),
             pinned: false,
+            has_typed_text: false,
             scroll_y: 0.0,
             state: initial_state,
             last_active_secs: now_secs,
@@ -244,6 +253,7 @@ impl TabManager {
             url: url_str,
             title: title.into(),
             pinned,
+            has_typed_text: false,
             scroll_y,
             state: TabState::Unloaded,
             last_active_secs: now_secs,
@@ -382,6 +392,13 @@ impl TabManager {
         true
     }
 
+    /// Say for every tab whether it holds text someone typed. Such tabs are not put to sleep.
+    pub fn update_typed_text(&mut self, has_typed_text: impl Fn(TabId) -> bool) {
+        for tab in &mut self.tabs {
+            tab.has_typed_text = has_typed_text(tab.id);
+        }
+    }
+
     /// Persist latest scroll offset on a tab so hibernation restoration feels seamless.
     pub fn set_scroll_y(&mut self, id: TabId, scroll_y: f32) -> bool {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
@@ -418,8 +435,7 @@ impl TabManager {
 
         let mut hibernated = Vec::new();
         for tab in &mut self.tabs {
-            if tab.state == TabState::Background
-                && !tab.pinned
+            if tab.may_sleep()
                 && now_secs.saturating_sub(tab.last_active_secs) >= self.policy.hibernate_after_secs
             {
                 tab.state = TabState::Hibernated;
@@ -430,8 +446,8 @@ impl TabManager {
         hibernated
     }
 
-    /// Hibernate the background tab that has gone unused the longest, unless it is pinned or was
-    /// in front less than `min_idle_secs` ago.
+    /// Hibernate the background tab that has gone unused the longest, unless it is pinned, holds
+    /// typed text or was in front less than `min_idle_secs` ago.
     pub fn hibernate_oldest_tab(&mut self, now_secs: u64, min_idle_secs: u64) -> Option<TabId> {
         if !self.policy.auto_hibernate {
             return None;
@@ -440,9 +456,7 @@ impl TabManager {
             .tabs
             .iter_mut()
             .filter(|tab| {
-                tab.state == TabState::Background
-                    && !tab.pinned
-                    && now_secs.saturating_sub(tab.last_active_secs) >= min_idle_secs
+                tab.may_sleep() && now_secs.saturating_sub(tab.last_active_secs) >= min_idle_secs
             })
             .min_by_key(|tab| tab.last_active_secs)?;
         tab.state = TabState::Hibernated;
@@ -476,7 +490,7 @@ impl TabManager {
                 .tabs
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| t.state == TabState::Background && !t.pinned)
+                .filter(|(_, t)| t.may_sleep())
                 .min_by_key(|(_, t)| t.last_active_secs)
                 .map(|(idx, _)| idx);
 

@@ -266,6 +266,7 @@ impl<E: WebEngine> BrowserController<E> {
         command: BrowserCommand,
         now_secs: u64,
     ) -> Result<Vec<BrowserEvent>, RuntimeError> {
+        self.update_typed_text();
         match command {
             BrowserCommand::OpenTab {
                 url,
@@ -753,6 +754,12 @@ impl<E: WebEngine> BrowserController<E> {
         vec![BrowserEvent::TabsHibernated(hibernated)]
     }
 
+    /// Any command may put tabs to sleep, so find out first which ones must stay awake.
+    fn update_typed_text(&mut self) {
+        let engine = &self.engine;
+        self.tabs.update_typed_text(|id| engine.has_typed_text(id));
+    }
+
     /// Put the oldest background tab to sleep if Blitz uses more memory than the budget allows.
     /// Says whether it did. The memory comes back a few seconds later, so wait before asking again.
     pub fn sleep_tab_over_budget(&mut self, used_bytes: u64, now_secs: u64) -> bool {
@@ -763,6 +770,7 @@ impl<E: WebEngine> BrowserController<E> {
         if budget == 0 || used_bytes <= budget {
             return false;
         }
+        self.update_typed_text();
         let Some(tab_id) = self.tabs.hibernate_oldest_tab(now_secs, JUST_LEFT_SECS) else {
             return false;
         };
@@ -1394,6 +1402,11 @@ mod tests {
         assert!(!ctrl.sleep_tab_over_budget(800 * MIB, 60));
         assert!(!ctrl.sleep_tab_over_budget(900 * MIB, 12));
         assert_eq!(ctrl.snapshot().live_webview_count, 2);
+        // Typed text would be lost.
+        let first = ctrl.snapshot().tabs[0].id;
+        ctrl.engine.set_typed_text(Some(first));
+        assert!(!ctrl.sleep_tab_over_budget(900 * MIB, 60));
+        ctrl.engine.set_typed_text(None);
         assert!(ctrl.sleep_tab_over_budget(900 * MIB, 60));
         assert_eq!(ctrl.snapshot().live_webview_count, 1);
         assert_eq!(ctrl.snapshot().tabs[0].state, TabState::Hibernated);
