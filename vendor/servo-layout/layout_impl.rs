@@ -41,7 +41,7 @@ use profile_traits::time::{
     self as profile_time, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
 };
 use profile_traits::{path, time_profile};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
 use script::layout_dom::{
     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
@@ -54,7 +54,10 @@ use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::pref;
 use servo_url::ServoUrl;
-use style::animation::DocumentAnimationSet;
+use style::animation::{
+    Animation, AnimationSetKey, AnimationState, DocumentAnimationSet, ElementAnimationSet,
+    KeyframesIterationState,
+};
 use style::context::{
     QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
 };
@@ -173,6 +176,9 @@ pub struct LayoutThread {
     /// Whether or not this [`LayoutImpl`]'s [`Device`] has changed since the last restyle.
     /// If it has, a restyle is pending.
     device_has_changed: bool,
+
+    /// BLITZ: the endless animations that stand still because nobody uses the page.
+    held_animations: HeldAnimations,
 
     /// Is this the first reflow in this LayoutThread?
     have_ever_generated_display_list: Cell<bool>,
@@ -924,6 +930,7 @@ impl LayoutThread {
             have_ever_generated_display_list: Cell::new(false),
             last_display_list_was_empty: Cell::new(true),
             device_has_changed: false,
+            held_animations: Default::default(),
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
             need_new_stacking_context_tree: Cell::new(false),
@@ -1132,6 +1139,13 @@ impl LayoutThread {
                 });
         }
 
+        // BLITZ
+        let now = reflow_request.animation_timeline_value;
+        let rest = pixels::animations_rest();
+        if !rest {
+            continue_endless_animations(&reflow_request.animations, now, &mut self.held_animations);
+        }
+
         let document = unsafe { ServoLayoutNode::new(&reflow_request.document) };
         let document = unsafe { document.dangerous_style_node() }
             .as_document()
@@ -1168,6 +1182,10 @@ impl LayoutThread {
                 &image_resolver,
                 accessibility_damage.as_mut(),
             );
+        // BLITZ
+        if rest {
+            hold_endless_animations(&reflow_request.animations, now, &mut self.held_animations);
+        }
 
         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
@@ -1700,6 +1718,11 @@ impl LayoutThread {
             .collect();
         *self.pending_container_timing_records.borrow_mut() = container_timing_records;
 
+        // BLITZ
+        if has_ending_animation(&reflow_request.animations) {
+            pixels::note_ending_animation();
+        }
+
         self.paint_api.send_display_list(
             self.webview_id,
             &stacking_context_tree.paint_info,
@@ -2180,4 +2203,92 @@ struct StylistStylesheetUpdate {
     invalidation_set: StylesheetInvalidationSet,
     /// A list of changes to the set of web fonts.
     changed_web_fonts: WebFontSetDifference,
+}
+
+/// BLITZ: whether something moves that will stop by itself. The painter lets animations rest while
+/// nobody uses the page, but these have to reach their end.
+fn has_ending_animation(animations: &DocumentAnimationSet) -> bool {
+    let moves =
+        |state: &AnimationState| matches!(state, AnimationState::Pending | AnimationState::Running);
+    animations.sets.read().values().any(|set| {
+        set.transitions
+            .iter()
+            .any(|transition| moves(&transition.state)) ||
+            set.animations.iter().any(|animation| {
+                moves(&animation.state) &&
+                    matches!(
+                        animation.iteration_state,
+                        KeyframesIterationState::Finite(..)
+                    )
+            })
+    })
+}
+
+/// BLITZ: the element and the name of each animation.
+type HeldAnimations = FxHashSet<(AnimationSetKey, Atom)>;
+
+/// BLITZ: pause endless animations the way `animation-play-state` does. The script then stops asking
+/// for frames, and a timer of the page does not make them show their next one.
+fn hold_endless_animations(
+    animations: &DocumentAnimationSet,
+    now: f64,
+    held: &mut HeldAnimations,
+) {
+    for (key, animation) in endless_animations(&mut animations.sets.write()) {
+        match animation.state {
+            AnimationState::Running if animation.duration > 0.0 => {
+                let elapsed = held_position(now - animation.started_at, animation.duration);
+                animation.state = AnimationState::Paused(elapsed / animation.duration);
+                animation.is_new = false;
+                held.insert((key.clone(), animation.name.clone()));
+            },
+            // A new style of the element left it paused, so now the page wants it paused.
+            AnimationState::Paused(_) if animation.is_new => {
+                held.remove(&(key.clone(), animation.name.clone()));
+            },
+            _ => {},
+        }
+    }
+}
+
+/// BLITZ: let them go on from where they were, but not those the page paused itself.
+fn continue_endless_animations(
+    animations: &DocumentAnimationSet,
+    now: f64,
+    held: &mut HeldAnimations,
+) {
+    if held.is_empty() {
+        return;
+    }
+    for (key, animation) in endless_animations(&mut animations.sets.write()) {
+        if let AnimationState::Paused(progress) = animation.state &&
+            held.contains(&(key.clone(), animation.name.clone()))
+        {
+            animation.started_at = now - animation.duration * progress;
+            animation.state = AnimationState::Running;
+        }
+    }
+    held.clear();
+}
+
+fn endless_animations(
+    sets: &mut style::FxHashMap<AnimationSetKey, ElementAnimationSet>,
+) -> impl Iterator<Item = (&AnimationSetKey, &mut Animation)> {
+    sets.iter_mut()
+        .flat_map(|(key, set)| set.animations.iter_mut().map(move |animation| (key, animation)))
+        .filter(|(_, animation)| {
+            matches!(
+                animation.iteration_state,
+                KeyframesIterationState::Infinite(..)
+            )
+        })
+}
+
+/// BLITZ: how many seconds into its iteration an animation stands still.
+fn held_position(elapsed: f64, duration: f64) -> f64 {
+    /// Restyling adds this to the time and takes it off again. Only coarse steps survive that, and
+    /// any difference would count as a change of the page.
+    const STEPS_PER_SECOND: f64 = 1024.0;
+    // The script is late to start the next iteration, and until then the end of this one shows.
+    ((elapsed * STEPS_PER_SECOND).round() / STEPS_PER_SECOND).min(duration)
 }

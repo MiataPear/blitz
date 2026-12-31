@@ -1,7 +1,8 @@
 # servo-pixels 0.9.0, patched for Blitz
 
 A copy of [`servo-pixels` 0.9.0](https://crates.io/crates/servo-pixels/0.9.0) (MPL-2.0), without its
-tests and benchmarks, with two changes for large pictures.
+tests and benchmarks, with two changes for large pictures. `animations.rs` has nothing to do with
+pictures: it lets `servo-layout` and `servo-paint` tell each other about animations, because both use this crate.
 
 ## Smaller than the original
 
@@ -20,4 +21,4 @@ moment it takes to decode. The 64 MiB of pixels used last stay ready, all pages 
 This needs Servo's single-process mode, the only one Blitz uses.
 
 Every change is marked `BLITZ` in `lib.rs`, `decoding.rs` and `pictures.rs`. To move to a new Servo version, copy the
-published crate over this folder and make them again.
+published crate over this folder, keep `animations.rs` and `pictures.rs`, and make them again.

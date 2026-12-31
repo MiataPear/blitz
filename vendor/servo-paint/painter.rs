@@ -505,6 +505,7 @@ impl Painter {
         if pause {
             self.animations_paused_at.set(Some(Instant::now()));
             self.draw_paused_animations.set(true);
+            pixels::set_animations_rest(true);
         }
         pause
     }
@@ -537,6 +538,11 @@ impl Painter {
         if self.animations_paused_at.take().is_none() {
             return;
         }
+        pixels::set_animations_rest(false);
+        // Layout paused the endless ones, so no page asks for frames. One layout starts them again.
+        self.send_to_constellation(EmbedderToConstellationMessage::TickAnimation(
+            self.webview_renderers.keys().copied().collect(),
+        ));
         let mut start = false;
         for webview_renderer in self.webview_renderers.values() {
             start |= self
@@ -1013,7 +1019,10 @@ impl Painter {
         {
             return;
         }
-        self.keep_animating(ANIMATE_AFTER_CHANGE);
+        // BLITZ: pausing the endless animations of a page also ends up here, as having none.
+        if animation_state != embedder_traits::AnimationState::NoAnimationsPresent {
+            self.keep_animating(ANIMATE_AFTER_CHANGE);
+        }
         let Some(webview_renderer) = self.webview_renderers.get(&webview_id) else {
             return;
         };
@@ -1204,11 +1213,13 @@ impl Painter {
 
         // BLITZ: the page changed while its animations were paused. What it shows now may start
         // out invisible and fade in, so animate again. The last frame before the pause arrives
-        // late and does not count.
+        // late and does not count. Neither does a page that only has endless animations: it sends
+        // their next frame whenever one of its timers runs, and would never rest.
         if self
             .animations_paused_at
             .get()
-            .is_some_and(|at| at.elapsed() >= LAST_FRAME_ARRIVES)
+            .is_some_and(|at| at.elapsed() >= LAST_FRAME_ARRIVES) &&
+            pixels::has_ending_animation()
         {
             self.keep_animating(ANIMATE_AFTER_CHANGE);
         }
