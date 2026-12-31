@@ -135,10 +135,10 @@ pub(crate) mod tests {
         assert!(temp.store.load(FilterList::Trackers).is_none());
 
         let arch = std::env::consts::ARCH;
-        assert_eq!(
-            temp.files(),
-            [format!("easylist.{arch}.dat"), "easylist.txt".to_string()]
-        );
+        // Which name sorts first depends on the processor.
+        let mut expected = [format!("easylist.{arch}.dat"), "easylist.txt".to_string()];
+        expected.sort();
+        assert_eq!(temp.files(), expected);
     }
 
     #[test]
