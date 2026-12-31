@@ -95,6 +95,8 @@ blitz-voice = { path = "crates/blitz-voice" }
 [patch.crates-io]
 servo-paint = { path = "vendor/servo-paint" }
 servo-layout = { path = "vendor/servo-layout" }
+servo-script = { path = "vendor/servo-script" }
+stylo = { path = "vendor/stylo" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
