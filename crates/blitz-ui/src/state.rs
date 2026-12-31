@@ -10,9 +10,9 @@ pub(crate) use shortcuts::ShownTile;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_config::{SearchEngine, Shortcut};
 use blitz_runtime::blitz_core::TabId;
+use blitz_runtime::{BrowserCommand, ZoomStep};
 
 use crate::agent::{AgentCommand, AgentEvent, StepState, Task, TaskStatus};
 use crate::butterfly::{self, Mood};
@@ -1389,6 +1389,7 @@ impl Ui {
                     .collect(),
             )
         };
+        let zoom = |step| Some(vec![UiCommand::Browser(BrowserCommand::Zoom(step))]);
         match key {
             Key::Tab if mods.ctrl => {
                 let count = model.tabs.len();
@@ -1430,6 +1431,10 @@ impl Ui {
                     Some(Vec::new())
                 }
                 ('b', true) => Some(vec![UiCommand::ShowBookmarksBar(!model.show_bookmarks_bar)]),
+                // On many keyboards + needs Shift, so = counts too.
+                ('+' | '=', _) => zoom(ZoomStep::In),
+                ('-' | '_', _) => zoom(ZoomStep::Out),
+                ('0', false) => zoom(ZoomStep::Reset),
                 ('1'..='9', false) => {
                     let index = c.to_digit(10)? as usize - 1;
                     // Ctrl+9 jumps to the last tab, as in other browsers.
@@ -1935,6 +1940,7 @@ impl Ui {
             RowAction::ToggleBookmarksBar => {
                 return vec![UiCommand::ShowBookmarksBar(!model.show_bookmarks_bar)];
             }
+            RowAction::Zoom(step) => return vec![UiCommand::Browser(BrowserCommand::Zoom(step))],
             RowAction::ToggleReducedMotion => {
                 self.state.reduced_motion = !self.state.reduced_motion;
             }

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use blitz_runtime::blitz_core::{TabId, TabState};
 use blitz_runtime::blitz_storage::{Bookmark, Chat};
-use blitz_runtime::{BrowserCommand, TabSnapshot};
+use blitz_runtime::{BrowserCommand, TabSnapshot, ZoomStep};
 use blitz_ui::{
     Agent, AgentCommand, AgentEvent, AiNotice, AiQuote, AiStatus, Approval, Artwork, ChatCommand,
     ChatEvent, ConnectRequest, ConnectStatus, ContextMenu, CursorStyle, EXPENSES_URL, ExpensesPage,
@@ -2257,4 +2257,35 @@ fn bookmarking_a_page_animates_the_star_once() {
     assert!(paint_at(&mut app, 0).is_some());
     let done = paint_at(&mut app, 300);
     assert!(done.is_none(), "filled in under 300 ms");
+}
+
+#[test]
+fn a_page_can_be_zoomed_with_keys_and_from_the_menu() {
+    let zoom = |step| vec![UiCommand::Browser(BrowserCommand::Zoom(step))];
+    let mut app = Harness::new(&["https://example.com"]);
+    app.model.zoom_percent = Some(110);
+    let shift = Modifiers {
+        shift: true,
+        ..CTRL
+    };
+    assert_eq!(app.key(Key::Char('='), CTRL), zoom(ZoomStep::In));
+    assert_eq!(app.key(Key::Char('+'), shift), zoom(ZoomStep::In));
+    assert_eq!(app.key(Key::Char('-'), CTRL), zoom(ZoomStep::Out));
+    assert_eq!(app.key(Key::Char('0'), CTRL), zoom(ZoomStep::Reset));
+
+    app.click(Target::Menu);
+    let popover = app.ui.scene().popover.as_ref().expect("menu");
+    let reset = popover
+        .rows
+        .iter()
+        .position(|row| row.label == "Reset zoom");
+    let reset = reset.expect("zoom rows on a web page");
+    assert_eq!(popover.rows[reset].detail, "110%");
+    assert_eq!(app.click(Target::Row(reset - 2)), zoom(ZoomStep::In));
+    assert_eq!(app.ui.state.open_popover(), Some(PopoverKind::Menu));
+
+    app.model.zoom_percent = None;
+    app.layout();
+    let popover = app.ui.scene().popover.as_ref().expect("menu");
+    assert!(popover.rows.iter().all(|row| row.label != "Reset zoom"));
 }

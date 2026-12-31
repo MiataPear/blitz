@@ -11,9 +11,9 @@ mod expenses;
 mod shortcuts;
 
 use accesskit::Role;
-use blitz_runtime::BrowserCommand;
 use blitz_runtime::blitz_config::SearchEngine;
 use blitz_runtime::blitz_core::TabId;
+use blitz_runtime::{BrowserCommand, ZoomStep};
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use taffy::prelude::*;
 
@@ -200,6 +200,7 @@ pub enum RowAction {
     ShowSearchEngines,
     SetSearchEngine(SearchEngine),
     ToggleBookmarksBar,
+    Zoom(ZoomStep),
     ToggleReducedMotion,
     ToggleMinimalShortcuts,
     ToggleWallpaper,
@@ -1598,13 +1599,19 @@ fn popover_spec(
             width: 360.0,
             entries: Vec::new(),
         },
-        PopoverKind::Menu => PopoverSpec {
-            has_header: false,
-            title: "Blitz".to_string(),
-            subtitle: "",
-            empty: "",
-            width: 300.0,
-            entries: vec![
+        PopoverKind::Menu => {
+            let zoom = model.zoom_percent.map(|percent| {
+                let zoom = |label, trail: String, step| {
+                    row(label, trail, None, None, None, RowAction::Zoom(step))
+                };
+                [
+                    PopoverEntry::Separator,
+                    zoom("Zoom in", ZOOM_IN_KEYS.to_string(), ZoomStep::In),
+                    zoom("Zoom out", ZOOM_OUT_KEYS.to_string(), ZoomStep::Out),
+                    zoom("Reset zoom", format!("{percent}%"), ZoomStep::Reset),
+                ]
+            });
+            let mut entries = vec![
                 row(
                     "New tab",
                     NEW_TAB_KEYS.to_string(),
@@ -1637,6 +1644,9 @@ fn popover_spec(
                     None,
                     RowAction::ShowDownloads,
                 ),
+            ];
+            entries.extend(zoom.into_iter().flatten());
+            entries.extend([
                 PopoverEntry::Separator,
                 row(
                     "Search engine",
@@ -1664,8 +1674,16 @@ fn popover_spec(
                 ),
                 PopoverEntry::Separator,
                 row("Exit", String::new(), None, None, None, RowAction::Quit),
-            ],
-        },
+            ]);
+            PopoverSpec {
+                has_header: false,
+                title: "Blitz".to_string(),
+                subtitle: "",
+                empty: "",
+                width: 300.0,
+                entries,
+            }
+        }
         PopoverKind::SearchEngines => PopoverSpec {
             has_header: true,
             title: "Search engine".to_string(),
@@ -1894,6 +1912,16 @@ const DOWNLOADS_KEYS: &str = if cfg!(target_os = "macos") {
     "⌘J"
 } else {
     "Ctrl+J"
+};
+const ZOOM_IN_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘+"
+} else {
+    "Ctrl++"
+};
+const ZOOM_OUT_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘−"
+} else {
+    "Ctrl+−"
 };
 const REFRESH_KEYS: &str = if cfg!(target_os = "macos") {
     "⌘R"

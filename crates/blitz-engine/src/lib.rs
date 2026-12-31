@@ -171,6 +171,9 @@ pub trait WebEngine {
     /// Update the `HiDPI` scale factor for all live WebViews.
     fn set_scale_factor(&mut self, _scale: f32) {}
 
+    /// Lay out the page in `tab_id` at `percent` of its normal size, if it is live.
+    fn set_page_zoom(&mut self, _tab_id: TabId, _percent: u16) {}
+
     /// Whether this engine paints live web content directly into the viewport.
     fn paints_page(&self) -> bool {
         false
@@ -257,6 +260,7 @@ pub struct MockEngine {
 struct MockView {
     url: String,
     viewport: ViewportRect,
+    zoom_percent: u16,
 }
 
 impl MockEngine {
@@ -342,9 +346,21 @@ impl MockEngine {
     pub fn current_url(&self, tab_id: TabId) -> Option<&str> {
         self.views.get(&tab_id).map(|v| v.url.as_str())
     }
+
+    /// The zoom of a mock WebView, in percent.
+    #[must_use]
+    pub fn page_zoom(&self, tab_id: TabId) -> Option<u16> {
+        self.views.get(&tab_id).map(|v| v.zoom_percent)
+    }
 }
 
 impl WebEngine for MockEngine {
+    fn set_page_zoom(&mut self, tab_id: TabId, percent: u16) {
+        if let Some(view) = self.views.get_mut(&tab_id) {
+            view.zoom_percent = percent;
+        }
+    }
+
     fn has_typed_text(&self, tab_id: TabId) -> bool {
         self.typed_text == Some(tab_id)
     }
@@ -369,6 +385,7 @@ impl WebEngine for MockEngine {
             MockView {
                 url: normalized,
                 viewport,
+                zoom_percent: 100,
             },
         );
         Ok(())

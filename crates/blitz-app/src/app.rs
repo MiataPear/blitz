@@ -1016,7 +1016,11 @@ impl App {
                                     | 'b'
                                     | '['
                                     | ']'
-                                    | '1'..='9'
+                                    | '+'
+                                    | '='
+                                    | '-'
+                                    | '_'
+                                    | '0'..='9'
                             )
                         ));
                 if is_browser_shortcut {
@@ -1118,7 +1122,9 @@ fn ui_key(event: &KeyEvent, shortcut: bool) -> Option<UiKey> {
             let typed = text.chars().next().map(|c| c.to_ascii_lowercase());
             // On layouts without Latin letters, fall back to the key's US position.
             typed
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '[' | ']'))
+                .filter(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '[' | ']' | '+' | '=' | '-' | '_')
+                })
                 .or_else(|| physical_letter(event.physical_key))
                 .map(UiKey::Char)
         }

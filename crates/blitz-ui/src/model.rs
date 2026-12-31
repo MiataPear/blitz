@@ -66,6 +66,8 @@ pub struct PageError {
 pub struct UiModel {
     pub tabs: Vec<TabSnapshot>,
     pub active_tab: Option<TabId>,
+    /// Size of the active page in percent, or `None` if it is not a web page.
+    pub zoom_percent: Option<u16>,
     /// Oldest first, so the bar grows to the right.
     pub bookmarks: Vec<Bookmark>,
     pub history: Vec<HistoryEntry>,
@@ -106,6 +108,7 @@ impl UiModel {
     pub fn apply_snapshot(&mut self, snapshot: BrowserSnapshot) {
         self.tabs = snapshot.tabs;
         self.active_tab = snapshot.active_tab;
+        self.zoom_percent = snapshot.zoom_percent;
         self.search_engine = snapshot.search_engine;
         self.protection = Protection {
             connected: snapshot.protection.connected,

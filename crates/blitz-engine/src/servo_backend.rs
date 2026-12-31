@@ -618,6 +618,13 @@ mod live {
             }
         }
 
+        fn set_page_zoom(&mut self, tab_id: TabId, percent: u16) {
+            if let Some(webview) = self.views.get(&tab_id) {
+                // Does nothing if the page has this zoom already.
+                webview.set_page_zoom(f32::from(percent) / 100.0);
+            }
+        }
+
         fn paints_page(&self) -> bool {
             true
         }
