@@ -1019,7 +1019,10 @@ impl Painter {
         {
             return;
         }
-        self.keep_animating(ANIMATE_AFTER_CHANGE);
+        // BLITZ: pausing the endless animations of a page also ends up here, as having none.
+        if animation_state != embedder_traits::AnimationState::NoAnimationsPresent {
+            self.keep_animating(ANIMATE_AFTER_CHANGE);
+        }
         let Some(webview_renderer) = self.webview_renderers.get(&webview_id) else {
             return;
         };
