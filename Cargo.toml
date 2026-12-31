@@ -89,6 +89,7 @@ blitz-voice = { path = "crates/blitz-voice" }
 # Servo cannot free WebRender's caches on its own. See vendor/servo-paint/README.md.
 [patch.crates-io]
 servo-paint = { path = "vendor/servo-paint" }
+servo-pixels = { path = "vendor/servo-pixels" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
