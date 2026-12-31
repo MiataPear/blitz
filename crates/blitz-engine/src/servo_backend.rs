@@ -57,8 +57,8 @@ mod live {
         LoadStatus, Location, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent,
         MouseMoveEvent, NamedKey, OffscreenRenderingContext, Opts, Preferences, RenderingContext,
         SelectElement, SelectElementOption, SelectElementOptionOrOptgroup, Servo, ServoBuilder,
-        ServoUrl, TraversalId, WebResourceLoad, WebResourceRequest, WebResourceResponse, WebView,
-        WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint,
+        ServoUrl, TraversalId, UserAgentPlatform, WebResourceLoad, WebResourceRequest,
+        WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WebViewId, WebViewPoint,
     };
     use url::Url;
 
@@ -2357,7 +2357,8 @@ mod live {
             dom_webxr_openxr_enabled: false,
             dom_webxr_hands_enabled: false,
             embedder_name: "Blitz".to_string(),
-            user_agent: compatibility_user_agent().to_string(),
+            // Sites choose what to send by this name. An older one gets older pages, as on Google.
+            user_agent: UserAgentPlatform::default().to_user_agent_string(),
             // Works only with the copies of Servo in `vendor`.
             layout_css_container_queries_enabled: true,
             shell_background_color_rgba: PAGE_CANVAS_RGBA,
@@ -2369,16 +2370,6 @@ mod live {
             prefs.user_agent = ua;
         }
         prefs
-    }
-
-    const fn compatibility_user_agent() -> &'static str {
-        if cfg!(target_os = "macos") {
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:109.0) Gecko/20100101 Firefox/109.0"
-        } else if cfg!(target_os = "windows") {
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/109.0"
-        } else {
-            "Mozilla/5.0 (X11; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/109.0"
-        }
     }
 
     fn map_resource_kind(
