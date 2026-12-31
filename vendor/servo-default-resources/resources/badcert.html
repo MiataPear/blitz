@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Connection isn’t safe</title>
+<style>
+  html { height: 100%; background: #101114; }
+  body { min-height: 100%; margin: 0; padding: 32px 40px; box-sizing: border-box; display: flex;
+    flex-direction: column; align-items: center; justify-content: center; text-align: center;
+    color: #b0b2bd; font: 14px/21px Inter, system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+  h1 { margin: 0 0 12px; color: #f6f5f2; font-size: 28px; line-height: 36px; font-weight: 500;
+    max-width: 100%; overflow-wrap: anywhere; }
+  p { margin: 0; max-width: 520px; }
+  button { height: 40px; margin: 24px 5px 0; padding: 0 18px; border: 0; border-radius: 14px;
+    background: #f6f5f2; color: #101114; font: inherit; font-weight: 500; cursor: pointer; }
+  button:hover { background: #e3e2df; }
+  button.second { background: #26272c; color: #f6f5f2; }
+  button.second:hover { background: #33343a; }
+  button:focus-visible { outline: 2px solid #f6f5f2; outline-offset: 2px; }
+  .picture { margin-bottom: 18px; }
+  /* A small frame inside another page. */
+  @media (max-height: 260px) { .picture { display: none } h1 { font-size: 16px; line-height: 22px }
+    button { margin-top: 12px } body { padding: 8px } }
+</style>
+</head>
+<body>
+<svg class="picture" width="72" height="72" viewBox="0 0 72 72" fill="none" stroke="#f2b84b"
+  stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path
+  d="M36 11 L64 60 L8 60 Z M36 29 L36 43 M36 51 L36 51.5"/></svg>
+<h1 id="title">The connection isn’t safe</h1>
+<p id="detail">The site couldn’t prove that it is the one you asked for. Someone may be trying to read
+or change what you see, or the site may be set up wrong. Blitz stopped before sending anything.</p>
+<p style="margin-top: 12px">If this happens on many sites, check the date and time of your computer.</p>
+<div><button id="back">Go back</button><button id="retry" class="second">Try again</button></div>
+<script>
+  // There is no way past this page on purpose. Servo offers fields for the reason, the
+  // certificate and a secret that makes it accept that certificate. None of them are used.
+  if (location.hostname) {
+    document.getElementById("title").textContent = `The connection to ${location.hostname} isn’t safe`;
+  }
+  const back = document.getElementById("back");
+  const retry = document.getElementById("retry");
+  if (history.length > 1) {
+    back.onclick = () => history.back();
+  } else {
+    back.remove();
+    retry.className = "";
+  }
+  retry.onclick = () => location.reload();
+</script>
+</body>
+</html>

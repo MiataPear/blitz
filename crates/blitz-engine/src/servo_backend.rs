@@ -911,6 +911,20 @@ mod live {
             fn wake(&self) {}
         }
 
+        /// Both pages come from vendor/servo-default-resources. Servo's own certificate page can accept
+        /// the certificate, so it must not come back with a new Servo version.
+        #[test]
+        fn there_is_no_way_past_a_bad_certificate() {
+            let page = servo::resources::read_string(servo::resources::Resource::BadCertHTML);
+            assert!(page.contains("isn’t safe"));
+            for unwanted in ["${secret}", "${bytes}", "${reason}", "allowcert"] {
+                assert!(!page.contains(unwanted), "found {unwanted}");
+            }
+            let page = servo::resources::read_string(servo::resources::Resource::NetErrorHTML);
+            assert!(page.contains("Try again"));
+            assert_eq!(page.matches("${reason}").count(), 1);
+        }
+
         /// Serve a page with an ad frame. Returns its address and the paths that were asked for.
         fn serve_page_with_ad_frame() -> (Url, mpsc::Receiver<String>) {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
