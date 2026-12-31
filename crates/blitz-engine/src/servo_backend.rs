@@ -45,10 +45,11 @@ mod live {
     use euclid::Scale;
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
     use servo::{
-        ClipboardAction, ClipboardDelegate, Cursor, EventLoopWaker, ImeEvent, InputEvent, JSValue,
-        Key, KeyState, LoadStatus, Modifiers, OffscreenRenderingContext, Opts, Preferences,
-        RenderingContext, Servo, ServoBuilder, WebResourceLoad, WebResourceResponse, WebView,
-        WebViewBuilder, WebViewDelegate, WebViewId,
+        ClipboardAction, ClipboardDelegate, Cursor, DeviceIntPoint, DeviceIntRect, DeviceIntSize,
+        EventLoopWaker, ImeEvent, InputEvent, JSValue, Key, KeyState, LoadStatus, Modifiers,
+        OffscreenRenderingContext, Opts, Preferences, RenderingContext, ScreenGeometry, Servo,
+        ServoBuilder, WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder,
+        WebViewDelegate, WebViewId,
     };
     use url::Url;
 
@@ -93,6 +94,7 @@ mod live {
         active_cursor: Cell<PageCursor>,
         /// Pages someone typed into. A page is taken off once it says that no text is left.
         typed_into: RefCell<HashSet<WebViewId>>,
+        screen: Cell<Option<ScreenGeometry>>,
     }
 
     impl SharedState {
@@ -106,6 +108,7 @@ mod live {
                 events: RefCell::new(Vec::new()),
                 active_cursor: Cell::new(PageCursor::Default),
                 typed_into: RefCell::new(HashSet::new()),
+                screen: Cell::new(None),
             }
         }
 
@@ -128,6 +131,11 @@ mod live {
     }
 
     impl WebViewDelegate for BlitzWebViewDelegate {
+        /// Without this, `screen.width` is 0 and sites take Blitz for a phone.
+        fn screen_geometry(&self, _webview: WebView) -> Option<ScreenGeometry> {
+            self.shared.screen.get()
+        }
+
         fn notify_new_frame_ready(&self, webview: WebView) {
             if let Some(tab_id) = self.shared.tab_for(&webview) {
                 self.shared.push(EngineEvent::NewFrameReady { tab_id });
@@ -304,6 +312,29 @@ mod live {
         /// Attach a clipboard bridge so Copy/Cut/Paste work inside web pages.
         pub fn set_clipboard_delegate(&mut self, delegate: Rc<dyn ClipboardDelegate>) {
             self.clipboard_delegate = Some(delegate);
+        }
+
+        /// Tell pages the size of the screen, and where on it the window is, in physical pixels.
+        ///
+        /// The space a menu bar or dock takes is not known, so all of the screen counts as free.
+        pub fn set_screen(
+            &self,
+            screen: dpi::PhysicalSize<u32>,
+            position: dpi::PhysicalPosition<i32>,
+            window: dpi::PhysicalSize<u32>,
+        ) {
+            let size = |size: dpi::PhysicalSize<u32>| {
+                let size = size.cast::<i32>();
+                DeviceIntSize::new(size.width, size.height)
+            };
+            self.shared.screen.set(Some(ScreenGeometry {
+                size: size(screen),
+                available_size: size(screen),
+                window_rect: DeviceIntRect::from_origin_and_size(
+                    DeviceIntPoint::new(position.x, position.y),
+                    size(window),
+                ),
+            }));
         }
 
         /// Whether the currently active tab holds a live Servo `WebView` to composite.

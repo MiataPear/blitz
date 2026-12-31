@@ -325,6 +325,17 @@ impl App {
     fn follow_screen(&mut self) {
         let window = self.shell.as_ref().map(|shell| &shell.window);
         let screen = window.and_then(Window::current_monitor);
+        #[cfg(feature = "servo-backend")]
+        if let (Some(window), Some(screen)) = (window, &screen) {
+            // The window's place counts from the corner of this screen.
+            let corner = screen.position();
+            let at = window.outer_position().unwrap_or(corner);
+            self.backend.set_screen(
+                screen.size(),
+                PhysicalPosition::new(at.x - corner.x, at.y - corner.y),
+                window.outer_size(),
+            );
+        }
         self.pace
             .follow(screen.and_then(|screen| screen.refresh_rate_millihertz()));
     }

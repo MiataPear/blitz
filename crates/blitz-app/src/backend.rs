@@ -386,6 +386,19 @@ impl Backend {
         }
     }
 
+    /// Tell pages about the screen, and where on it the window is.
+    #[cfg(feature = "servo-backend")]
+    pub fn set_screen(
+        &mut self,
+        screen: winit::dpi::PhysicalSize<u32>,
+        position: winit::dpi::PhysicalPosition<i32>,
+        window: winit::dpi::PhysicalSize<u32>,
+    ) {
+        if let Some(EngineController::Servo(ctrl)) = self.controller.as_mut() {
+            ctrl.engine_mut().set_screen(screen, position, window);
+        }
+    }
+
     /// Put a background tab to sleep if Blitz uses too much memory. Says whether it did.
     #[cfg(feature = "servo-backend")]
     pub fn sleep_tab_over_budget(&mut self) -> bool {
