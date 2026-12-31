@@ -56,8 +56,8 @@ mod live {
         ViewportRect, WebEngine,
     };
 
-    /// Blitz's dark page surface color (`#141517`) so Servo clears without a white flash.
-    const DARK_SURFACE_RGBA: [f64; 4] = [20.0 / 255.0, 21.0 / 255.0, 23.0 / 255.0, 1.0];
+    /// What is behind a page that sets no background. Such pages count on white: their text is black.
+    const PAGE_BACKGROUND_RGBA: [f64; 4] = [1.0; 4];
 
     static RUSTLS_INIT: Once = Once::new();
 
@@ -670,7 +670,7 @@ mod live {
             dom_webxr_hands_enabled: false,
             embedder_name: "Blitz".to_string(),
             user_agent: compatibility_user_agent().to_string(),
-            shell_background_color_rgba: DARK_SURFACE_RGBA,
+            shell_background_color_rgba: PAGE_BACKGROUND_RGBA,
             ..Preferences::default()
         };
         if let Ok(ua) = std::env::var("BLITZ_USER_AGENT")
