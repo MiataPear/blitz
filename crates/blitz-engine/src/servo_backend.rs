@@ -229,8 +229,14 @@ mod live {
             });
             if matches!(verdict, Verdict::Block(_)) {
                 let blocked_url = req.url.clone().into_url();
-                load.intercept(WebResourceResponse::new(blocked_url))
-                    .cancel();
+                let blocked = load.intercept(WebResourceResponse::new(blocked_url));
+                if kind == ResourceKind::Subdocument {
+                    // Servo never finishes a cancelled frame, so the page around it would load
+                    // forever. Answer with an empty page instead.
+                    blocked.finish();
+                } else {
+                    blocked.cancel();
+                }
                 self.shared.push(EngineEvent::ContentBlocked);
             }
         }
@@ -879,6 +885,132 @@ mod live {
             Cursor::NeResize | Cursor::SwResize | Cursor::NeswResize => PageCursor::ResizeNESW,
             Cursor::NwResize | Cursor::SeResize | Cursor::NwseResize => PageCursor::ResizeNWSE,
             _ => PageCursor::Default,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use blitz_adblock::{CompiledList, FilterList};
+        use blitz_config::BlitzConfig;
+
+        use super::*;
+
+        #[derive(Clone)]
+        struct TestWaker;
+
+        impl EventLoopWaker for TestWaker {
+            fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+                Box::new(self.clone())
+            }
+            fn wake(&self) {}
+        }
+
+        /// Serve a page with an ad frame. Returns its address and the paths that were asked for.
+        fn serve_page_with_ad_frame() -> (Url, mpsc::Receiver<String>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!("http://{}/", listener.local_addr().expect("address"));
+            let (seen, paths) = mpsc::channel();
+            // Ends with the test process.
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut lines = BufReader::new(&stream).lines();
+                    let Some(Ok(request)) = lines.next() else {
+                        continue;
+                    };
+                    // Read the headers too, or closing the connection could reset it.
+                    while lines
+                        .next()
+                        .is_some_and(|line| line.is_ok_and(|line| !line.is_empty()))
+                    {
+                    }
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let body = if path == "/" {
+                        "<!doctype html><title>waiting</title>\
+                         <script>onload = () => { document.title = 'loaded'; };</script>\
+                         <p>Story</p><iframe src='/ad-frame'></iframe>"
+                    } else {
+                        "<!doctype html><p>Ad</p>"
+                    };
+                    let _ = seen.send(path);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            });
+            (Url::parse(&url).expect("url"), paths)
+        }
+
+        // Servo can start only once per process, so keep live checks in this one test.
+        #[test]
+        #[cfg_attr(
+            not(target_os = "macos"),
+            ignore = "needs a display/GL connection; run explicitly with --ignored"
+        )]
+        fn a_page_with_a_blocked_frame_finishes_loading() {
+            ensure_crypto_provider();
+            let mut config = BlitzConfig::default();
+            config.security.https_first = false;
+            let servo = ServoBuilder::default()
+                .opts(build_low_ram_opts())
+                .preferences(build_low_ram_preferences(&EngineConfig::from(
+                    &config.security,
+                )))
+                .event_loop_waker(Box::new(TestWaker))
+                .build();
+
+            let shared = Rc::new(SharedState::new());
+            let blocker = Rc::new(ContentBlocker::default());
+            let rules = "/ad-frame$subdocument".to_string();
+            blocker
+                .load(&CompiledList::compile(FilterList::Ads, rules))
+                .expect("load rules");
+            *shared.blocker.borrow_mut() = Rc::clone(&blocker);
+
+            let (url, paths) = serve_page_with_ad_frame();
+            let surface = servo::SoftwareRenderingContext::new(dpi::PhysicalSize::new(320, 240))
+                .expect("software surface");
+            let webview = WebViewBuilder::new(&servo, Rc::new(surface))
+                .url(url)
+                .delegate(Rc::new(BlitzWebViewDelegate {
+                    shared,
+                    on_frame_ready: Rc::new(|| {}),
+                }))
+                .build();
+            webview.show();
+
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while webview.load_status() != LoadStatus::Complete
+                || webview.page_title().as_deref() != Some("loaded")
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "still loading: {:?}, title {:?}, {} blocked",
+                    webview.load_status(),
+                    webview.page_title(),
+                    blocker.blocked(FilterList::Ads)
+                );
+                servo.spin_event_loop();
+                thread::sleep(Duration::from_millis(5));
+            }
+
+            assert_eq!(blocker.blocked(FilterList::Ads), 1);
+            let asked: Vec<String> = paths.try_iter().collect();
+            assert!(asked.contains(&"/".to_string()));
+            assert!(
+                !asked.contains(&"/ad-frame".to_string()),
+                "the ad was downloaded"
+            );
         }
     }
 }
