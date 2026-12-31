@@ -2,7 +2,7 @@
 
 A copy of [`servo-pixels` 0.9.0](https://crates.io/crates/servo-pixels/0.9.0) (MPL-2.0), without its
 tests and benchmarks, with two changes for large pictures. `animations.rs` has nothing to do with
-pictures: it lets `servo-layout` tell `servo-paint` about animations, because both use this crate.
+pictures: it lets `servo-layout` and `servo-paint` tell each other about animations, because both use this crate.
 
 ## Smaller than the original
 
