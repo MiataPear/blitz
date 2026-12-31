@@ -2358,6 +2358,8 @@ mod live {
             dom_webxr_hands_enabled: false,
             embedder_name: "Blitz".to_string(),
             user_agent: compatibility_user_agent().to_string(),
+            // Works only with the copies of Servo in `vendor`.
+            layout_css_container_queries_enabled: true,
             shell_background_color_rgba: PAGE_CANVAS_RGBA,
             ..Preferences::default()
         };

@@ -3,6 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #![cfg_attr(crown, feature(register_tool))]
+// Blitz: Cargo shows the warnings of crates in this folder, unlike those of downloaded ones.
+#![allow(warnings)]
 #![deny(unsafe_code)]
 #![doc = "The script crate contains all matters DOM."]
 // Register the linter `crown`, which is the Servo-specific linter for the script crate.

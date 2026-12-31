@@ -8,6 +8,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use accesskit::{ActionRequest, Node};
@@ -89,6 +90,7 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
+use crate::container_queries::{CONTAINER_PATIENCE, measure_containers};
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
 use crate::display_list::{
     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
@@ -173,6 +175,10 @@ pub struct LayoutThread {
     /// Whether or not this [`LayoutImpl`]'s [`Device`] has changed since the last restyle.
     /// If it has, a restyle is pending.
     device_has_changed: bool,
+
+    /// Blitz: whether this document ever had a container for size queries. Without one there is
+    /// nothing to measure after layout.
+    has_size_containers: Cell<bool>,
 
     /// Is this the first reflow in this LayoutThread?
     have_ever_generated_display_list: Cell<bool>,
@@ -921,6 +927,7 @@ impl LayoutThread {
             image_cache: config.image_cache,
             font_context: config.font_context,
             have_added_user_agent_stylesheets: false,
+            has_size_containers: Cell::new(false),
             have_ever_generated_display_list: Cell::new(false),
             last_display_list_was_empty: Cell::new(true),
             device_has_changed: false,
@@ -1382,6 +1389,7 @@ impl LayoutThread {
             parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
             parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
             device_size: reflow_request.viewport_details.device_size.cast_unit(),
+            has_size_containers: AtomicBool::new(false),
         };
 
         let restyle = reflow_request
@@ -1389,19 +1397,99 @@ impl LayoutThread {
             .as_ref()
             .expect("Should not get here if there is not restyle.");
 
+        let original_dirty_root = unsafe {
+            ServoLayoutNode::new(&restyle.dirty_root.unwrap())
+                .as_element()
+                .unwrap()
+                .dangerous_style_element()
+        };
+        let damage_from_environment = if device_has_changed {
+            LayoutDamage::Relayout
+        } else {
+            LayoutDamage::empty()
+        };
+
+        let Some(mut reflow_phases_run) = self.style_and_layout_once(
+            &layout_context,
+            rayon_pool,
+            root_element,
+            original_dirty_root,
+            damage_from_environment,
+            accessibility_damage.as_deref_mut(),
+        ) else {
+            layout_context.style_context.stylist.rule_tree().maybe_gc();
+            return Default::default();
+        };
+
+        // Blitz: styles inside a container depend on its size, which is only known now. So measure
+        // the containers, and go on until their sizes stay the same. As a size doesn't depend on
+        // what is inside, each round settles one more level of nested containers. Where that
+        // doesn't hold, `patience` ends it.
+        let mut settled_levels = 0;
+        let mut patience = CONTAINER_PATIENCE;
+        let mut ran_layout = reflow_phases_run.contains(ReflowPhasesRun::RanLayout);
+        while ran_layout {
+            if layout_context.has_size_containers.load(Ordering::Relaxed) {
+                self.has_size_containers.set(true);
+            }
+            if !self.has_size_containers.get() {
+                break;
+            }
+            if patience == 0 {
+                // Measuring marks what to style, so don't do that without styling it.
+                warn!("The sizes of containers in {} don't settle", self.url);
+                break;
+            }
+            let Some(level) = measure_containers(dangerous_root_element) else {
+                break;
+            };
+            if level > settled_levels {
+                settled_levels = level;
+            } else {
+                patience -= 1;
+            }
+            let phases = self
+                .style_and_layout_once(
+                    &layout_context,
+                    rayon_pool,
+                    root_element,
+                    dangerous_root_element,
+                    LayoutDamage::empty(),
+                    accessibility_damage.as_deref_mut(),
+                )
+                .unwrap_or(ReflowPhasesRun::empty());
+            ran_layout = phases.contains(ReflowPhasesRun::RanLayout);
+            reflow_phases_run.insert(phases);
+        }
+
+        // GC the rule tree if some heuristics are met.
+        layout_context.style_context.stylist.rule_tree().maybe_gc();
+
+        let iframe_sizes = std::mem::take(&mut *layout_context.iframe_sizes.lock());
+        (
+            reflow_phases_run,
+            iframe_sizes,
+            stylist_update.changed_web_fonts,
+        )
+    }
+
+    /// Blitz: the part of [`Self::restyle_and_build_trees`] that can run more than once in a reflow.
+    /// Returns `None` if there was nothing to style.
+    fn style_and_layout_once<'dom>(
+        &self,
+        layout_context: &LayoutContext<'_>,
+        rayon_pool: Option<&rayon::ThreadPool>,
+        root_element: ServoLayoutElement<'dom>,
+        original_dirty_root: ServoDangerousStyleElement<'dom>,
+        damage_from_environment: LayoutDamage,
+        mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
+    ) -> Option<ReflowPhasesRun> {
         let recalc_style_traversal;
         let dirty_root;
         {
             let _span = profile_traits::trace_span!("Styling").entered();
 
-            let original_dirty_root = unsafe {
-                ServoLayoutNode::new(&restyle.dirty_root.unwrap())
-                    .as_element()
-                    .unwrap()
-                    .dangerous_style_element()
-            };
-
-            recalc_style_traversal = RecalcStyle::new(&layout_context);
+            recalc_style_traversal = RecalcStyle::new(layout_context);
             let token = {
                 let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
                     &recalc_style_traversal,
@@ -1410,20 +1498,13 @@ impl LayoutThread {
             };
 
             if !token.should_traverse() {
-                layout_context.style_context.stylist.rule_tree().maybe_gc();
-                return Default::default();
+                return None;
             }
 
             dirty_root = driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
         }
 
         let root_node = root_element.as_node();
-        let damage_from_environment = if device_has_changed {
-            LayoutDamage::Relayout
-        } else {
-            LayoutDamage::empty()
-        };
-
         let mut box_tree = self.box_tree.borrow_mut();
         let mut layout_roots = Vec::new();
         let damage = {
@@ -1431,7 +1512,7 @@ impl LayoutThread {
             let mut compute_damage_and_build_box_tree = || {
                 compute_damage_and_rebuild_box_tree(
                     box_tree,
-                    &layout_context,
+                    layout_context,
                     dirty_root.layout_node(),
                     root_node,
                     damage_from_environment,
@@ -1474,12 +1555,7 @@ impl LayoutThread {
             }
 
             if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
-                layout_context.style_context.stylist.rule_tree().maybe_gc();
-                return (
-                    ReflowPhasesRun::empty(),
-                    IFrameSizes::default(),
-                    stylist_update.changed_web_fonts,
-                );
+                return Some(ReflowPhasesRun::empty());
             }
 
             debug_assert!(!layout_roots.is_empty());
@@ -1490,13 +1566,9 @@ impl LayoutThread {
 
             if layout_roots
                 .iter()
-                .all(|layout_root| layout_root.try_layout(&layout_context))
+                .all(|layout_root| layout_root.try_layout(layout_context))
             {
-                return (
-                    ReflowPhasesRun::RanLayout,
-                    std::mem::take(&mut *layout_context.iframe_sizes.lock()),
-                    stylist_update.changed_web_fonts,
-                );
+                return Some(ReflowPhasesRun::RanLayout);
             }
 
             // LayoutRoot layout has failed and now the layout root and descendants may have
@@ -1529,7 +1601,9 @@ impl LayoutThread {
         if self.debug.is_enabled(DiagnosticsLoggingOption::StyleTree) {
             println!(
                 "{:?}",
-                ShowSubtreeDataAndPrimaryValues(dangerous_root_element.as_node())
+                ShowSubtreeDataAndPrimaryValues(
+                    unsafe { root_element.dangerous_style_element() }.as_node()
+                )
             );
         }
         if self.debug.is_enabled(DiagnosticsLoggingOption::RuleTree) {
@@ -1541,15 +1615,7 @@ impl LayoutThread {
                 .dump_stdout(&layout_context.style_context.guards);
         }
 
-        // GC the rule tree if some heuristics are met.
-        layout_context.style_context.stylist.rule_tree().maybe_gc();
-
-        let mut iframe_sizes = layout_context.iframe_sizes.lock();
-        (
-            ReflowPhasesRun::RanLayout,
-            std::mem::take(&mut *iframe_sizes),
-            stylist_update.changed_web_fonts,
-        )
+        Some(ReflowPhasesRun::RanLayout)
     }
 
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {

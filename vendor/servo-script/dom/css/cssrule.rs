@@ -23,7 +23,7 @@ use super::cssnesteddeclarations::CSSNestedDeclarations;
 use super::csspropertyrule::CSSPropertyRule;
 use super::cssstylerule::CSSStyleRule;
 use super::cssstylesheet::CSSStyleSheet;
-use super::csssupportsrule::CSSSupportsRule;
+use super::csssupportsrule::{CSSSupportsRule, ConditionSource};
 use crate::dom::bindings::codegen::Bindings::CSSRuleBinding::CSSRuleMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -150,10 +150,17 @@ impl CSSRule {
                 window,
                 parent_rule,
                 parent_stylesheet,
-                s,
+                ConditionSource::Supports(s),
             )),
             StyleCssRule::Page(_) => unreachable!(),
-            StyleCssRule::Container(_) => unimplemented!(), // TODO
+            // Blitz: scripts that list the rules must not bring the page down.
+            StyleCssRule::Container(s) => DomRoot::upcast(CSSSupportsRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                ConditionSource::Container(s),
+            )),
             StyleCssRule::Document(_) => unimplemented!(),  // TODO
             StyleCssRule::LayerBlock(s) => DomRoot::upcast(CSSLayerBlockRule::new(
                 cx,
@@ -261,11 +268,15 @@ impl CSSRule {
             },
             StyleCssRule::Supports(s) => {
                 if let Some(rule) = self.downcast::<CSSSupportsRule>() {
-                    rule.update_rule(s.clone(), guard);
+                    rule.update_rule(ConditionSource::Supports(s.clone()), guard);
                 }
             },
             StyleCssRule::Page(_) => unreachable!(),
-            StyleCssRule::Container(_) => unimplemented!(), // TODO
+            StyleCssRule::Container(s) => {
+                if let Some(rule) = self.downcast::<CSSSupportsRule>() {
+                    rule.update_rule(ConditionSource::Container(s.clone()), guard);
+                }
+            },
             StyleCssRule::Document(_) => unimplemented!(),  // TODO
             StyleCssRule::LayerBlock(s) => {
                 if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {

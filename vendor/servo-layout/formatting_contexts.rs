@@ -551,8 +551,16 @@ impl IndependentFormattingContext {
             name: "IndependentFormattingContext::layout cache miss",
             required = ?containing_block_for_children.size,
         );
+        // Blitz: a size container is as high as if it were empty. Some contents look at the final
+        // height while they are laid out, so settle it before.
+        let contains_block_size = self
+            .style()
+            .contains_block_size(self.base.base_fragment_info.flags);
+        if contains_block_size {
+            lazy_block_size.resolve(|| Au(0));
+        }
         let mut child_positioning_context = PositioningContext::default();
-        let result = self.layout_without_caching(
+        let mut result = self.layout_without_caching(
             layout_context,
             &mut child_positioning_context,
             containing_block_for_children,
@@ -560,6 +568,9 @@ impl IndependentFormattingContext {
             preferred_aspect_ratio,
             lazy_block_size,
         );
+        if contains_block_size {
+            result.content_block_size = Au(0);
+        }
         self.base.cache_independent_formatting_context_layout(
             containing_block_for_children,
             &child_positioning_context,

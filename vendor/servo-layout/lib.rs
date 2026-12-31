@@ -10,6 +10,7 @@
 mod accessibility;
 mod cell;
 mod containing_block;
+mod container_queries;
 mod context;
 mod display_list;
 mod dom;

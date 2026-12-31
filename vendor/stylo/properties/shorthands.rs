@@ -518,7 +518,7 @@ pub mod border {
     }
 }
 
-#[cfg(feature = "gecko")]
+// Blitz: Servo leaves this out.
 pub mod container {
     use super::*;
     pub use crate::properties::generated::shorthands::container::*;

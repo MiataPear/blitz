@@ -685,6 +685,8 @@ initial = "computed::ContainerType::NORMAL"
 struct = "box"
 animation_type = "none"
 servo_pref = "layout.css.container-queries.enabled"
+# Blitz: a container is an independent formatting context.
+servo_restyle_damage = "rebuild_box"
 spec = "https://drafts.csswg.org/css-contain-3/#container-type"
 affects = "layout"
 

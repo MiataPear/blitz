@@ -33,3 +33,11 @@ required-features = ["servo-backend"]
 [[test]]
 name = "servo_masks"
 required-features = ["servo-backend"]
+
+[[test]]
+name = "servo_containers"
+required-features = ["servo-backend"]
+
+[[test]]
+name = "servo_wpt"
+required-features = ["servo-backend"]

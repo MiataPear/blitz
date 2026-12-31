@@ -357,6 +357,11 @@ pub(crate) trait ComputedValuesExt {
     fn effective_overflow(&self, fragment_flags: FragmentFlags) -> AxesOverflow;
     fn used_transform_style(&self, fragment_flags: FragmentFlags) -> ComputedTransformStyle;
     fn establishes_block_formatting_context(&self, fragment_flags: FragmentFlags) -> bool;
+    /// Blitz: whether the width (in horizontal text) must not depend on the contents, because
+    /// queries about it decide how the contents look.
+    fn contains_inline_size(&self, fragment_flags: FragmentFlags) -> bool;
+    /// Blitz: the same for the height.
+    fn contains_block_size(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool;
     fn establishes_or_extends_3d_rendering_context(&self, fragment_flags: FragmentFlags) -> bool;
@@ -768,8 +773,10 @@ impl ComputedValuesExt for ComputedValues {
             return true;
         }
 
+        // Blitz: from <https://drafts.csswg.org/css-conditional-5/#container-type>, size containers
+        // form an independent formatting context.
         // TODO: We need to handle CSS Contain here.
-        false
+        self.contains_inline_size(fragment_flags)
     }
 
     /// Whether or not the `overflow` value of this style establishes a scroll container.
@@ -789,6 +796,23 @@ impl ComputedValuesExt for ComputedValues {
     }
 
     /// Returns true if this fragment establishes a new stacking context and false otherwise.
+    fn contains_inline_size(&self, fragment_flags: FragmentFlags) -> bool {
+        // From <https://drafts.csswg.org/css-contain-2/#containment-size>, tables and their parts,
+        // except for captions, can't be contained.
+        let display = self.get_box().display;
+        self.get_container_type().is_size_container_type() &&
+            !self.is_inline_box(fragment_flags) &&
+            !fragment_flags.contains(FragmentFlags::IS_REPLACED) &&
+            display.outside() != stylo::DisplayOutside::InternalTable &&
+            display.inside() != stylo::DisplayInside::Table
+    }
+
+    fn contains_block_size(&self, fragment_flags: FragmentFlags) -> bool {
+        self.get_container_type()
+            .contains(stylo::ContainerType::SIZE) &&
+            self.contains_inline_size(fragment_flags)
+    }
+
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool {
         // From <https://www.w3.org/TR/css-will-change/#valdef-will-change-custom-ident>:
         // > If any non-initial value of a property would create a stacking context on the element,

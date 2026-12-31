@@ -463,8 +463,12 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
         self.element.namespace()
     }
 
-    fn query_container_size(&self, _display: &Display) -> Size2D<Option<app_units::Au>> {
-        todo!();
+    fn query_container_size(&self, display: &Display) -> Size2D<Option<app_units::Au>> {
+        // Blitz: layout measures the containers, in `container_queries.rs`.
+        match self.element.style_data() {
+            Some(data) if !display.is_contents() => data.element_data.container_size(),
+            _ => Size2D::new(None, None),
+        }
     }
 
     fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool {

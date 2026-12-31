@@ -323,6 +323,9 @@ pub struct ElementData {
 #[derive(Debug, Default)]
 pub struct ElementDataWrapper {
     inner: std::cell::UnsafeCell<ElementData>,
+    /// Blitz: the size that container queries see. It isn't in `ElementData`, which is borrowed
+    /// mutably while the element's own `::before` asks for the size.
+    container_size: std::sync::atomic::AtomicU64,
     /// Implements optional (debug_assertions-only) thread-safety checking.
     #[cfg(debug_assertions)]
     refcell: AtomicRefCell<()>,
@@ -367,6 +370,31 @@ impl ElementDataWrapper {
             #[cfg(debug_assertions)]
             _borrow: borrow,
         }
+    }
+
+    /// Blitz: the width and height that container queries see, as of the last layout. `None` for a
+    /// side that isn't contained, and for an element without a box.
+    pub fn container_size(&self) -> euclid::default::Size2D<Option<app_units::Au>> {
+        // Zero is "none", so that new elements start without a size.
+        let side = |bits: u64| match bits as u32 {
+            0 => None,
+            side => Some(app_units::Au(side as i32 - 1)),
+        };
+        let bits = self
+            .container_size
+            .load(std::sync::atomic::Ordering::Relaxed);
+        euclid::default::Size2D::new(side(bits), side(bits >> 32))
+    }
+
+    /// Blitz: set what `container_size` gives.
+    pub fn set_container_size(&self, size: euclid::default::Size2D<Option<app_units::Au>>) {
+        let side = |side: Option<app_units::Au>| {
+            side.map_or(0, |side| side.0.clamp(0, i32::MAX - 1) as u64 + 1)
+        };
+        self.container_size.store(
+            side(size.width) | side(size.height) << 32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 }
 

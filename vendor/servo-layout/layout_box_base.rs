@@ -31,7 +31,8 @@ use crate::fragment_tree::{
 };
 use crate::geom::{LogicalRect, LogicalSides1D};
 use crate::positioned::{PositioningContext, relative_adjustement};
-use crate::sizing::{ComputeInlineContentSizes, InlineContentSizesResult, SizeConstraint};
+use crate::sizing::{ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, SizeConstraint};
+use crate::style_ext::ComputedValuesExt;
 use crate::traversal::ElementDamageSet;
 
 /// A box tree node that handles containing information about style and the original DOM
@@ -102,6 +103,16 @@ impl LayoutBoxBase {
         constraint_space: &ConstraintSpace,
         layout_box: &impl ComputeInlineContentSizes,
     ) -> InlineContentSizesResult {
+        // Blitz: a size container is as wide as if it were empty.
+        if self
+            .style
+            .contains_inline_size(self.base_fragment_info.flags)
+        {
+            return InlineContentSizesResult {
+                sizes: ContentSizes::default(),
+                depends_on_block_constraints: false,
+            };
+        }
         let mut cache = self.cached_inline_content_size.borrow_mut();
         if let Some(cached_inline_content_size) = cache.as_ref() {
             let (previous_cb_maybe_quirky_block_size, had_quirky_block_size, result) =

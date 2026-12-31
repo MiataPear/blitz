@@ -26,6 +26,8 @@
 //! [selectors]: ../selectors/index.html
 
 #![deny(missing_docs)]
+// Blitz: Cargo shows the warnings of crates in this folder, unlike those of downloaded ones.
+#![allow(warnings)]
 
 // Needed by macros that refer to `$crate::cssparser`.
 #[allow(clippy::single_component_path_imports)]
