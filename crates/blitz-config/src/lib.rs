@@ -163,6 +163,9 @@ pub struct PerformanceConfig {
     pub hibernate_after_secs: u64,
     /// Maximum number of concurrently live (non-hibernated) tabs.
     pub max_live_tabs: usize,
+    /// Put background tabs to sleep, oldest first, while Blitz uses more than this many mebibytes.
+    /// 0 turns it off. No effect on Windows yet.
+    pub memory_budget_mb: u64,
     /// Defer loading restored or background tabs until activated.
     pub lazy_load_tabs: bool,
     /// Hard upper bound for in-memory asset/metadata caches in mebibytes.
@@ -181,6 +184,7 @@ impl Default for PerformanceConfig {
             auto_hibernate_tabs: true,
             hibernate_after_secs: 90,
             max_live_tabs: 3,
+            memory_budget_mb: 800,
             lazy_load_tabs: true,
             max_memory_cache_mb: 32,
             max_cache_entries: 512,
@@ -194,9 +198,9 @@ impl Default for PerformanceConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SecurityConfig {
-    /// Prefer Servo multiprocess content isolation when supported.
+    /// Run web pages in their own processes. Has no effect yet: Servo 0.9 can't sandbox them.
     pub enable_multiprocess: bool,
-    /// Enable OS sandboxing for web content processes.
+    /// Put those processes in the operating system's sandbox. Has no effect yet either.
     pub enable_sandbox: bool,
     /// Upgrade insecure HTTP navigations to HTTPS where possible.
     pub https_first: bool,

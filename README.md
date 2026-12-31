@@ -13,7 +13,7 @@ A modern desktop web browser built in Rust for speed, simplicity, and productivi
 - Native custom UI without Electron or Chromium
 - Automatic tab hibernation and lazy tab loading
 - Bounded memory caches (strict entry + byte caps) and 2 MiB SQLite WAL cache
-- Security and process isolation (`IsolationMode::MultiProcessSandboxed`)
+- Security: ad and tracker blocking and HTTPS first. Web pages are **not** sandboxed yet (see [docs/architecture.md](docs/architecture.md))
 - Windows-first CI and delivery with full cross-platform support (macOS & Linux)
 
 ## Quick Start

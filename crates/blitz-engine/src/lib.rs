@@ -65,18 +65,20 @@ pub enum EngineEvent {
     },
 }
 
-/// Process-isolation strategy enforced by the engine backend.
+/// How web pages are kept apart from the browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolationMode {
-    /// Separate OS-sandboxed content processes per pipeline/site (Servo `--multiprocess`).
+    /// Pages in their own processes, held back by the operating system's sandbox. No engine
+    /// offers this yet.
     MultiProcessSandboxed,
-    /// Single-process embedding mode (lower IPC overhead for local testing).
+    /// Pages in Blitz's own process, with no sandbox around them.
     SingleProcess,
 }
 
 /// Engine startup settings derived from user security preferences.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
+    /// What the settings ask for. [`WebEngine::isolation_mode`] says what is in place.
     pub isolation: IsolationMode,
     pub enable_sandbox: bool,
     pub https_first: bool,
@@ -133,7 +135,7 @@ pub trait WebEngine {
     /// Human-readable engine name (e.g., `"Servo + SpiderMonkey"` or `"Blitz MockEngine"`).
     fn backend_name(&self) -> &'static str;
 
-    /// Active process isolation policy.
+    /// The isolation really in place, which may be less than the settings ask for.
     fn isolation_mode(&self) -> IsolationMode;
 
     /// Allocate a new rendering/JS WebView for `tab_id` and start loading `url`.
@@ -161,16 +163,16 @@ pub trait WebEngine {
     /// Notify the engine which tab is currently visible in the viewport.
     fn set_active_tab(&mut self, _tab_id: Option<TabId>) {}
 
+    /// Whether a page holds text someone typed, which would be gone if its WebView was destroyed.
+    fn has_typed_text(&self, _tab_id: TabId) -> bool {
+        false
+    }
+
     /// Update the `HiDPI` scale factor for all live WebViews.
     fn set_scale_factor(&mut self, _scale: f32) {}
 
     /// Whether this engine paints live web content directly into the viewport.
     fn paints_page(&self) -> bool {
-        false
-    }
-
-    /// Whether any active WebView currently has CSS/RAF animations running.
-    fn is_animating(&self) -> bool {
         false
     }
 
@@ -193,8 +195,50 @@ pub trait WebEngine {
     /// Release cached engine/network memory (e.g. DNS cache, decoded images) under memory pressure.
     fn reclaim_memory(&mut self) {}
 
+    /// Free everything the engine can build again, such as page textures and glyphs, and give
+    /// unused heap back to the system. The next change to the page takes a little longer to draw,
+    /// so call this once the page has gone quiet or can't be seen.
+    fn release_idle_memory(&mut self) {}
+
     /// Number of currently live engine WebViews.
     fn live_view_count(&self) -> usize;
+}
+
+/// The memory this process uses, in bytes, as the system's own tools show it.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)] // The system has no safe way to ask for this.
+#[must_use]
+pub fn memory_in_use() -> Option<u64> {
+    /// `RUSAGE_INFO_V4` from <sys/resource.h>, and where its `ri_phys_footprint` is.
+    const VERSION: i32 = 4;
+    const FOOTPRINT: usize = 9;
+    unsafe extern "C" {
+        fn proc_pid_rusage(pid: i32, version: i32, usage: *mut u64) -> i32;
+    }
+    let pid = i32::try_from(std::process::id()).ok()?;
+    let mut usage = [0_u64; 64];
+    // SAFETY: version 4 of the structure takes 296 bytes, and `usage` has room for 512.
+    let failed = unsafe { proc_pid_rusage(pid, VERSION, usage.as_mut_ptr()) } != 0;
+    (!failed).then_some(usage[FOOTPRINT])
+}
+
+/// The memory this process uses, in bytes, as the system's own tools show it.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn memory_in_use() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let kibibytes: u64 = line.split_whitespace().next()?.parse().ok()?;
+    Some(kibibytes * 1024)
+}
+
+/// Not known on this system yet.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[must_use]
+pub const fn memory_in_use() -> Option<u64> {
+    None
 }
 
 /// Lightweight deterministic backend used until Servo's native toolchain is enabled,
@@ -206,6 +250,7 @@ pub struct MockEngine {
     dns: DnsResolver,
     blocker: Rc<ContentBlocker>,
     blocks_requests: bool,
+    typed_text: Option<TabId>,
 }
 
 #[derive(Debug, Clone)]
@@ -223,7 +268,13 @@ impl MockEngine {
             dns: DnsResolver::system(256, 600),
             blocker: Rc::default(),
             blocks_requests: false,
+            typed_text: None,
         }
+    }
+
+    /// Pretend someone typed into the page in `tab_id`, for tests.
+    pub const fn set_typed_text(&mut self, tab_id: Option<TabId>) {
+        self.typed_text = tab_id;
     }
 
     /// Act like an engine that loads resources and honours the blocker, for tests.
@@ -294,12 +345,16 @@ impl MockEngine {
 }
 
 impl WebEngine for MockEngine {
+    fn has_typed_text(&self, tab_id: TabId) -> bool {
+        self.typed_text == Some(tab_id)
+    }
+
     fn backend_name(&self) -> &'static str {
         "Blitz MockEngine (Servo-compatible trait boundary)"
     }
 
     fn isolation_mode(&self) -> IsolationMode {
-        self.config.isolation
+        IsolationMode::SingleProcess
     }
 
     fn create_webview(
@@ -366,6 +421,16 @@ impl WebEngine for MockEngine {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn memory_in_use_counts_what_we_allocate() {
+        let before = memory_in_use().expect("this system can tell");
+        let block = std::hint::black_box(vec![1_u8; 64 << 20]);
+        let after = memory_in_use().expect("this system can tell");
+        assert!(after >= before + (48 << 20), "{before} {after}");
+        drop(block);
+    }
+
     #[test]
     fn mock_engine_lifecycle_and_https_upgrade() {
         let cfg = EngineConfig {
@@ -375,6 +440,8 @@ mod tests {
             http_disk_cache_path: None,
         };
         let mut engine = MockEngine::new(cfg);
+        // Asking for a sandbox does not make one.
+        assert_eq!(engine.isolation_mode(), IsolationMode::SingleProcess);
         let vp = ViewportRect {
             x: 0,
             y: 80,

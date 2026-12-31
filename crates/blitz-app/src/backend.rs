@@ -138,7 +138,7 @@ impl Backend {
             engine_config = engine_config.with_http_disk_cache(dir.join("http-cache.sqlite3"));
         }
         let mut servo_engine = ServoEngine::new(
-            engine_config,
+            &engine_config,
             offscreen,
             waker,
             scale_factor,
@@ -292,19 +292,6 @@ impl Backend {
         let _ = target_rect;
     }
 
-    /// Whether the active Servo WebView currently has CSS/RAF animations running.
-    #[cfg(feature = "servo-backend")]
-    #[must_use]
-    pub fn is_engine_animating(&self) -> bool {
-        match self.controller.as_ref() {
-            Some(EngineController::Servo(ctrl)) => {
-                use blitz_runtime::blitz_engine::WebEngine;
-                ctrl.engine().is_animating()
-            }
-            _ => false,
-        }
-    }
-
     /// Notify the active Servo WebView whether page content has keyboard focus.
     #[allow(clippy::unused_self)] // No-op when `servo-backend` is disabled.
     pub fn set_page_focused(&self, focused: bool) {
@@ -387,6 +374,46 @@ impl Backend {
             Some(EngineController::Servo(ctrl)) => ctrl.reclaim_memory(),
             None => {}
         }
+    }
+
+    /// Free page textures and unused heap. The page stays on screen.
+    pub fn release_idle_memory(&mut self) {
+        match self.controller.as_mut() {
+            Some(EngineController::Mock(ctrl)) => ctrl.release_idle_memory(),
+            #[cfg(feature = "servo-backend")]
+            Some(EngineController::Servo(ctrl)) => ctrl.release_idle_memory(),
+            None => {}
+        }
+    }
+
+    /// Tell pages about the screen, and where on it the window is.
+    #[cfg(feature = "servo-backend")]
+    pub fn set_screen(
+        &mut self,
+        screen: winit::dpi::PhysicalSize<u32>,
+        position: winit::dpi::PhysicalPosition<i32>,
+        window: winit::dpi::PhysicalSize<u32>,
+    ) {
+        if let Some(EngineController::Servo(ctrl)) = self.controller.as_mut() {
+            ctrl.engine_mut().set_screen(screen, position, window);
+        }
+    }
+
+    /// Put a background tab to sleep if Blitz uses too much memory. Says whether it did.
+    #[cfg(feature = "servo-backend")]
+    pub fn sleep_tab_over_budget(&mut self) -> bool {
+        let Some(used) = blitz_runtime::blitz_engine::memory_in_use() else {
+            return false;
+        };
+        let slept = match self.controller.as_mut() {
+            Some(EngineController::Mock(ctrl)) => ctrl.sleep_tab_over_budget(used, unix_now()),
+            Some(EngineController::Servo(ctrl)) => ctrl.sleep_tab_over_budget(used, unix_now()),
+            None => false,
+        };
+        if slept {
+            self.refresh();
+        }
+        slept
     }
 
     /// The model people connected earlier.

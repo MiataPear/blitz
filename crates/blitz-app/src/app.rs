@@ -41,13 +41,17 @@ use crate::pace::Pace;
 const RESIZE_BORDER: f32 = 5.0;
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
 const DOUBLE_CLICK_DISTANCE: f32 = 4.0;
-/// Frame interval while an active web page is running CSS/RAF animations (~60 fps).
-#[cfg(feature = "servo-backend")]
-const ENGINE_ANIMATION_FRAME: Duration = Duration::from_millis(16);
 /// Pixels scrolled by one notch of the mouse wheel.
 const WHEEL_NOTCH: f32 = 64.0;
 /// Periodic sweep interval for hibernating idle background tabs.
 const HIBERNATION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long a page has to stay the same before the memory used to draw it is freed.
+#[cfg(feature = "servo-backend")]
+const PAGE_QUIET: Duration = Duration::from_secs(5);
+/// Shortest time between two of those, for pages that change every few seconds.
+#[cfg(feature = "servo-backend")]
+const RELEASE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Messages delivered to the event loop from other threads.
 #[derive(Debug)]
@@ -103,6 +107,20 @@ struct Clicks {
     count: u32,
 }
 
+/// When to free the memory used to draw a page that changed `now`.
+#[cfg(feature = "servo-backend")]
+fn release_after(now: Instant, last: Option<Instant>) -> Instant {
+    let quiet = now + PAGE_QUIET;
+    last.map_or(quiet, |last| quiet.max(last + RELEASE_INTERVAL))
+}
+
+/// How often to look at the memory in use while pages are busy.
+#[cfg(feature = "servo-backend")]
+const MEMORY_CHECK: Duration = Duration::from_secs(1);
+/// How long a tab that was put to sleep takes to give its memory back.
+#[cfg(feature = "servo-backend")]
+const TAB_FALLS_ASLEEP: Duration = Duration::from_secs(4);
+
 /// The running browser.
 #[allow(clippy::struct_excessive_bools)] // Unrelated facts, not one state.
 pub struct App {
@@ -124,6 +142,11 @@ pub struct App {
     pace: Pace,
     next_minute: Instant,
     next_hibernation: Instant,
+    /// When to free the memory used to draw the page. `None` if nothing was drawn since.
+    next_release: Option<Instant>,
+    last_release: Option<Instant>,
+    #[cfg(feature = "servo-backend")]
+    next_memory_check: Instant,
     visible: bool,
     /// The last frame showed a live web page.
     live_page: bool,
@@ -167,6 +190,10 @@ impl App {
             pace: Pace::new(now),
             next_minute: now,
             next_hibernation: now + HIBERNATION_SWEEP_INTERVAL,
+            next_release: None,
+            last_release: None,
+            #[cfg(feature = "servo-backend")]
+            next_memory_check: Instant::now(),
             visible: true,
             live_page: false,
             viewport: None,
@@ -233,12 +260,38 @@ impl App {
             self.backend.dispatch(BrowserCommand::TickHibernation);
             changed = true;
         }
+        if self.next_release.is_some_and(|at| now >= at) {
+            self.release_idle_memory(now);
+        }
         changed
+    }
+
+    fn release_idle_memory(&mut self, now: Instant) {
+        self.next_release = None;
+        self.last_release = Some(now);
+        self.backend.release_idle_memory();
+    }
+
+    /// Put a background tab to sleep if Blitz uses too much memory. Runs when the engine has done
+    /// something, so a browser at rest is not woken for it.
+    #[cfg(feature = "servo-backend")]
+    fn keep_to_memory_budget(&mut self, now: Instant) {
+        if now < self.next_memory_check {
+            return;
+        }
+        self.next_memory_check = now + MEMORY_CHECK;
+        if self.backend.sleep_tab_over_budget() {
+            self.next_memory_check = now + TAB_FALLS_ASLEEP;
+            self.next_release = Some(release_after(now, self.last_release));
+            self.stale = true;
+        }
     }
 
     /// Pump Servo and refresh chrome / request redraw when page state or frames update.
     fn sync_engine(&mut self) {
         let sync = self.backend.spin_and_sync();
+        #[cfg(feature = "servo-backend")]
+        self.keep_to_memory_budget(Instant::now());
         if sync.ui_changed {
             self.refresh();
         } else {
@@ -272,6 +325,17 @@ impl App {
     fn follow_screen(&mut self) {
         let window = self.shell.as_ref().map(|shell| &shell.window);
         let screen = window.and_then(Window::current_monitor);
+        #[cfg(feature = "servo-backend")]
+        if let (Some(window), Some(screen)) = (window, &screen) {
+            // The window's place counts from the corner of this screen.
+            let corner = screen.position();
+            let at = window.outer_position().unwrap_or(corner);
+            self.backend.set_screen(
+                screen.size(),
+                PhysicalPosition::new(at.x - corner.x, at.y - corner.y),
+                window.outer_size(),
+            );
+        }
         self.pace
             .follow(screen.and_then(|screen| screen.refresh_rate_millihertz()));
     }
@@ -288,6 +352,7 @@ impl App {
             shell.gpu.release_chrome_target();
         }
         self.backend.reclaim_memory();
+        self.release_idle_memory(Instant::now());
     }
 
     fn update_cursor(&mut self) {
@@ -363,10 +428,6 @@ impl App {
         let last = self.pace.last();
         let due = [
             self.ui.next_frame(last),
-            #[cfg(feature = "servo-backend")]
-            self.backend
-                .is_engine_animating()
-                .then(|| last + ENGINE_ANIMATION_FRAME),
             #[cfg(feature = "capture")]
             self.live_capture_ready.or(self.live_capture_deadline),
         ];
@@ -1242,6 +1303,8 @@ impl ApplicationHandler<UserEvent> for App {
                     // Wait 1.5s after first Servo frame so async fonts/images/JS settle cleanly.
                     self.live_capture_ready = Some(Instant::now() + Duration::from_millis(1500));
                 }
+                // Wait for the page to go quiet.
+                self.next_release = Some(release_after(Instant::now(), self.last_release));
                 self.redraw();
             }
         }
@@ -1366,6 +1429,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.refresh();
         }
         let mut wake = self.next_minute.min(self.next_hibernation);
+        if let Some(release) = self.next_release {
+            wake = wake.min(release);
+        }
         #[cfg(feature = "capture")]
         if let Some(cue) = self.demo.next() {
             wake = wake.min(cue);
@@ -1380,5 +1446,19 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+}
+
+#[cfg(all(test, feature = "servo-backend"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_that_keeps_changing_is_not_built_again_every_few_seconds() {
+        let now = Instant::now();
+        assert_eq!(release_after(now, None), now + PAGE_QUIET);
+        assert_eq!(release_after(now, Some(now)), now + RELEASE_INTERVAL);
+        let later = now + RELEASE_INTERVAL;
+        assert_eq!(release_after(later, Some(now)), later + PAGE_QUIET);
     }
 }

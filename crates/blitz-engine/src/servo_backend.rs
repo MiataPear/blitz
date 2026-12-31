@@ -45,9 +45,11 @@ mod live {
     use euclid::Scale;
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
     use servo::{
-        ClipboardDelegate, Cursor, EventLoopWaker, InputEvent, LoadStatus,
-        OffscreenRenderingContext, Opts, Preferences, RenderingContext, Servo, ServoBuilder,
-        WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+        ClipboardAction, ClipboardDelegate, Cursor, DeviceIntPoint, DeviceIntRect, DeviceIntSize,
+        EventLoopWaker, ImeEvent, InputEvent, JSValue, Key, KeyState, LoadStatus, Modifiers,
+        OffscreenRenderingContext, Opts, Preferences, RenderingContext, ScreenGeometry, Servo,
+        ServoBuilder, WebResourceLoad, WebResourceResponse, WebView, WebViewBuilder,
+        WebViewDelegate, WebViewId,
     };
     use url::Url;
 
@@ -56,8 +58,22 @@ mod live {
         ViewportRect, WebEngine,
     };
 
-    /// Blitz's dark page surface color (`#141517`) so Servo clears without a white flash.
-    const DARK_SURFACE_RGBA: [f64; 4] = [20.0 / 255.0, 21.0 / 255.0, 23.0 / 255.0, 1.0];
+    /// What is behind a page that sets no background. Such pages count on white: their text is black.
+    const PAGE_BACKGROUND_RGBA: [f64; 4] = [1.0; 4];
+
+    /// Whether any text field of a page has something in it. Frames and components can hide their
+    /// fields from this, so if one of those has the focus, the answer is yes.
+    const HAS_TYPED_TEXT: &str = r#"(() => {
+        const focus = document.activeElement;
+        if (focus && (focus.tagName === "IFRAME" || focus.shadowRoot)) return true;
+        const other = ["hidden", "checkbox", "radio", "button", "submit", "reset", "image", "range",
+            "color", "file"];
+        for (const field of document.querySelectorAll("input, textarea"))
+            if (field.value && !other.includes(field.type)) return true;
+        for (const field of document.querySelectorAll('[contenteditable]:not([contenteditable="false"])'))
+            if (field.textContent.trim()) return true;
+        return false;
+    })()"#;
 
     static RUSTLS_INIT: Once = Once::new();
 
@@ -76,7 +92,9 @@ mod live {
         blocker: RefCell<Rc<ContentBlocker>>,
         events: RefCell<Vec<EngineEvent>>,
         active_cursor: Cell<PageCursor>,
-        animating_views: RefCell<HashMap<WebViewId, bool>>,
+        /// Pages someone typed into. A page is taken off once it says that no text is left.
+        typed_into: RefCell<HashSet<WebViewId>>,
+        screen: Cell<Option<ScreenGeometry>>,
     }
 
     impl SharedState {
@@ -89,7 +107,8 @@ mod live {
                 blocker: RefCell::new(Rc::default()),
                 events: RefCell::new(Vec::new()),
                 active_cursor: Cell::new(PageCursor::Default),
-                animating_views: RefCell::new(HashMap::new()),
+                typed_into: RefCell::new(HashSet::new()),
+                screen: Cell::new(None),
             }
         }
 
@@ -112,6 +131,11 @@ mod live {
     }
 
     impl WebViewDelegate for BlitzWebViewDelegate {
+        /// Without this, `screen.width` is 0 and sites take Blitz for a phone.
+        fn screen_geometry(&self, _webview: WebView) -> Option<ScreenGeometry> {
+            self.shared.screen.get()
+        }
+
         fn notify_new_frame_ready(&self, webview: WebView) {
             if let Some(tab_id) = self.shared.tab_for(&webview) {
                 self.shared.push(EngineEvent::NewFrameReady { tab_id });
@@ -167,6 +191,9 @@ mod live {
         }
 
         fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+            if status == LoadStatus::Started {
+                self.shared.typed_into.borrow_mut().remove(&webview.id());
+            }
             if let Some(tab_id) = self.shared.tab_for(&webview) {
                 let loading = matches!(status, LoadStatus::Started | LoadStatus::HeadParsed);
                 self.shared
@@ -182,20 +209,6 @@ mod live {
                     tab_id,
                     cursor: mapped,
                 });
-            }
-        }
-
-        fn notify_animating_changed(&self, webview: WebView, animating: bool) {
-            if animating {
-                self.shared
-                    .animating_views
-                    .borrow_mut()
-                    .insert(webview.id(), true);
-            } else {
-                self.shared
-                    .animating_views
-                    .borrow_mut()
-                    .remove(&webview.id());
             }
         }
 
@@ -232,7 +245,6 @@ mod live {
     /// - Background tabs are hidden and unfocused (`hide()` / `set_focused(false)`), and
     ///   hibernated or closed tabs drop their `WebView` completely to free SpiderMonkey RAM.
     pub struct ServoEngine {
-        config: EngineConfig,
         servo: Servo,
         rendering_context: Rc<OffscreenRenderingContext>,
         delegate: Rc<BlitzWebViewDelegate>,
@@ -248,7 +260,7 @@ mod live {
     impl fmt::Debug for ServoEngine {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("ServoEngine")
-                .field("isolation", &self.config.isolation)
+                .field("isolation", &self.isolation_mode())
                 .field("live_views", &self.views.len())
                 .field("active_tab", &self.active_tab)
                 .field("scale_factor", &self.scale_factor)
@@ -260,7 +272,7 @@ mod live {
         /// Construct a live [`ServoEngine`] wired to an offscreen GPU context and host waker.
         #[must_use]
         pub fn new(
-            config: EngineConfig,
+            config: &EngineConfig,
             rendering_context: Rc<OffscreenRenderingContext>,
             waker: Box<dyn EventLoopWaker>,
             scale_factor: f32,
@@ -270,7 +282,10 @@ mod live {
             let _ = rendering_context.make_current();
 
             let opts = build_low_ram_opts();
-            let preferences = build_low_ram_preferences(&config);
+            let preferences = build_low_ram_preferences(config);
+            // Lets pages color their icons. Servo has no setting for it, and cannot draw it without
+            // vendor/servo-layout.
+            stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
             let servo = ServoBuilder::default()
                 .opts(opts)
                 .preferences(preferences)
@@ -284,7 +299,6 @@ mod live {
             });
 
             Self {
-                config,
                 servo,
                 rendering_context,
                 delegate,
@@ -301,6 +315,29 @@ mod live {
         /// Attach a clipboard bridge so Copy/Cut/Paste work inside web pages.
         pub fn set_clipboard_delegate(&mut self, delegate: Rc<dyn ClipboardDelegate>) {
             self.clipboard_delegate = Some(delegate);
+        }
+
+        /// Tell pages the size of the screen, and where on it the window is, in physical pixels.
+        ///
+        /// The space a menu bar or dock takes is not known, so all of the screen counts as free.
+        pub fn set_screen(
+            &self,
+            screen: dpi::PhysicalSize<u32>,
+            position: dpi::PhysicalPosition<i32>,
+            window: dpi::PhysicalSize<u32>,
+        ) {
+            let size = |size: dpi::PhysicalSize<u32>| {
+                let size = size.cast::<i32>();
+                DeviceIntSize::new(size.width, size.height)
+            };
+            self.shared.screen.set(Some(ScreenGeometry {
+                size: size(screen),
+                available_size: size(screen),
+                window_rect: DeviceIntRect::from_origin_and_size(
+                    DeviceIntPoint::new(position.x, position.y),
+                    size(window),
+                ),
+            }));
         }
 
         /// Whether the currently active tab holds a live Servo `WebView` to composite.
@@ -340,6 +377,9 @@ mod live {
         /// Forward a DOM input event (mouse, wheel, keyboard, IME, clipboard) to the active page.
         pub fn send_input_event(&self, event: InputEvent) {
             if let Some(webview) = self.active_webview() {
+                if enters_text(&event) {
+                    self.shared.typed_into.borrow_mut().insert(webview.id());
+                }
                 webview.notify_input_event(event);
             }
         }
@@ -355,6 +395,31 @@ mod live {
         #[must_use]
         pub fn active_cursor(&self) -> PageCursor {
             self.shared.active_cursor.get()
+        }
+
+        fn switch_to(&mut self, tab_id: Option<TabId>) {
+            if tab_id != self.active_tab {
+                self.look_for_typed_text();
+                self.active_tab = tab_id;
+            }
+        }
+
+        /// If someone typed into the active page, ask it whether any of that is still there. Until
+        /// it answers, it counts as if there was.
+        fn look_for_typed_text(&self) {
+            let Some(webview) = self.active_webview() else {
+                return;
+            };
+            let id = webview.id();
+            if !self.shared.typed_into.borrow().contains(&id) {
+                return;
+            }
+            let shared = Rc::clone(&self.shared);
+            webview.evaluate_javascript(HAS_TYPED_TEXT, move |answer| {
+                if matches!(answer, Ok(JSValue::Boolean(false))) {
+                    shared.typed_into.borrow_mut().remove(&id);
+                }
+            });
         }
 
         fn active_webview(&self) -> Option<&WebView> {
@@ -436,19 +501,8 @@ mod live {
         }
 
         fn isolation_mode(&self) -> IsolationMode {
-            // Single-process Constellation mode on platforms where Servo's gaol sandbox panics
-            // (macOS arm64 / Windows) to avoid crashes and cut baseline per-tab RAM.
-            if self.config.isolation == IsolationMode::MultiProcessSandboxed
-                && cfg!(all(
-                    not(target_os = "windows"),
-                    not(target_arch = "aarch64"),
-                    not(target_arch = "arm")
-                ))
-            {
-                IsolationMode::MultiProcessSandboxed
-            } else {
-                IsolationMode::SingleProcess
-            }
+            // Whatever the settings ask for, `build_low_ram_opts` turns both off.
+            IsolationMode::SingleProcess
         }
 
         fn create_webview(
@@ -464,7 +518,7 @@ mod live {
             }
             self.resize_surface(viewport);
             let parsed = Url::parse(url).map_err(|_| EngineError::InvalidUrl(url.to_string()))?;
-            self.active_tab = Some(tab_id);
+            self.switch_to(Some(tab_id));
             let _ = self.ensure_webview(tab_id, parsed, Some(viewport));
             self.sync_visibility();
             Ok(())
@@ -526,16 +580,13 @@ mod live {
                     .borrow_mut()
                     .remove(&webview.id());
                 self.shared.webview_urls.borrow_mut().remove(&webview.id());
+                self.shared.typed_into.borrow_mut().remove(&webview.id());
                 self.shared
                     .last_history_index
                     .borrow_mut()
                     .remove(&webview.id());
                 self.shared
                     .expecting_host_nav
-                    .borrow_mut()
-                    .remove(&webview.id());
-                self.shared
-                    .animating_views
                     .borrow_mut()
                     .remove(&webview.id());
                 drop(webview);
@@ -546,8 +597,14 @@ mod live {
         }
 
         fn set_active_tab(&mut self, tab_id: Option<TabId>) {
-            self.active_tab = tab_id;
+            self.switch_to(tab_id);
             self.sync_visibility();
+        }
+
+        fn has_typed_text(&self, tab_id: TabId) -> bool {
+            self.views
+                .get(&tab_id)
+                .is_some_and(|webview| self.shared.typed_into.borrow().contains(&webview.id()))
         }
 
         fn set_scale_factor(&mut self, scale: f32) {
@@ -563,15 +620,6 @@ mod live {
 
         fn paints_page(&self) -> bool {
             true
-        }
-
-        fn is_animating(&self) -> bool {
-            self.active_webview().is_some_and(|view| {
-                self.shared
-                    .animating_views
-                    .borrow()
-                    .contains_key(&view.id())
-            })
         }
 
         fn drain_events(&mut self) -> Vec<EngineEvent> {
@@ -601,13 +649,39 @@ mod live {
             self.shared.webview_urls.borrow_mut().shrink_to_fit();
             self.shared.last_history_index.borrow_mut().shrink_to_fit();
             self.shared.expecting_host_nav.borrow_mut().shrink_to_fit();
-            self.shared.animating_views.borrow_mut().shrink_to_fit();
+        }
+
+        fn release_idle_memory(&mut self) {
+            if !self.views.is_empty() {
+                paint::request_memory_release();
+                // The painter answers on its next turn.
+                self.servo.spin_event_loop();
+            }
+            return_unused_heap();
         }
 
         fn live_view_count(&self) -> usize {
             self.views.len()
         }
     }
+
+    /// Give freed memory back to the system. macOS keeps it for the process, where it still counts
+    /// as memory in use.
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)] // The system has no safe way to ask for this.
+    fn return_unused_heap() {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: a null zone means every zone, and a goal of zero means as much as possible.
+        // Only unused memory is touched.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    const fn return_unused_heap() {}
 
     impl ServoEngine {
         fn sync_visibility(&self) {
@@ -623,14 +697,30 @@ mod live {
         }
     }
 
+    fn enters_text(event: &InputEvent) -> bool {
+        match event {
+            InputEvent::Keyboard(keyboard) => {
+                let event = &keyboard.event;
+                event.state == KeyState::Down
+                    && matches!(event.key, Key::Character(_))
+                    && !event
+                        .modifiers
+                        .intersects(Modifiers::CONTROL | Modifiers::META)
+            }
+            InputEvent::Ime(ImeEvent::Commit(_))
+            | InputEvent::EditingAction(ClipboardAction::Paste) => true,
+            _ => false,
+        }
+    }
+
     fn is_internal_chrome_url(url: &str) -> bool {
         url == "about:newtab" || url == "about:blank"
     }
 
     fn build_low_ram_opts() -> Opts {
-        // Keep single-process mode by default: avoids gaol panic on macOS arm64 / Windows
-        // and saves ~40-60 MiB of per-process SpiderMonkey runtime duplication while keeping
-        // full Constellation isolation and immediate WebView drop on tab hibernation.
+        // Web pages run in Blitz's own process, without a sandbox. Servo 0.9 starts page processes
+        // unsandboxed on Apple Silicon and Windows, and panics there if asked for a sandbox, so
+        // `enable_multiprocess` and `enable_sandbox` can't be honored yet.
         Opts {
             multiprocess: false,
             sandbox: false,
@@ -651,7 +741,7 @@ mod live {
         // - Trim worker thread pools (Stylo, Tokio, WebRender, GlobalPool, Canvas) and disable
         //   unused WebXR/Gamepad APIs to cut thread-stack and arena overhead.
         // - Use a Servo 0.9 feature-accurate desktop User-Agent (`Firefox/109.0`, the last
-        //   release prior to CSS `@container` queries, which Servo 0.9 does not yet evaluate).
+        //   release prior to CSS `@container` queries, whose support in Servo 0.9 is experimental).
         let disk_cache = config
             .http_disk_cache_path
             .as_ref()
@@ -684,9 +774,19 @@ mod live {
             dom_webxr_glwindow_enabled: false,
             dom_webxr_openxr_enabled: false,
             dom_webxr_hands_enabled: false,
+            // Servo keeps these off as experimental, but sites count on them. Without them GitHub
+            // never fills in its file list, for example.
+            dom_adoptedstylesheet_enabled: true,
+            dom_fontface_enabled: true,
+            dom_intersection_observer_enabled: true,
+            dom_visual_viewport_enabled: true,
+            layout_css_aspect_ratio_enabled: true,
+            layout_css_columns_enabled: true,
+            layout_css_container_queries_enabled: true,
+            layout_css_font_variations_enabled: true,
             embedder_name: "Blitz".to_string(),
             user_agent: compatibility_user_agent().to_string(),
-            shell_background_color_rgba: DARK_SURFACE_RGBA,
+            shell_background_color_rgba: PAGE_BACKGROUND_RGBA,
             ..Preferences::default()
         };
         if let Ok(ua) = std::env::var("BLITZ_USER_AGENT")

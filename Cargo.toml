@@ -13,6 +13,8 @@ members = [
     "crates/blitz-voice",
 ]
 
+exclude = ["vendor"]
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
@@ -56,7 +58,9 @@ winit = "0.30"
 dpi = "0.1"
 euclid = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
-servo = { version = "0.9.0", default-features = false, features = ["aws-lc-rs", "baked-in-resources", "harfrust", "js_jit", "multiprocess"] }
+servo = { version = "0.9.0", default-features = false, features = ["aws-lc-rs", "baked-in-resources", "harfrust", "js_jit", "multiprocess", "subtlecrypto"] }
+servo-paint = "0.9.0"
+stylo_static_prefs = "0.25.0"
 url = "2.5"
 
 # Voice (only in builds with the `voice` feature; tinyasr is GPL-3.0-or-later)
@@ -82,6 +86,13 @@ blitz-engine = { path = "crates/blitz-engine" }
 blitz-runtime = { path = "crates/blitz-runtime" }
 blitz-ui = { path = "crates/blitz-ui" }
 blitz-voice = { path = "crates/blitz-voice" }
+
+# Changed copies of Servo's packages. Each folder has a README.md that says what is different.
+[patch.crates-io]
+servo-allocator = { path = "vendor/servo-allocator" }
+servo-layout = { path = "vendor/servo-layout" }
+servo-paint = { path = "vendor/servo-paint" }
+servo-pixels = { path = "vendor/servo-pixels" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
