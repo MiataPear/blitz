@@ -1,7 +1,7 @@
 # servo-paint 0.9.0, patched for Blitz
 
 A copy of [`servo-paint` 0.9.0](https://crates.io/crates/servo-paint/0.9.0) (Servo commit
-`d3c09dcb1e33f1106af961a2bb2e9db953b1edf8`, MPL-2.0) with two changes.
+`d3c09dcb1e33f1106af961a2bb2e9db953b1edf8`, MPL-2.0) with three changes.
 
 **`request_memory_release()`.** Servo never tells WebRender to free its caches, and has no way to ask.
 
@@ -15,7 +15,10 @@ anything. CSS animations stop 20 seconds after the last input to the page. They 
 input, or for 5 seconds when the page changes. Pages that use `requestAnimationFrame` are left alone. While paused, the
 painter does not ask the script for the cursor either: that alone makes it draw the animations again.
 
-Every change is marked `BLITZ` in `Cargo.toml`, `lib.rs`, `painter.rs` and `refresh_driver.rs`.
+**Large pictures on demand.** `pictures.rs` gives WebRender the pixels of large pictures only when it
+draws them. See `vendor/servo-pixels/README.md`.
+
+Every change is marked `BLITZ` in `Cargo.toml`, `lib.rs`, `painter.rs`, `pictures.rs` and `refresh_driver.rs`.
 
 To move to a new Servo version, copy the published crate over this folder, make the `BLITZ` changes
 again, and check them with `scripts/memory.py`. Delete the folder and the `[patch.crates-io]` entry

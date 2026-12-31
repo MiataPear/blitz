@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Cell, LazyCell};
+use std::cell::{RefCell, Cell, LazyCell};
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -52,13 +52,14 @@ use webrender_api::{
     self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
     DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId, FontInstanceFlags,
     FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation,
-    ImageData, ImageKey, NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding,
+    ImageData, ImageDescriptor, ImageKey, NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding,
     PropertyBindingKey, PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset,
     SpaceAndClipInfo, SpatialId, TransformStyle,
 };
 use wr_malloc_size_of::MallocSizeOfOps;
 
 use crate::Paint;
+use crate::pictures::{LargePictures, PictureHandler};
 use crate::paint::{RepaintReason, WebRenderDebugOption};
 use crate::refresh_driver::{AnimationRefreshDriverObserver, BaseRefreshDriver};
 use crate::render_notifier::RenderNotifier;
@@ -152,6 +153,9 @@ pub(crate) struct Painter {
 
     /// BLITZ: the last request from [`crate::request_memory_release`] this painter answered.
     memory_releases_seen: u64,
+
+    /// BLITZ: large pictures, which WebRender asks for only when it draws them.
+    large_pictures: Rc<RefCell<LargePictures>>,
 
     /// BLITZ: WebRender dropped its frame to free memory and has not sent a new one. What is in
     /// the [`RenderingContext`] is the only copy, so it must not be cleared.
@@ -288,7 +292,13 @@ impl Painter {
         )
         .expect("Unable to initialize WebRender.");
 
-        webrender_renderer.set_external_image_handler(external_image_handlers);
+        let large_pictures = Rc::new(RefCell::new(LargePictures::new(
+            paint.event_loop_waker.clone_box(),
+        )));
+        webrender_renderer.set_external_image_handler(Box::new(PictureHandler::new(
+            large_pictures.clone(),
+            external_image_handlers,
+        )));
 
         let webrender_api = webrender_api_sender.create_api_by_client(painter_id.into());
         let webrender_document = webrender_api.add_document(rendering_context.size2d().to_i32());
@@ -322,6 +332,7 @@ impl Painter {
             ),
             property_binding_key_counter: Default::default(),
             memory_releases_seen: crate::memory_releases(),
+            large_pictures,
             frame_released: Cell::new(false),
         };
         painter.assert_gl_framebuffer_complete();
@@ -343,6 +354,8 @@ impl Painter {
             return;
         }
         self.memory_releases_seen = releases;
+        self.large_pictures.borrow_mut().release();
+        pixels::release_unused_pictures();
 
         // A frame is on its way or not drawn yet. Dropping it now would lose it.
         if self.has_pending_frames() ||
@@ -366,8 +379,18 @@ impl Painter {
         self.frame_released.set(true);
     }
 
+    /// BLITZ: draw the large pictures that were decoded since the last time.
+    fn show_decoded_pictures(&mut self) {
+        let mut transaction = Transaction::new();
+        if self.large_pictures.borrow_mut().update(&mut transaction) {
+            self.generate_frame(&mut transaction, RenderReasons::SCENE);
+            self.send_transaction(transaction);
+        }
+    }
+
     pub(crate) fn perform_updates(&mut self) {
         self.maybe_release_memory();
+        self.show_decoded_pictures();
 
         let mut need_zoom = false;
         let scroll_offset_updates: Vec<_> = self
@@ -525,6 +548,7 @@ impl Painter {
                 if let Some(renderer) = self.webrender_renderer.as_mut() {
                     let size = self.rendering_context.size2d().to_i32();
                     renderer.render(size, 0 /* buffer_age */).ok();
+                    self.large_pictures.borrow_mut().frame_done();
                 }
             }
         );
@@ -1252,12 +1276,20 @@ impl Painter {
     fn serializable_image_data_to_image_data_maybe_caching(
         &mut self,
         key: ImageKey,
+        description: ImageDescriptor,
         data: SerializableImageData,
         is_animated_image: bool,
     ) -> ImageData {
         match data {
             SerializableImageData::Raw(shared_memory) => {
                 let data = shared_memory.into_arc_vec();
+                // BLITZ: this holds no pixels. WebRender asks for them when it needs them.
+                if let Some(picture) = pixels::picture_for(&data) {
+                    return self
+                        .large_pictures
+                        .borrow_mut()
+                        .add(key, description, picture);
+                }
                 if is_animated_image {
                     self.animation_image_cache.insert(key, Arc::clone(&data));
                 }
@@ -1277,6 +1309,7 @@ impl Painter {
                         description,
                         self.serializable_image_data_to_image_data_maybe_caching(
                             key,
+                            description,
                             data,
                             is_animated_image,
                         ),
@@ -1287,6 +1320,7 @@ impl Painter {
                     txn.delete_image(key);
                     self.frame_delayer.delete_image(key);
                     self.animation_image_cache.remove(&key);
+                    self.large_pictures.borrow_mut().remove(key);
                 },
                 ImageUpdate::UpdateImage(key, desc, data, epoch) => {
                     if let Some(epoch) = epoch {

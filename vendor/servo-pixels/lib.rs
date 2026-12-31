@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 mod decoding;
+mod pictures;
 mod snapshot;
 
 use std::borrow::Cow;
@@ -20,6 +21,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSharedMemory;
+pub use pictures::{Picture, picture_for, release_unused_pictures};
 pub use snapshot::*;
 use webrender_api::units::DeviceIntSize;
 use webrender_api::{
@@ -439,10 +441,13 @@ impl RasterImage {
             premultiplied: true,
         };
 
+        // BLITZ: a large picture may have to be decoded again.
+        let (pixels, range) = self.pixels();
+
         // BLITZ: a canvas expects the picture's own size. Bring it back, for as long as it is used.
         let frame = &self.frames[0];
         if !self.should_animate() && (frame.width, frame.height) != (size.width, size.height) {
-            let bytes = self.bytes[frame.byte_range.clone()].to_vec();
+            let bytes = pixels[range.clone()].to_vec();
             if let Some(kept) = image::RgbaImage::from_raw(frame.width, frame.height, bytes) {
                 let full = image::imageops::resize(
                     &kept,
@@ -466,9 +471,17 @@ impl RasterImage {
             size.cast(),
             format,
             alpha_mode,
-            self.bytes.clone(),
-            self.frames[0].byte_range.clone(),
+            pixels,
+            range,
         )
+    }
+
+    /// BLITZ: the pixels and where the first frame is in them.
+    fn pixels(&self) -> (Arc<Vec<u8>>, Range<usize>) {
+        match picture_for(&self.bytes) {
+            Some(picture) => (picture.pixels(), 0..picture.len),
+            None => (self.bytes.clone(), self.frames[0].byte_range.clone()),
+        }
     }
 
     pub fn frame_data(&self, index: usize) -> Option<&ImageFrame> {
@@ -571,13 +584,16 @@ impl RasterImage {
     }
 
     pub fn to_shared(&self) -> Arc<SharedRasterImage> {
+        let mut frames = self.frames.clone();
+        let (bytes, range) = self.pixels();
+        frames[0].byte_range = range;
         Arc::new(SharedRasterImage {
             metadata: self.metadata,
             format: self.format,
             id: self.id,
             cors_status: self.cors_status,
-            bytes: Arc::new(GenericSharedMemory::from_arc_vec(self.bytes.clone())),
-            frames: self.frames.clone(),
+            bytes: Arc::new(GenericSharedMemory::from_arc_vec(bytes)),
+            frames,
             is_opaque: self.is_opaque,
         })
     }
@@ -603,6 +619,20 @@ pub struct ImageMetadata {
 // reference count them.
 
 pub fn load_from_memory(buffer: &[u8], cors_status: CorsStatus) -> Option<RasterImage> {
+    let mut image = decode(buffer)?;
+    image.cors_status = cors_status;
+    // BLITZ: from here on a large picture holds its file instead of its pixels.
+    if !image.should_animate() &&
+        let Some(token) = pictures::keep(buffer, &image.bytes)
+    {
+        image.frames[0].byte_range = 0..token.len();
+        image.bytes = token;
+    }
+    Some(image)
+}
+
+fn decode(buffer: &[u8]) -> Option<RasterImage> {
+    let cors_status = CorsStatus::Unsafe;
     if buffer.is_empty() {
         return None;
     }
@@ -800,7 +830,8 @@ mod test {
             assert_eq!((loaded.metadata.width, loaded.metadata.height), (3200, 2400));
             let (descriptor, data, _) = loaded.webrender_image_descriptor_and_data_for_frame(0);
             assert_eq!((descriptor.size.width, descriptor.size.height), (2134, 1600));
-            assert_eq!(data.len(), 2134 * 1600 * 4);
+            let picture = crate::picture_for(&data.into_arc_vec()).expect("kept as a file");
+            assert_eq!(picture.pixels().len(), 2134 * 1600 * 4);
             let snapshot = loaded.as_snapshot();
             assert_eq!((snapshot.size().width, snapshot.size().height), (3200, 2400));
             assert_eq!(snapshot.as_raw_bytes().len(), 3200 * 2400 * 4);
