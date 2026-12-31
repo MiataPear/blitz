@@ -54,7 +54,10 @@ use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::pref;
 use servo_url::ServoUrl;
-use style::animation::{AnimationState, DocumentAnimationSet, KeyframesIterationState};
+use style::animation::{
+    Animation, AnimationSetKey, AnimationState, DocumentAnimationSet, ElementAnimationSet,
+    KeyframesIterationState,
+};
 use style::context::{
     QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
 };
@@ -173,6 +176,9 @@ pub struct LayoutThread {
     /// Whether or not this [`LayoutImpl`]'s [`Device`] has changed since the last restyle.
     /// If it has, a restyle is pending.
     device_has_changed: bool,
+
+    /// BLITZ: whether endless animations were paused at the last reflow.
+    animations_held: bool,
 
     /// Is this the first reflow in this LayoutThread?
     have_ever_generated_display_list: Cell<bool>,
@@ -924,6 +930,7 @@ impl LayoutThread {
             have_ever_generated_display_list: Cell::new(false),
             last_display_list_was_empty: Cell::new(true),
             device_has_changed: false,
+            animations_held: false,
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
             need_new_stacking_context_tree: Cell::new(false),
@@ -1132,6 +1139,14 @@ impl LayoutThread {
                 });
         }
 
+        // BLITZ
+        let now = reflow_request.animation_timeline_value;
+        let rest = pixels::animations_rest();
+        if self.animations_held && !rest {
+            continue_endless_animations(&reflow_request.animations, now);
+        }
+        self.animations_held = rest;
+
         let document = unsafe { ServoLayoutNode::new(&reflow_request.document) };
         let document = unsafe { document.dangerous_style_node() }
             .as_document()
@@ -1168,6 +1183,10 @@ impl LayoutThread {
                 &image_resolver,
                 accessibility_damage.as_mut(),
             );
+        // BLITZ
+        if rest {
+            hold_endless_animations(&reflow_request.animations, now);
+        }
 
         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
@@ -2204,4 +2223,48 @@ fn has_ending_animation(animations: &DocumentAnimationSet) -> bool {
                     )
             })
     })
+}
+
+/// BLITZ: pause endless animations the way `animation-play-state` does. The script then stops asking
+/// for frames, and a timer of the page does not make them show their next one.
+fn hold_endless_animations(animations: &DocumentAnimationSet, now: f64) {
+    for animation in endless_animations(&mut animations.sets.write()) {
+        if animation.state == AnimationState::Running && animation.duration > 0.0 {
+            let elapsed = held_position(now - animation.started_at, animation.duration);
+            animation.state = AnimationState::Paused(elapsed / animation.duration);
+        }
+    }
+}
+
+/// BLITZ: let them go on from where they were. Those the page paused itself are paused again when
+/// their style is computed, which happens right after this.
+fn continue_endless_animations(animations: &DocumentAnimationSet, now: f64) {
+    for animation in endless_animations(&mut animations.sets.write()) {
+        if let AnimationState::Paused(progress) = animation.state {
+            animation.started_at = now - animation.duration * progress;
+            animation.state = AnimationState::Running;
+        }
+    }
+}
+
+fn endless_animations(
+    sets: &mut style::FxHashMap<AnimationSetKey, ElementAnimationSet>,
+) -> impl Iterator<Item = &mut Animation> {
+    sets.values_mut()
+        .flat_map(|set| &mut set.animations)
+        .filter(|animation| {
+            matches!(
+                animation.iteration_state,
+                KeyframesIterationState::Infinite(..)
+            )
+        })
+}
+
+/// BLITZ: how many seconds into its iteration an animation stands still.
+fn held_position(elapsed: f64, duration: f64) -> f64 {
+    /// Restyling adds this to the time and takes it off again. Only coarse steps survive that, and
+    /// any difference would count as a change of the page.
+    const STEPS_PER_SECOND: f64 = 1024.0;
+    // The script is late to start the next iteration, and until then the end of this one shows.
+    ((elapsed * STEPS_PER_SECOND).round() / STEPS_PER_SECOND).min(duration)
 }

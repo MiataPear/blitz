@@ -22,7 +22,9 @@ use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSharedMemory;
-pub use animations::{has_ending_animation, note_ending_animation};
+pub use animations::{
+    animations_rest, has_ending_animation, note_ending_animation, set_animations_rest,
+};
 pub use pictures::{Picture, picture_for, release_unused_pictures};
 pub use snapshot::*;
 use webrender_api::units::DeviceIntSize;

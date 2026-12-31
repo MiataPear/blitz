@@ -505,6 +505,7 @@ impl Painter {
         if pause {
             self.animations_paused_at.set(Some(Instant::now()));
             self.draw_paused_animations.set(true);
+            pixels::set_animations_rest(true);
         }
         pause
     }
@@ -537,6 +538,11 @@ impl Painter {
         if self.animations_paused_at.take().is_none() {
             return;
         }
+        pixels::set_animations_rest(false);
+        // Layout paused the endless ones, so no page asks for frames. One layout starts them again.
+        self.send_to_constellation(EmbedderToConstellationMessage::TickAnimation(
+            self.webview_renderers.keys().copied().collect(),
+        ));
         let mut start = false;
         for webview_renderer in self.webview_renderers.values() {
             start |= self
