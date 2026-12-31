@@ -43,6 +43,8 @@ if command -v cargo >/dev/null 2>&1; then
   else
     echo "--> Servo tests on real pages (a few minutes)"
     servo_test cargo test -p blitz-engine --features servo-backend --test servo_masks -- --ignored
+    servo_test cargo test -p blitz-engine --features servo-backend --test servo_containers -- --ignored
+    servo_test cargo test -p blitz-engine --features servo-backend --test servo_wpt -- --ignored
     servo_test cargo test -p blitz-engine --features servo-backend --test servo_page -- --ignored
     servo_test cargo test -p blitz-app -- --ignored
   fi

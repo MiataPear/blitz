@@ -1,0 +1,26 @@
+# file | test | reason
+container-inner-at-rules.html | @font-face is defined regardless of evaluation | Servo has no document.fonts.load
+display-none.html | getComputedStyle on ::before when ancestor element is display:none | Servo gives no styles for ::before without a box
+display-none.html | getComputedStyle on ::before when container is display:none | Servo gives no styles for ::before without a box
+display-none.html | getComputedStyle when ::before is display:none | Servo gives no styles for ::before without a box
+display-none.html | getComputedStyle when display:none inner container has forced style | inside a hidden element, Stylo skips containers that have no styles yet, and asks the one outside
+display-none.html | getComputedStyle when intermediate ancestor is display:none | inside a hidden element, Stylo skips containers that have no styles yet, and asks the one outside
+nested-query-containers.html | test20 - table-cell - 0b011 | Servo puts the baseline of empty table cells elsewhere. Fixed with vertical-align: top
+nested-query-containers.html | test25 - table - 0b000 | Servo makes nested tables with borders too high, also without containers
+nested-query-containers.html | test26 - table - 0b001 | Servo makes nested tables with borders too high, also without containers
+nested-query-containers.html | test27 - table - 0b010 | Servo makes nested tables with borders too high, also without containers
+nested-query-containers.html | test28 - table - 0b011 | Servo makes nested tables with borders too high, also without containers
+nested-query-containers.html | test29 - table - 0b100 | Servo makes nested tables with borders too high, also without containers
+nested-query-containers.html | test30 - table - 0b101 | Servo makes nested tables with borders too high, also without containers
+nested-query-containers.html | test31 - table - 0b110 | Servo makes nested tables with borders too high, also without containers
+nested-query-containers.html | test32 - table - 0b111 | Servo makes nested tables with borders too high, also without containers
+query-evaluation.html | ((unknown) or (height) or (width)) | Stylo takes "unknown or true" as true
+query-evaluation.html | ((unknown) or (width) or (width)) | Stylo takes "unknown or true" as true
+query-evaluation.html | ((width) or (unknown) or (width)) | Stylo takes "unknown or true" as true
+query-evaluation.html | ((width) or (width) or (unknown)) | Stylo takes "unknown or true" as true
+size-feature-evaluation.html | (inline-size < 200px) (.vertical) | Servo has vertical text switched off
+size-feature-evaluation.html | (inline-size >= 200px) (.vertical) | Servo has vertical text switched off
+size-feature-evaluation.html | (max-block-size: 100px) (.vertical) | Servo has vertical text switched off
+size-feature-evaluation.html | (max-inline-size: 199px) (.vertical) | Servo has vertical text switched off
+size-feature-evaluation.html | (min-block-size: 101px) (.vertical) | Servo has vertical text switched off
+size-feature-evaluation.html | (min-inline-size: 200px) (.vertical) | Servo has vertical text switched off
