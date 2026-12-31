@@ -152,9 +152,9 @@ frame, without the kept image.
   runs down into the toolbar.
 - Tabs show their close button at the end. Sleeping ones have a moon there, which turns into the
   close button when the pointer is anywhere on the tab, or when the keyboard reaches it.
-- With many tabs (under 120 px each), the site icon turns into the close button in the same way, and
-  the title gets the room at the end. The moon of a sleeping tab then sits on its icon. Both sides of
-  the icon select the tab, and so does a press on the icon before the close button has come up.
+- A visible title, even a truncated one, keeps the site icon separate from the close button.
+  Only icon-only tabs swap the icon for the close button on hover or keyboard focus. A sleeping
+  tab then shows its moon on the icon. Clicking either side or pressing before the swap selects it.
 - The lines on both sides of a tab fade out while the pointer is on it, as its highlight fades in.
 - A sleeping tab shows a moon where its close button goes, and the moon turns into that button.
 - A new tab slides out from behind the one before it, and a closed tab slides back and fades while

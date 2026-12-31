@@ -222,7 +222,7 @@ enum Draw {
     Path(Outline, Ink),
     Cells(Vec<Rect>, Color),
     Shadow(Shadow),
-    Text(PlacedLine, Color),
+    Text(PlacedLine, Color, Option<(f32, f32)>),
     Letters(Vec<Letter>, Color),
     Icon(Icon, Rect, Option<Color>),
     SolidIcon(Icon, Rect, Color),
@@ -398,7 +398,11 @@ impl DrawList {
 
     pub(crate) fn text(&mut self, line: PlacedLine, color: Color) {
         // Characters are drawn at whole pixels, up to one away from where they belong.
-        self.add(line.ink(), 2.0, Draw::Text(line, color));
+        self.add(line.ink(), 2.0, Draw::Text(line, color, None));
+    }
+
+    pub(crate) fn faded_text(&mut self, line: PlacedLine, color: Color, start: f32, end: f32) {
+        self.add(line.ink(), 2.0, Draw::Text(line, color, Some((start, end))));
     }
 
     /// Characters in one style and colour, each with its own brightness from 0 to 1.
@@ -593,11 +597,28 @@ impl Draw {
                 );
                 canvas.fill_path(&path, &paint);
             }
-            Self::Text(line, color) => text.fill(canvas, [line], *color),
+            Self::Text(line, color, fade) => {
+                let paint = match *fade {
+                    Some((start, end)) => Paint::linear_gradient(
+                        start,
+                        0.0,
+                        end,
+                        0.0,
+                        *color,
+                        with_alpha(*color, 0.0),
+                    ),
+                    None => Paint::color(*color),
+                };
+                text.fill(canvas, [line], paint);
+            }
             Self::Letters(letters, color) => {
                 for shade in letters.chunk_by(|a, b| a.shade == b.shade) {
                     let color = with_alpha(*color, f32::from(shade[0].shade) / SHADES);
-                    text.fill(canvas, shade.iter().map(|letter| &letter.place), color);
+                    text.fill(
+                        canvas,
+                        shade.iter().map(|letter| &letter.place),
+                        Paint::color(color),
+                    );
                 }
             }
             Self::Icon(icon, rect, tint) => icons.draw(canvas, *icon, *rect, *tint),

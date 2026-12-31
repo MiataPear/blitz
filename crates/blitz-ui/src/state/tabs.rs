@@ -8,9 +8,8 @@ use blitz_runtime::blitz_core::TabId;
 use crate::geometry::Rect;
 use crate::model::UiModel;
 use crate::motion::{self, Easing, Transition};
-use crate::scene::{Scene, TAB_GAP, TAB_WIDTH, TabItem, Target};
+use crate::scene::{Scene, TAB_CLOSE_INSET, TAB_GAP, TAB_WIDTH, TabItem, Target};
 use crate::state::Ui;
-use crate::theme::bar;
 
 /// How far a selected tab's shoulder reaches over the tab before it.
 const SHOULDER_OVERLAP: f32 = 6.0;
@@ -27,7 +26,6 @@ pub(crate) struct TabHold {
     width: f32,
     scroll: f32,
     /// The look of the closed tab, so that the close buttons of the others stay in the same place.
-    pub(crate) crowded: bool,
     pub(crate) narrow: bool,
     /// The middle of the close button of the closed tab, if that was the last one. The new last tab
     /// must have its own there too.
@@ -41,10 +39,10 @@ impl TabHold {
             return (self.width, self.scroll);
         };
         // The close button is this part of the width, and that many pixels, into its tab.
-        let (part, offset) = match (self.crowded, self.narrow) {
-            (true, true) => (0.5, 0.0),
-            (true, false) => (0.0, bar(22.0)),
-            (false, _) => (1.0, bar(-20.0)),
+        let (part, offset) = if self.narrow {
+            (0.5, 0.0)
+        } else {
+            (1.0, -TAB_CLOSE_INSET)
         };
         let widths = count - 1.0 + part;
         let rest = left + (count - 1.0) * TAB_GAP + offset;
@@ -114,7 +112,7 @@ impl HoverFade {
 /// in the place of the icon.
 fn moved(item: &TabItem, rect: Rect) -> TabItem {
     let mut moved = item.clone();
-    moved.close.x = if item.crowded {
+    moved.close.x = if item.narrow {
         rect.x + (item.close.x - item.rect.x)
     } else {
         rect.right() - (item.rect.right() - item.close.x)
@@ -213,7 +211,6 @@ impl Ui {
             tabs: tabs.iter().map(|tab| tab.id).filter(|t| *t != id).collect(),
             width: closed.rect.w,
             scroll: self.scene.tab_scroll,
-            crowded: closed.crowded,
             narrow: closed.narrow,
             close: last.then(|| closed.close.center().0),
         });
@@ -333,11 +330,11 @@ impl Ui {
     }
 
     /// From 0 to 1: how much of a tab's close button shows. Sleeping tabs have a moon there and
-    /// crowded ones their icon, so theirs comes up when the pointer is anywhere on the tab or the
+    /// narrow ones their icon, so theirs comes up when the pointer is anywhere on the tab or the
     /// keyboard gets to it.
     pub(crate) fn close_amount(&self, tab: &TabItem, now: Instant) -> f32 {
         let focused = self.focus_visible && self.focus == Some(Target::CloseTab(tab.id));
-        let always = !tab.crowded && (tab.selected || !tab.sleeping);
+        let always = !tab.narrow && (tab.selected || !tab.sleeping);
         if always || focused {
             1.0
         } else {
@@ -345,7 +342,7 @@ impl Ui {
         }
     }
 
-    /// What a press on `target` is meant for. In a crowded tab the close button comes up in the
+    /// What a press on `target` is meant for. In a narrow tab the close button comes up in the
     /// place of the icon, so a press that is quicker than that was aimed at the icon and selects the
     /// tab. While tabs are being closed one after the other, every press closes the next one.
     pub(crate) fn meant(&self, target: Target, now: Instant) -> Target {
@@ -353,7 +350,7 @@ impl Ui {
             return target;
         };
         let tab = self.scene.tabs.iter().find(|tab| tab.id == id);
-        let shows = tab.is_none_or(|tab| !tab.crowded || self.close_amount(tab, now) >= 0.5);
+        let shows = tab.is_none_or(|tab| !tab.narrow || self.close_amount(tab, now) >= 0.5);
         if shows || self.state.tab_hold.is_some() {
             target
         } else {
@@ -367,6 +364,7 @@ mod tests {
     use super::*;
     use crate::model::NEW_TAB_URL;
     use crate::state::{UiCommand, WindowCommand};
+    use crate::theme::bar;
     use blitz_runtime::blitz_core::TabState;
     use blitz_runtime::{BrowserCommand, TabSnapshot};
 
@@ -729,10 +727,27 @@ mod tests {
     }
 
     #[test]
-    fn a_quick_press_on_the_icon_of_a_crowded_tab_selects_it() {
+    fn a_truncated_title_keeps_the_icon_separate_from_close() {
+        let (mut ui, model) = open(13);
+        let tab = ui.scene.tabs[0].clone();
+        assert!(!tab.title.is_empty() && tab.rect.w < bar(120.0));
+        let x = tab.rect.x + tab.icon_x + bar(8.0);
+        let y = tab.rect.center().1;
+        let now = Instant::now();
+        ui.pointer_moved(x, y, now);
+        let now = now + motion::HOVER;
+        assert!(tab.close.x > x + bar(8.0));
+        assert_eq!(
+            ui.pointer_down(1, false, &model, now),
+            [UiCommand::Browser(BrowserCommand::ActivateTab(tab.id))]
+        );
+    }
+
+    #[test]
+    fn a_quick_press_on_the_icon_of_a_narrow_tab_selects_it() {
         let (mut ui, model) = open(40);
         let tab = ui.scene.tabs[ui.scene.tabs.len() - 3].clone();
-        assert!(tab.crowded && !tab.selected);
+        assert!(tab.narrow && !tab.selected);
         let (x, y) = tab.close.center();
         let now = Instant::now();
         ui.pointer_moved(x, y, now);

@@ -644,19 +644,19 @@ impl TextEngine {
         }
     }
 
-    /// Draw lines in one colour. Neighbours in the same font are drawn together.
+    /// Draw lines with one paint. Neighbours in the same font are drawn together.
     pub(crate) fn fill<'a, R: Renderer>(
         &mut self,
         canvas: &mut Canvas<R>,
         lines: impl IntoIterator<Item = &'a PlacedLine>,
-        color: Color,
+        mut paint: Paint,
     ) {
         let mut batch: Option<(FontId, f32)> = None;
         let mut glyphs = Vec::new();
         let mut draw = |font: Option<(FontId, f32)>, glyphs: &mut Vec<PositionedGlyph>| {
             let glyphs = std::mem::take(glyphs);
             if let Some((font, size)) = font {
-                let paint = Paint::color(color).with_font_size(size);
+                paint.set_font_size(size);
                 // A font that fails to rasterize leaves a gap; the rest of the interface still works.
                 let _ = canvas.fill_glyph_run(font, &[], glyphs, &paint);
             }
@@ -692,7 +692,7 @@ impl TextEngine {
         top: f32,
     ) {
         let line = self.place(text, style, (x, top), &canvas.transform());
-        self.fill(canvas, [&line], color);
+        self.fill(canvas, [&line], Paint::color(color));
     }
 }
 

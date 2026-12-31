@@ -12,15 +12,17 @@ use crate::paint::list::Ink;
 use crate::scene::{BAR_ADDRESS, BAR_LABEL, TabItem, Target};
 use crate::theme::{self, bar, with_alpha};
 
+/// Center tab contents between the top of the sloped shoulders and the toolbar.
+const TAB_CONTENT_Y: f32 = bar(26.0);
+
 impl Painter<'_> {
-    /// The highlight of a hovered tab. The selected tab starts at the same height and runs down into
-    /// the toolbar.
+    /// Center the hover highlight on the tab contents. The selected tab extends into the toolbar.
     pub(super) fn tab_highlight(&self, tab: Rect) -> Rect {
         // On a whole device pixel, so its straight edges are sharp.
         let scale = self.ui.state.scale;
         let sharp = |length: f32| (length * scale).round() / scale;
-        let top = sharp(bar(8.0));
-        tab.child(0.0, top, tab.w, sharp(bar(40.0)) - top)
+        let top = sharp(bar(10.0));
+        tab.child(0.0, top, tab.w, sharp(bar(42.0)) - top)
     }
 
     // --- Title bar & tabs ----------------------------------------------------------------------
@@ -44,7 +46,7 @@ impl Painter<'_> {
                 self.list.clip(Rect::new(left, clip.y, width, clip.h));
             }
             if tab.selected {
-                let top = self.tab_highlight(tab.rect).y;
+                let top = self.tab_highlight(tab.rect).y - bar(2.0);
                 let path = angled_tab_path(Rect {
                     y: top,
                     h: tab.rect.bottom() - top,
@@ -76,16 +78,25 @@ impl Painter<'_> {
                 } else {
                     theme::TEXT_SECONDARY
                 };
-                let (x, y) = (tab.rect.x + bar(36.0), tab.rect.y + bar(16.0));
-                self.list.save();
-                if self.ui.tab_slide.is_some() {
-                    // The title is cut to fit the final width, which a growing tab has yet to reach.
-                    let right = tab.rect.right() - tab.title_end();
-                    let width = (right - x).max(0.0);
-                    self.list.clip(Rect::new(x, tab.rect.y, width, tab.rect.h));
+                let x = tab.rect.x + bar(36.0);
+                let y = tab.rect.y + TAB_CONTENT_Y - bar(8.0);
+                let right = tab.rect.right() - tab.title_end();
+                let width = right - x;
+                if width > 0.0 {
+                    let line =
+                        self.ui
+                            .text
+                            .place(&tab.title, BAR_LABEL, (x, y), self.list.transform());
+                    if line.width() > width {
+                        let fade = bar(24.0).min(width * 0.55);
+                        self.list.save();
+                        self.list.clip(Rect::new(x, tab.rect.y, width, tab.rect.h));
+                        self.list.faded_text(line, color, right - fade, right);
+                        self.list.restore();
+                    } else {
+                        self.list.text(line, color);
+                    }
                 }
-                self.text(&tab.title, BAR_LABEL, color, x, y);
-                self.list.restore();
             }
             self.tab_close(tab, view.opacity);
             self.list.restore();
@@ -112,7 +123,7 @@ impl Painter<'_> {
 
     /// The close button. On a sleeping tab a moon stands here until the button shows.
     fn tab_close(&mut self, tab: &TabItem, opacity: f32) {
-        let (cx, cy) = (tab.close.center().0, tab.rect.center().1);
+        let (cx, cy) = (tab.close.center().0, tab.rect.y + TAB_CONTENT_Y);
         let pointed = self.ui.hover_amount(Target::CloseTab(tab.id), self.now);
         if pointed > 0.0 {
             let size = tab.close.w.min(bar(22.0));
@@ -122,7 +133,7 @@ impl Painter<'_> {
         }
         let cross = self.ui.close_amount(tab, self.now);
         let (moon_size, cross_size) = (self.swap_size(1.0 - cross), self.swap_size(cross));
-        if cross < 1.0 && tab.sleeping && !tab.crowded {
+        if cross < 1.0 && tab.sleeping && !tab.narrow {
             self.scaled((cx, cy), moon_size, |p| {
                 p.list.set_alpha(opacity * (1.0 - cross));
                 p.icon(
@@ -148,9 +159,9 @@ impl Painter<'_> {
         }
     }
 
-    /// The site icon, which makes way for the close button in crowded tabs.
+    /// The site icon, which makes way for the close button in narrow tabs.
     fn tab_icon(&mut self, tab: &TabItem, opacity: f32) {
-        let covered = if tab.crowded {
+        let covered = if tab.narrow {
             self.ui.close_amount(tab, self.now)
         } else {
             0.0
@@ -158,7 +169,9 @@ impl Painter<'_> {
         if covered >= 1.0 {
             return;
         }
-        let icon_rect = tab.rect.child(tab.icon_x, bar(16.0), bar(16.0), bar(16.0));
+        let icon_rect = tab
+            .rect
+            .child(tab.icon_x, TAB_CONTENT_Y - bar(8.0), bar(16.0), bar(16.0));
         let size = self.swap_size(1.0 - covered);
         self.scaled(icon_rect.center(), size, |p| {
             p.site_and_badges(tab, icon_rect, opacity * (1.0 - covered));
@@ -192,7 +205,7 @@ impl Painter<'_> {
         }
 
         // With no room for a moon at the end of the tab, it goes on the icon.
-        if tab.crowded && tab.sleeping {
+        if tab.narrow && tab.sleeping {
             let (cx, cy) = badge.center();
             self.circle(cx, cy, bar(7.0), theme::SURFACE_TABS);
             self.icon(Icon::Moon, badge.inset(bar(1.5)), None);

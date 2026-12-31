@@ -68,8 +68,8 @@ pub(crate) const TAB_WIDTH: f32 = bar(197.0);
 const TAB_MIN_WIDTH: f32 = bar(48.0);
 /// Narrower tabs show no title.
 const TAB_NARROW_THRESHOLD: f32 = bar(90.0);
-/// In narrower tabs the site icon turns into the close button, which leaves its room to the title.
-const TAB_CROWDED_THRESHOLD: f32 = bar(120.0);
+/// Keep the close hover circle clear of the angled shoulder, even when selection changes.
+pub(crate) const TAB_CLOSE_INSET: f32 = bar(25.0);
 pub(crate) const TAB_GAP: f32 = bar(4.0);
 const WINDOW_BUTTONS_WIDTH: f32 = bar(138.0);
 /// Empty strip kept free so the window can always be dragged.
@@ -309,7 +309,6 @@ pub struct TabItem {
     pub icon_x: f32,
     pub selected: bool,
     /// The close button takes the place of the icon.
-    pub crowded: bool,
     pub narrow: bool,
     pub sleeping: bool,
     pub loading: bool,
@@ -321,19 +320,13 @@ pub struct TabItem {
 impl TabItem {
     /// How far from the right edge of the tab its title ends.
     pub(crate) const fn title_end(&self) -> f32 {
-        title_end(self.crowded, self.sleeping)
+        title_end(self.sleeping)
     }
 }
 
-const fn title_end(crowded: bool, sleeping: bool) -> f32 {
-    bar(if crowded {
-        14.0
-    } else if sleeping {
-        // The moon is wider than the cross.
-        34.0
-    } else {
-        30.0
-    })
+const fn title_end(sleeping: bool) -> f32 {
+    // The moon is wider than the cross.
+    TAB_CLOSE_INSET + bar(if sleeping { 18.0 } else { 15.0 })
 }
 
 /// A bookmark or folder on the bookmarks bar.
@@ -695,10 +688,10 @@ impl Scene {
         let ideal = (room - TAB_GAP * (count - 1.0)) / count;
         let width = held.map_or(ideal.clamp(TAB_MIN_WIDTH, TAB_WIDTH), |(width, _)| width);
         let step = width + TAB_GAP;
-        let (crowded, narrow) = state.tab_hold.as_ref().map_or(
-            (width < TAB_CROWDED_THRESHOLD, width < TAB_NARROW_THRESHOLD),
-            |hold| (hold.crowded, hold.narrow),
-        );
+        let narrow = state
+            .tab_hold
+            .as_ref()
+            .map_or(width < TAB_NARROW_THRESHOLD, |hold| hold.narrow);
 
         let clip_left = if mac_controls { left - 10.0 } else { 0.0 };
         self.tab_clip = Rect::new(clip_left, strip.y, left + room + 10.0 - clip_left, strip.h);
@@ -730,18 +723,23 @@ impl Scene {
             } else {
                 bar(14.0)
             };
-            let (close_x, close_width) = if crowded {
+            let (close_x, close_width) = if narrow {
                 // No wider than it has to be, so that the rest of the tab still selects it.
                 (icon_x - bar(6.0), bar(28.0))
             } else {
-                (width - bar(38.0), bar(36.0))
+                let hit_width = bar(36.0);
+                (width - TAB_CLOSE_INSET - hit_width / 2.0, hit_width)
             };
             let close = rect.child(close_x, 0.0, close_width, rect.h);
             let title = if narrow {
                 String::new()
             } else {
-                let room = width - bar(36.0) - title_end(crowded, sleeping);
-                text.fit(tab_title(tab), BAR_LABEL, room.max(0.0))
+                let room = width - bar(36.0) - title_end(sleeping);
+                // Keep a little beyond the fade, without drawing an entire URL into a small tab.
+                let title = tab_title(tab);
+                let line = text.line(title, BAR_LABEL);
+                let end = line.byte_at(room + bar(16.0));
+                title[..end].to_string()
             };
             let mut a11y_label = tab_title(tab).to_string();
             if sleeping {
@@ -758,7 +756,6 @@ impl Scene {
                 icon: site_icon(&tab.url),
                 icon_x,
                 selected,
-                crowded,
                 narrow,
                 sleeping,
                 loading,
@@ -2234,7 +2231,7 @@ mod tests {
         assert!(scene.address.w > 340.0, "{:?}", scene.address);
         for tab in &scene.tabs {
             assert_eq!(tab.rect.w.to_bits(), TAB_MIN_WIDTH.to_bits());
-            assert!(tab.crowded && tab.narrow && tab.title.is_empty());
+            assert!(tab.narrow && tab.title.is_empty());
             // The rest have scrolled out of reach.
             if tab.rect.right() > scene.new_tab.x {
                 continue;
