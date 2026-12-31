@@ -175,6 +175,10 @@ painted into another one that is see-through where `UiModel::engine_shows_page` 
 over the page. The pointer, keyboard, and input methods go to the page when nothing in the interface
 wants them; browser shortcuts and right-click menus stay with Blitz.
 
+`Ctrl+F` opens the find bar over the page (`scene/find.rs`, `state/find.rs`). A script in the page
+(`blitz-engine/src/find.js`) counts the matches and selects one. It keeps nothing afterwards: each
+step searches again from the selection. Text in frames and shadow roots is not found.
+
 ## Performance rules
 
 - The event loop sleeps unless something is moving. `Ui::next_frame` says when to wake up, and

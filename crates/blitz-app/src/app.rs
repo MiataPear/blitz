@@ -383,6 +383,9 @@ impl App {
     /// Lay out again, tell the engine and screen readers what moved, and schedule a repaint.
     fn refresh(&mut self) {
         self.stale = false;
+        if let Some(search) = self.ui.changed_search() {
+            self.backend.dispatch(search);
+        }
         let scale = self.scale();
         let Some(shell) = self.shell.as_mut() else {
             return;
@@ -815,6 +818,11 @@ impl App {
             && self.ui.state.open_popover().is_none()
     }
 
+    /// Pages without focus show their selection in a faint gray, and a match is a selection.
+    fn page_looks_focused(&self) -> bool {
+        self.page_owns_keyboard() || self.ui.state.find_open()
+    }
+
     fn pointer_moved(&mut self, position: PhysicalPosition<f64>) {
         let scale = f64::from(self.scale());
         self.pointer = ((position.x / scale) as f32, (position.y / scale) as f32);
@@ -923,7 +931,7 @@ impl App {
         let shift = self.modifiers.shift_key();
         let commands = self.ui.pointer_down(count, shift, &self.backend.model, now);
         self.run(commands, event_loop);
-        self.backend.set_page_focused(self.page_owns_keyboard());
+        self.backend.set_page_focused(self.page_looks_focused());
     }
 
     fn pointer_released(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
@@ -1007,6 +1015,8 @@ impl App {
                             ui_k,
                             UiKey::Char(
                                 't' | 'w'
+                                    | 'f'
+                                    | 'g'
                                     | 'r'
                                     | 'l'
                                     | 'd'
@@ -1026,7 +1036,7 @@ impl App {
                 if is_browser_shortcut {
                     let commands = self.ui.key(ui_k, mods, &self.backend.model, now);
                     self.run(commands, event_loop);
-                    self.backend.set_page_focused(self.page_owns_keyboard());
+                    self.backend.set_page_focused(self.page_looks_focused());
                     return;
                 }
             }
@@ -1059,7 +1069,7 @@ impl App {
             self.ui.text_input(text, &self.backend.model, now);
         }
         self.run(commands, event_loop);
-        self.backend.set_page_focused(self.page_owns_keyboard());
+        self.backend.set_page_focused(self.page_looks_focused());
     }
 
     fn access_action(&mut self, request: &ActionRequest, event_loop: &ActiveEventLoop) {
@@ -1355,7 +1365,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Focused(focused) => {
                 self.ui.window_focus(focused, now);
                 self.backend
-                    .set_page_focused(focused && self.page_owns_keyboard());
+                    .set_page_focused(focused && self.page_looks_focused());
                 self.refresh();
                 if focused {
                     self.follow_screen();

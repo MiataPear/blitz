@@ -11,7 +11,9 @@ use std::rc::Rc;
 use blitz_adblock::{CompiledList, ContentBlocker, FilterError, FilterList};
 use blitz_config::{BlitzConfig, SearchEngine};
 use blitz_core::{BoundedCache, TabId, TabManager, TabPolicy, TabState};
-use blitz_engine::{EngineError, EngineEvent, IsolationMode, PageCursor, ViewportRect, WebEngine};
+use blitz_engine::{
+    EngineError, EngineEvent, FindStep, Found, IsolationMode, PageCursor, ViewportRect, WebEngine,
+};
 use blitz_storage::{Bookmark, HistoryEntry, SavedSessionTab, Storage, StorageError};
 use thiserror::Error;
 
@@ -69,6 +71,8 @@ pub enum BrowserCommand {
     /// Make the active page larger or smaller, and other pages of its site with it. Lasts until
     /// Blitz restarts.
     Zoom(ZoomStep),
+    /// Look for text in the active page and show a match. [`BrowserSnapshot::found`] has the result.
+    Find { text: String, step: FindStep },
     /// Pause or resume the ad blocker for every site. Lasts until Blitz restarts.
     SetBlockingPaused(bool),
     /// Run an idle sweep to hibernate inactive background tabs and reclaim engine RAM.
@@ -160,6 +164,8 @@ pub struct BrowserSnapshot {
     pub active_url: String,
     /// Size of the active page in percent, or `None` if it is not a web page.
     pub zoom_percent: Option<u16>,
+    /// Result of the last search in the active page, until that page changes.
+    pub found: Option<Found>,
     pub search_engine: SearchEngine,
     pub live_tab_count: usize,
     pub live_webview_count: usize,
@@ -196,6 +202,8 @@ pub struct BrowserController<E: WebEngine> {
     viewport: ViewportRect,
     /// Sites whose pages are not shown at their normal size, with the size in percent.
     zooms: HashMap<String, u16>,
+    /// Result of the last search, and the tab it was in.
+    found: Option<(TabId, Found)>,
 }
 
 impl<E: WebEngine> BrowserController<E> {
@@ -224,6 +232,7 @@ impl<E: WebEngine> BrowserController<E> {
             blocker,
             viewport,
             zooms: HashMap::new(),
+            found: None,
         }
     }
 
@@ -356,6 +365,12 @@ impl<E: WebEngine> BrowserController<E> {
                 self.zoom(step);
                 Ok(Vec::new())
             }
+            BrowserCommand::Find { text, step } => {
+                if let (Some(tab_id), Some(_)) = (self.tabs.active_tab_id(), self.active_zoom()) {
+                    self.engine.find(tab_id, &text, step);
+                }
+                Ok(Vec::new())
+            }
             BrowserCommand::SetBlockingPaused(paused) => {
                 self.blocker.set_paused(paused);
                 Ok(Vec::new())
@@ -405,7 +420,17 @@ impl<E: WebEngine> BrowserController<E> {
                         session_dirty = true;
                     }
                 }
-                EngineEvent::LoadStatusChanged { .. } | EngineEvent::ContentBlocked => {
+                EngineEvent::Found { tab_id, found } => {
+                    self.found = Some((tab_id, found));
+                    sync.ui_changed = true;
+                }
+                EngineEvent::LoadStatusChanged { tab_id, loading } => {
+                    if loading && self.found.is_some_and(|(tab, _)| tab == tab_id) {
+                        self.found = None;
+                    }
+                    sync.ui_changed = true;
+                }
+                EngineEvent::ContentBlocked => {
                     sync.ui_changed = true;
                 }
                 EngineEvent::CursorChanged { tab_id, cursor } => {
@@ -461,6 +486,7 @@ impl<E: WebEngine> BrowserController<E> {
             active_tab: self.tabs.active_tab_id(),
             active_url,
             zoom_percent: self.active_zoom(),
+            found: self.active_found(),
             search_engine: self.config.general.search_engine(),
             live_tab_count: self.tabs.live_tab_count(),
             live_webview_count: self.engine.live_view_count(),
@@ -579,6 +605,11 @@ impl<E: WebEngine> BrowserController<E> {
     /// Free what the engine can build again, once the page has gone quiet or can't be seen.
     pub fn release_idle_memory(&mut self) {
         self.engine.release_idle_memory();
+    }
+
+    fn active_found(&self) -> Option<Found> {
+        let (tab_id, found) = self.found?;
+        (self.tabs.active_tab_id() == Some(tab_id)).then_some(found)
     }
 
     /// The size of the active page in percent, or `None` if it is not a web page.
@@ -1503,6 +1534,34 @@ mod tests {
         ctrl.dispatch(BrowserCommand::ActivateTab(first), 6)
             .expect("activate");
         assert_eq!(ctrl.engine().page_zoom(first), Some(100));
+    }
+
+    #[test]
+    fn a_search_result_belongs_to_its_page() {
+        let mut ctrl = test_controller();
+        let open = |url: &str| BrowserCommand::OpenTab {
+            url: url.to_string(),
+            title: None,
+            activate: true,
+        };
+        let find = BrowserCommand::Find {
+            text: "word".to_string(),
+            step: FindStep::Stay,
+        };
+        ctrl.dispatch(open("https://example.com"), 1).expect("open");
+        let page = ctrl.snapshot().active_tab.expect("tab");
+        ctrl.dispatch(find.clone(), 2).expect("find");
+        assert_eq!(ctrl.snapshot().found, None);
+        assert!(ctrl.spin_and_sync(3).expect("sync").ui_changed);
+        assert_eq!(ctrl.snapshot().found.map(|found| found.total), Some(1));
+
+        ctrl.dispatch(open("about:newtab"), 4).expect("open");
+        ctrl.dispatch(find, 5).expect("nothing to search");
+        ctrl.spin_and_sync(6).expect("sync");
+        assert_eq!(ctrl.snapshot().found, None);
+        ctrl.dispatch(BrowserCommand::ActivateTab(page), 7)
+            .expect("back");
+        assert!(ctrl.snapshot().found.is_some());
     }
 
     #[test]

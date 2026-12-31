@@ -13,6 +13,7 @@ mod page;
 mod popovers;
 mod wallpaper;
 
+use std::f32::consts::PI;
 use std::time::Instant;
 
 use femtovg::{Canvas, Color, RenderTarget, Renderer};
@@ -23,7 +24,7 @@ use crate::model::UiModel;
 use crate::paint::kept::{Kept, Place};
 use crate::paint::list::{DrawList, Ink, Shadow};
 use crate::paint::wallpaper::GlyphSheet;
-use crate::scene::{BODY_TEXT, LABEL, Scene, Target, TooltipView};
+use crate::scene::{BODY_TEXT, CAPTION_TEXT, FindView, LABEL, Scene, Target, TooltipView};
 use crate::state::Ui;
 use crate::text::{TextEngine, TextStyle};
 use crate::theme::{self, with_alpha};
@@ -241,6 +242,9 @@ impl Painter<'_> {
         self.tab_strip();
         self.toolbar();
         self.bookmarks();
+        if let Some(find) = &self.scene.find {
+            self.find_bar(find);
+        }
         if let Some(panel) = &self.scene.ai {
             self.ai_panel(panel);
         }
@@ -494,7 +498,13 @@ impl Painter<'_> {
 
     /// Close icon button shared by panels (`44 x 44` target, `16 x 16` `Icon::Close`).
     pub(crate) fn close_icon_button(&mut self, target: Target, rect: Rect) {
-        let hovered = self.hovered(target);
+        self.icon_button(target, rect, Icon::Close, 0.0);
+    }
+
+    /// A small icon, turned by `radians`, with a background while the pointer is over it.
+    fn icon_button(&mut self, target: Target, rect: Rect, icon: Icon, radians: f32) {
+        let enabled = self.enabled(target);
+        let hovered = enabled && self.hovered(target);
         let (cx, cy) = rect.center();
         if hovered {
             let bg = Rect::centered(cx, cy, 34.0, 34.0);
@@ -502,13 +512,41 @@ impl Painter<'_> {
         }
         let tint = if hovered {
             theme::TEXT_PRIMARY
-        } else {
+        } else if enabled {
             theme::ICON_NEUTRAL
+        } else {
+            theme::STROKE_WINDOW
         };
         let scale = self.press_scale(target);
         self.scaled((cx, cy), scale, |p| {
-            p.icon(Icon::Close, Rect::centered(cx, cy, 16.0, 16.0), Some(tint));
+            let place = Rect::centered(cx, cy, 16.0, 16.0);
+            p.icon_rotated(icon, place, radians, Some(tint));
         });
+    }
+
+    fn find_bar(&mut self, view: &FindView) {
+        let rect = view.rect;
+        self.drop_shadow(rect, theme::RADIUS_CARD, 20.0, 0.35);
+        self.card(
+            rect,
+            theme::RADIUS_CARD,
+            theme::SURFACE_PANEL,
+            theme::STROKE_PANEL,
+            1.0,
+        );
+        let top = rect.y + 15.0;
+        self.single_line_field(Target::Find, "Find in page", top, 18.0);
+        let count_x = view.text.right() + 8.0;
+        self.text(
+            &view.count,
+            CAPTION_TEXT,
+            theme::TEXT_SECONDARY,
+            count_x,
+            top,
+        );
+        self.icon_button(Target::FindPrevious, view.previous, Icon::ArrowUp, 0.0);
+        self.icon_button(Target::FindNext, view.next, Icon::ArrowUp, PI);
+        self.icon_button(Target::CloseFind, view.close, Icon::Close, 0.0);
     }
 
     /// `Blitz / Tooltip` (`Surface/Raised`, `Stroke/Panel`, `r=8`, `h=30`).

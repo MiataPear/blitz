@@ -8,6 +8,7 @@ mod chats;
 mod connect;
 mod context;
 mod expenses;
+mod find;
 mod shortcuts;
 
 use accesskit::Role;
@@ -37,6 +38,7 @@ pub use chats::{ChatList, ChatRow};
 pub use connect::{ConnectView, FormField};
 pub use context::{ContextMenu, FieldAction};
 pub use expenses::ExpensesView;
+pub use find::FindView;
 pub(crate) use shortcuts::TILE;
 pub use shortcuts::{ShortcutFormView, ShortcutTile};
 
@@ -163,15 +165,30 @@ pub enum Target {
     ConnectCancel,
     Prompt,
     Send,
+    /// The text to look for in the page.
+    Find,
+    FindPrevious,
+    FindNext,
+    CloseFind,
 }
 
 impl Target {
     /// Text fields take typed input and show a white outline while focused.
     #[must_use]
     pub const fn is_field(self) -> bool {
-        matches!(self, Self::Address | Self::Search | Self::Prompt)
-            || self.is_connect_field()
+        matches!(
+            self,
+            Self::Address | Self::Search | Self::Prompt | Self::Find
+        ) || self.is_connect_field()
             || self.is_shortcut_field()
+    }
+
+    #[must_use]
+    pub const fn is_in_find_bar(self) -> bool {
+        matches!(
+            self,
+            Self::Find | Self::FindPrevious | Self::FindNext | Self::CloseFind
+        )
     }
 
     /// Fields of the form for shortcuts.
@@ -201,6 +218,7 @@ pub enum RowAction {
     SetSearchEngine(SearchEngine),
     ToggleBookmarksBar,
     Zoom(ZoomStep),
+    FindInPage,
     ToggleReducedMotion,
     ToggleMinimalShortcuts,
     ToggleWallpaper,
@@ -458,6 +476,7 @@ pub struct Scene {
     pub start: Option<StartPage>,
     pub expenses: Option<ExpensesView>,
     pub suggestions: Option<SuggestionsView>,
+    pub find: Option<FindView>,
     pub ai: Option<AiPanel>,
     pub popover: Option<PopoverView>,
     pub tooltip: Option<TooltipView>,
@@ -523,6 +542,7 @@ impl Scene {
             let visible = scene.visible_page();
             scene.expenses = Some(ExpensesView::build(tab.id, visible, page, text));
         }
+        scene.place_find(model, state, text);
         if state.ai_open {
             scene.place_ai(model, state, text);
         }
@@ -579,6 +599,10 @@ impl Scene {
             let form = self.popover.as_ref().and_then(|p| p.form.as_ref());
             let field = form.and_then(|form| form.fields.iter().find(|f| f.target == target));
             return form_text(field.map(|field| field.rect).unwrap_or_default());
+        }
+        if target == Target::Find {
+            let field = self.find.as_ref().map(|f| f.text).unwrap_or_default();
+            return (field.x, field.w, READING_TEXT);
         }
         if target == Target::Search {
             let search = self.start.as_ref().map(|s| s.search).unwrap_or_default();
@@ -1606,6 +1630,14 @@ fn popover_spec(
                 };
                 [
                     PopoverEntry::Separator,
+                    row(
+                        "Find in page",
+                        FIND_KEYS.to_string(),
+                        None,
+                        None,
+                        None,
+                        RowAction::FindInPage,
+                    ),
                     zoom("Zoom in", ZOOM_IN_KEYS.to_string(), ZoomStep::In),
                     zoom("Zoom out", ZOOM_OUT_KEYS.to_string(), ZoomStep::Out),
                     zoom("Reset zoom", format!("{percent}%"), ZoomStep::Reset),
@@ -1912,6 +1944,11 @@ const DOWNLOADS_KEYS: &str = if cfg!(target_os = "macos") {
     "⌘J"
 } else {
     "Ctrl+J"
+};
+const FIND_KEYS: &str = if cfg!(target_os = "macos") {
+    "⌘F"
+} else {
+    "Ctrl+F"
 };
 const ZOOM_IN_KEYS: &str = if cfg!(target_os = "macos") {
     "⌘+"

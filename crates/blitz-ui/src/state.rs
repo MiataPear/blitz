@@ -2,6 +2,7 @@
 
 mod chat;
 mod context;
+mod find;
 mod shortcuts;
 mod tabs;
 pub use shortcuts::ShortcutForm;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use blitz_runtime::blitz_config::{SearchEngine, Shortcut};
 use blitz_runtime::blitz_core::TabId;
+use blitz_runtime::blitz_engine::FindStep;
 use blitz_runtime::{BrowserCommand, ZoomStep};
 
 use crate::agent::{AgentCommand, AgentEvent, StepState, Task, TaskStatus};
@@ -229,6 +231,10 @@ pub struct UiState {
     pub address: TextField,
     pub search: TextField,
     pub prompt: TextField,
+    /// The text to look for in the page.
+    pub find: TextField,
+    /// The tab whose page the find bar is open for.
+    pub(crate) find_tab: Option<TabId>,
     pub connect: ConnectForm,
     pub shortcut: ShortcutForm,
     pub selected_suggestion: usize,
@@ -273,6 +279,8 @@ impl Default for UiState {
             address: TextField::default(),
             search: TextField::default(),
             prompt: TextField::default(),
+            find: TextField::default(),
+            find_tab: None,
             connect: ConnectForm::default(),
             shortcut: ShortcutForm::default(),
             selected_suggestion: 0,
@@ -293,6 +301,7 @@ impl UiState {
         match target {
             Target::Address => &self.address,
             Target::Search => &self.search,
+            Target::Find => &self.find,
             Target::ConnectAddress => &self.connect.address,
             Target::ConnectKey => &self.connect.key,
             Target::ConnectModel => &self.connect.model,
@@ -476,6 +485,8 @@ pub struct Ui {
     /// The last press was on a control, so the next one there does not make a double click.
     pressed_control: bool,
     last_shared_metadata: Vec<(TabId, String, String)>,
+    /// The last text that was looked for in the page.
+    searched: String,
 }
 
 impl Default for Ui {
@@ -530,6 +541,7 @@ impl Ui {
             pointer: (-1.0, -1.0),
             pressed_control: false,
             last_shared_metadata: Vec::new(),
+            searched: String::new(),
         }
     }
 
@@ -565,6 +577,7 @@ impl Ui {
         if gone || self.scene.size != (width, height) {
             self.close_context_menu(Instant::now());
         }
+        self.check_find(model);
         self.state.address_active = self.editing() == Some(Target::Address);
         self.state.search_active = self.editing() == Some(Target::Search);
 
@@ -1121,6 +1134,7 @@ impl Ui {
         match target {
             Target::Address => &mut self.state.address,
             Target::Search => &mut self.state.search,
+            Target::Find => &mut self.state.find,
             Target::ConnectAddress => &mut self.state.connect.address,
             Target::ConnectKey => &mut self.state.connect.key,
             Target::ConnectModel => &mut self.state.connect.model,
@@ -1308,6 +1322,8 @@ impl Ui {
                     }
                 } else if self.scene.suggestions.is_some() {
                     self.state.suggestions_dismissed = true;
+                } else if self.focus.is_some_and(Target::is_in_find_bar) {
+                    self.close_find();
                 } else if self.state.voice.is_some() {
                     return self.activate(Target::AiVoiceCancel, model, now);
                 } else if self.state.deleting_chat.is_some() {
@@ -1417,6 +1433,12 @@ impl Ui {
                     self.state.address.select_all();
                     Some(Vec::new())
                 }
+                ('f', false) => {
+                    self.open_find(model, now);
+                    Some(Vec::new())
+                }
+                ('g', false) => Some(self.find_step(FindStep::Next, model, now)),
+                ('g', true) => Some(self.find_step(FindStep::Previous, model, now)),
                 ('d', false) => Some(self.activate(Target::Star, model, now)),
                 ('i', false) => Some(self.activate(Target::Ai, model, now)),
                 ('h', true) => Some(self.go_start_page(model, now)),
@@ -1500,6 +1522,7 @@ impl Ui {
                 }
                 return Some(Vec::new());
             }
+            Key::Escape if target == Target::Find => self.close_find(),
             Key::Left if word => self.field_mut(target).go(Motion::WordLeft, mods.shift),
             Key::Right if word => self.field_mut(target).go(Motion::WordRight, mods.shift),
             Key::Left => self.field_mut(target).go(Motion::Left, mods.shift),
@@ -1534,6 +1557,12 @@ impl Ui {
             }
             Key::Enter if target.is_connect_field() => commands = self.connect(model),
             Key::Enter if target.is_shortcut_field() => commands = self.save_shortcut(model, now),
+            Key::Enter if target == Target::Find && mods.shift => {
+                commands = self.find_step(FindStep::Previous, model, now);
+            }
+            Key::Enter if target == Target::Find => {
+                commands = self.find_step(FindStep::Next, model, now);
+            }
             Key::Enter if target == Target::Prompt => {
                 commands = self.send_prompt(model);
             }
@@ -1622,6 +1651,7 @@ impl Ui {
             }
             Target::Address
             | Target::Search
+            | Target::Find
             | Target::Prompt
             | Target::ConnectAddress
             | Target::ConnectKey
@@ -1629,6 +1659,12 @@ impl Ui {
             | Target::ShortcutName
             | Target::ShortcutAddress => {
                 self.focus_on(target, false, model, now);
+                Vec::new()
+            }
+            Target::FindPrevious => self.find_step(FindStep::Previous, model, now),
+            Target::FindNext => self.find_step(FindStep::Next, model, now),
+            Target::CloseFind => {
+                self.close_find();
                 Vec::new()
             }
             Target::Star => model
@@ -1941,6 +1977,10 @@ impl Ui {
                 return vec![UiCommand::ShowBookmarksBar(!model.show_bookmarks_bar)];
             }
             RowAction::Zoom(step) => return vec![UiCommand::Browser(BrowserCommand::Zoom(step))],
+            RowAction::FindInPage => {
+                self.open_find(model, now);
+                return Vec::new();
+            }
             RowAction::ToggleReducedMotion => {
                 self.state.reduced_motion = !self.state.reduced_motion;
             }
