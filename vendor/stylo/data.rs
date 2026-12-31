@@ -326,6 +326,8 @@ pub struct ElementDataWrapper {
     /// Blitz: the size that container queries see. It isn't in `ElementData`, which is borrowed
     /// mutably while the element's own `::before` asks for the size.
     container_size: std::sync::atomic::AtomicU64,
+    /// Blitz: the number of the layout in which the element got its first styles.
+    first_styled_in: std::sync::atomic::AtomicU32,
     /// Implements optional (debug_assertions-only) thread-safety checking.
     #[cfg(debug_assertions)]
     refcell: AtomicRefCell<()>,
@@ -384,6 +386,19 @@ impl ElementDataWrapper {
             .container_size
             .load(std::sync::atomic::Ordering::Relaxed);
         euclid::default::Size2D::new(side(bits), side(bits >> 32))
+    }
+
+    /// Blitz: the number of the layout in which the element got its first styles. Until that layout
+    /// is done, nobody has seen them.
+    pub fn first_styled_in(&self) -> u32 {
+        self.first_styled_in
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Blitz: set what `first_styled_in` gives.
+    pub fn set_first_styled_in(&self, layout: u32) {
+        self.first_styled_in
+            .store(layout, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Blitz: set what `container_size` gives.

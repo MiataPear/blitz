@@ -60,6 +60,15 @@ where
             element_data.damage = RestyleDamage::reconstruct();
         }
 
+        // Blitz: see `container_queries.rs`.
+        if !element_data.has_styles() &&
+            let Some(style_data) = layout_element.style_data()
+        {
+            style_data
+                .element_data
+                .set_first_styled_in(self.context.layout_number);
+        }
+
         recalc_style_at(
             self,
             context,

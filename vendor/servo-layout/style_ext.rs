@@ -795,7 +795,6 @@ impl ComputedValuesExt for ComputedValues {
             self.used_transform_style(fragment_flags) == ComputedTransformStyle::Preserve3d
     }
 
-    /// Returns true if this fragment establishes a new stacking context and false otherwise.
     fn contains_inline_size(&self, fragment_flags: FragmentFlags) -> bool {
         // From <https://drafts.csswg.org/css-contain-2/#containment-size>, tables and their parts,
         // except for captions, can't be contained.
@@ -813,6 +812,7 @@ impl ComputedValuesExt for ComputedValues {
             self.contains_inline_size(fragment_flags)
     }
 
+    /// Returns true if this fragment establishes a new stacking context and false otherwise.
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool {
         // From <https://www.w3.org/TR/css-will-change/#valdef-will-change-custom-ident>:
         // > If any non-initial value of a property would create a stacking context on the element,

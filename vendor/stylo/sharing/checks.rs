@@ -55,6 +55,24 @@ where
     true
 }
 
+/// Blitz: whether both elements are of the same size, if they are containers. Their `::before` and
+/// `::after`, which are shared along with the style, ask for that size.
+pub fn have_same_container_size<E>(
+    target: &StyleSharingTarget<E>,
+    candidate: &StyleSharingCandidate<E>,
+) -> bool
+where
+    E: TElement,
+{
+    let data = candidate.element.borrow_data().unwrap();
+    let box_style = data.styles.primary().get_box();
+    if !box_style.get_container_type().is_size_container_type() {
+        return true;
+    }
+    let display = box_style.get_display();
+    target.element.query_container_size(display) == candidate.element.query_container_size(display)
+}
+
 /// Whether two elements have the same style attribute.
 ///
 /// First checks pointer identity (fast path), then falls back to value comparison.

@@ -239,7 +239,46 @@ const CONTAINMENT: [Case; 9] = [
     ),
 ];
 
-const CHANGES: [Case; 15] = [
+const CHANGES: [Case; 21] = [
+    case(
+        "nothing slides on first load inside two containers",
+        "<style>#a { width: 800px } #a, #b { container-type: inline-size } @container (width: 800px) { #b { width: 500px } }
+         p { width: 300px; transition: width 5s } @container (width: 500px) { p { width: 100px } }</style><div id=a><div id=b><p id=p></div></div>",
+        "const seen = [p.offsetWidth]; await frames(4); seen.push(p.offsetWidth); return seen.join('|')",
+        "100|100",
+    ),
+    case(
+        "new contents don't slide when the container changes along with them",
+        "<style>div { width: 600px; container-type: inline-size } p { width: 300px; transition: width 5s } @container (width < 400px) { p { width: 100px } }</style><div id=box></div>",
+        "await frames(2); box.innerHTML = '<p id=p></p>'; box.style.width = '300px'; const seen = [p.offsetWidth]; await frames(4); seen.push(p.offsetWidth); return seen.join('|')",
+        "100|100",
+    ),
+    case(
+        "old contents slide when their box becomes a container",
+        "<style>div { width: 600px } p { width: 300px; transition: width 5s } @container (width: 600px) { p { width: 100px } }</style><div id=box><p id=p></div>",
+        "await frames(2); box.style.containerType = 'inline-size'; await frames(4); return p.offsetWidth > 100 && p.offsetWidth < 300",
+        "true",
+    ),
+    case(
+        "neighbours that look alike have pseudo-elements of their own",
+        "<style>main { display: grid; grid-template-columns: 200px 600px } .card { container-type: inline-size } .card::before { content: ''; display: block; width: 50cqw; height: 10px }
+         @container (min-width: 400px) { .card::before { height: 20px } }</style><main><div class=card></div><div class=card></div></main>",
+        "return [...document.querySelectorAll('.card')].map(c => getComputedStyle(c, '::before')).map(s => s.width + ' ' + s.height).join('|')",
+        "100px 10px|300px 20px",
+    ),
+    case(
+        "a query can switch off an animation",
+        "<style>div { width: 600px; container-type: inline-size } @keyframes k { from { height: 50px } to { height: 50px } } p, p::before { content: ''; display: block; height: 10px; animation: k 1s infinite }
+         @container (min-width: 400px) { p, p::before { animation: none } }</style><div><p id=p></div>",
+        "await frames(4); return p.offsetHeight + '|' + getComputedStyle(p, '::before').height",
+        "10|10px",
+    ),
+    case(
+        "a query can switch on an animation",
+        "<style>div { width: 600px; container-type: inline-size } @keyframes k { from { height: 50px } to { height: 50px } } p { height: 10px } @container (min-width: 400px) { p { animation: k 1s infinite } }</style><div><p id=p></div>",
+        "await frames(4); return p.offsetHeight",
+        "50",
+    ),
     case(
         "cards that look alike and change together",
         "<style>main { display: grid; grid-template-columns: 200px 600px } .card { container-type: inline-size } p { margin: 0 } .x .card { color: red }

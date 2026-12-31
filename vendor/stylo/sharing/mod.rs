@@ -887,6 +887,12 @@ impl<E: TElement> StyleSharingCache<E> {
             return None;
         }
 
+        // Blitz: see there.
+        if !checks::have_same_container_size(target, candidate) {
+            trace!("Miss: Container size");
+            return None;
+        }
+
         if !checks::revalidate(target, candidate, shared, bloom, selector_caches) {
             trace!("Miss: Revalidation");
             return None;

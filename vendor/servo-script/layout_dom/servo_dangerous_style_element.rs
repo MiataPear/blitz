@@ -536,6 +536,11 @@ impl<'dom> style::dom::TElement for ServoDangerousStyleElement<'dom> {
                 return true;
             }
 
+            // Blitz: size containers form an independent formatting context.
+            if old_box.container_type != new_box.container_type {
+                return true;
+            }
+
             if new_box.position.is_absolutely_positioned() &&
                 old_box.original_display != new_box.original_display
             {

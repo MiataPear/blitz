@@ -180,6 +180,9 @@ pub struct LayoutThread {
     /// nothing to measure after layout.
     has_size_containers: Cell<bool>,
 
+    /// Blitz: how many layouts there were. Zero is never the number of one.
+    layout_number: Cell<u32>,
+
     /// Is this the first reflow in this LayoutThread?
     have_ever_generated_display_list: Cell<bool>,
 
@@ -928,6 +931,7 @@ impl LayoutThread {
             font_context: config.font_context,
             have_added_user_agent_stylesheets: false,
             has_size_containers: Cell::new(false),
+            layout_number: Cell::new(0),
             have_ever_generated_display_list: Cell::new(false),
             last_display_list_was_empty: Cell::new(true),
             device_has_changed: false,
@@ -1370,6 +1374,8 @@ impl LayoutThread {
                 .clone_from(&reflow_request.new_top_layer);
         }
 
+        self.layout_number
+            .set(self.layout_number.get().wrapping_add(1).max(1));
         let layout_context = LayoutContext {
             style_context: self.build_shared_style_context(
                 guards,
@@ -1390,6 +1396,7 @@ impl LayoutThread {
             parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
             device_size: reflow_request.viewport_details.device_size.cast_unit(),
             has_size_containers: AtomicBool::new(false),
+            layout_number: self.layout_number.get(),
         };
 
         let restyle = reflow_request
@@ -1440,7 +1447,7 @@ impl LayoutThread {
                 warn!("The sizes of containers in {} don't settle", self.url);
                 break;
             }
-            let Some(level) = measure_containers(dangerous_root_element) else {
+            let Some(level) = measure_containers(dangerous_root_element, &layout_context) else {
                 break;
             };
             if level > settled_levels {

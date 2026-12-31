@@ -67,6 +67,9 @@ pub(crate) struct LayoutContext<'a> {
 
     /// Blitz: whether an element that was styled is a container for size queries.
     pub has_size_containers: AtomicBool,
+
+    /// Blitz: the number of this layout, which tells styles that nobody has seen from others.
+    pub layout_number: u32,
 }
 
 impl LayoutContext<'_> {

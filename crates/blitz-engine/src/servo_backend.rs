@@ -2320,8 +2320,6 @@ mod live {
         //   responses and spill the rest to a 64 MiB SQLite disk cache.
         // - Trim worker thread pools (Stylo, Tokio, WebRender, GlobalPool, Canvas) and disable
         //   unused WebXR/Gamepad APIs to cut thread-stack and arena overhead.
-        // - Use a Servo 0.9 feature-accurate desktop User-Agent (`Firefox/109.0`, the last
-        //   release prior to CSS `@container` queries, which Servo 0.9 does not yet evaluate).
         let disk_cache = config
             .http_disk_cache_path
             .as_ref()

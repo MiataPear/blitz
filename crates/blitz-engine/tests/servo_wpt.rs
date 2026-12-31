@@ -56,6 +56,12 @@ fn folder() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/wpt")
 }
 
+fn has_ending(name: &str, ending: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|found| found == ending)
+}
+
 /// Serve the files, and return the address.
 fn serve() -> String {
     // Browsers refuse a few ports, the highest of which is 10080. Asking for any port can give those.
@@ -86,7 +92,7 @@ fn reply(mut stream: TcpStream) {
     } else {
         "404 Not Found"
     };
-    let kind = if path.ends_with(".js") {
+    let kind = if has_ending(path, "js") {
         "text/javascript"
     } else {
         "text/html"
@@ -156,7 +162,7 @@ fn official_tests_pass() {
         .expect("the tests")
         .flatten()
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.ends_with(".html") && name.contains(&only))
+        .filter(|name| has_ending(name, "html") && name.contains(&only))
         .collect();
     files.sort();
     assert!(!files.is_empty(), "no such tests");
@@ -171,10 +177,10 @@ fn official_tests_pass() {
         http_disk_cache_path: None,
     };
     let mut engine = ServoEngine::headless(config, context, Box::new(NoWaker));
-    let site = serve();
+    let address = serve();
     let (mut total, mut known, mut wrong) = (0, 0, String::new());
     for file in &files {
-        let (count, failed) = run(&mut engine, &format!("{site}/{FOLDER}/{file}"));
+        let (count, failed) = run(&mut engine, &format!("{address}/{FOLDER}/{file}"));
         println!("{file}: {} of {count} failed", failed.len());
         total += count;
         for (name, message) in failed {
