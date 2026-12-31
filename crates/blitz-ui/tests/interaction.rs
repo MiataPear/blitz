@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use blitz_runtime::blitz_core::{TabId, TabState};
+use blitz_runtime::blitz_engine::{FindStep, Found};
 use blitz_runtime::blitz_storage::{Bookmark, Chat};
-use blitz_runtime::{BrowserCommand, TabSnapshot};
+use blitz_runtime::{BrowserCommand, TabSnapshot, ZoomStep};
 use blitz_ui::{
     Agent, AgentCommand, AgentEvent, AiNotice, AiQuote, AiStatus, Approval, Artwork, ChatCommand,
     ChatEvent, ConnectRequest, ConnectStatus, ContextMenu, CursorStyle, EXPENSES_URL, ExpensesPage,
@@ -2257,4 +2258,87 @@ fn bookmarking_a_page_animates_the_star_once() {
     assert!(paint_at(&mut app, 0).is_some());
     let done = paint_at(&mut app, 300);
     assert!(done.is_none(), "filled in under 300 ms");
+}
+
+#[test]
+fn a_page_can_be_zoomed_with_keys_and_from_the_menu() {
+    let zoom = |step| vec![UiCommand::Browser(BrowserCommand::Zoom(step))];
+    let mut app = Harness::new(&["https://example.com"]);
+    app.model.zoom_percent = Some(110);
+    let shift = Modifiers {
+        shift: true,
+        ..CTRL
+    };
+    assert_eq!(app.key(Key::Char('='), CTRL), zoom(ZoomStep::In));
+    assert_eq!(app.key(Key::Char('+'), shift), zoom(ZoomStep::In));
+    assert_eq!(app.key(Key::Char('-'), CTRL), zoom(ZoomStep::Out));
+    assert_eq!(app.key(Key::Char('0'), CTRL), zoom(ZoomStep::Reset));
+
+    app.click(Target::Menu);
+    let popover = app.ui.scene().popover.as_ref().expect("menu");
+    let reset = popover
+        .rows
+        .iter()
+        .position(|row| row.label == "Reset zoom");
+    let reset = reset.expect("zoom rows on a web page");
+    assert_eq!(popover.rows[reset].detail, "110%");
+    assert_eq!(app.click(Target::Row(reset - 2)), zoom(ZoomStep::In));
+    assert_eq!(app.ui.state.open_popover(), Some(PopoverKind::Menu));
+
+    app.model.zoom_percent = None;
+    app.layout();
+    let popover = app.ui.scene().popover.as_ref().expect("menu");
+    assert!(popover.rows.iter().all(|row| row.label != "Reset zoom"));
+}
+
+#[test]
+fn text_can_be_found_in_a_page() {
+    let find = |text: &str, step| BrowserCommand::Find {
+        text: text.to_string(),
+        step,
+    };
+    let shift = Modifiers {
+        shift: true,
+        ..PLAIN
+    };
+    let mut app = Harness::new(&["https://example.com", "https://servo.org"]);
+    app.model.zoom_percent = Some(100);
+    app.key(Key::Char('f'), CTRL);
+    assert_eq!(app.ui.focused(), Some(Target::Find));
+    assert_eq!(app.ui.changed_search(), None);
+
+    app.typing("web");
+    let search = app.ui.changed_search();
+    assert_eq!(search, Some(find("web", FindStep::Stay)));
+    assert_eq!(app.ui.changed_search(), None, "each text is searched once");
+
+    app.model.found = Some(Found {
+        current: 3,
+        total: 12,
+    });
+    app.layout();
+    let bar = app.ui.scene().find.clone().expect("find bar");
+    assert_eq!(bar.count, "3 of 12");
+    let next = vec![UiCommand::Browser(find("web", FindStep::Next))];
+    let previous = vec![UiCommand::Browser(find("web", FindStep::Previous))];
+    assert_eq!(app.key(Key::Enter, PLAIN), next);
+    assert_eq!(app.key(Key::Enter, shift), previous);
+    assert_eq!(app.click(Target::FindNext), next);
+    assert_eq!(app.click(Target::FindPrevious), previous);
+    assert_eq!(app.ui.focused(), Some(Target::Find), "typing goes on");
+
+    app.key(Key::Escape, PLAIN);
+    assert!(app.ui.scene().find.is_none());
+    assert_eq!(app.ui.focused(), None);
+    app.key(Key::Char('f'), CTRL);
+    assert_eq!(app.ui.state.find.selected_text(), "web");
+    assert_eq!(app.ui.changed_search(), search);
+
+    app.model.active_tab = Some(TabId(2));
+    app.layout();
+    assert!(app.ui.scene().find.is_none(), "the bar belongs to one tab");
+
+    app.model.zoom_percent = None;
+    app.key(Key::Char('f'), CTRL);
+    assert!(app.ui.scene().find.is_none(), "only web pages have it");
 }

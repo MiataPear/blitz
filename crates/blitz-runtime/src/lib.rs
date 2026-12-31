@@ -5,12 +5,15 @@
 //! immutable [`BrowserSnapshot`] state without coupling to SQLite, hibernation rules,
 //! or Servo engine internals.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use blitz_adblock::{CompiledList, ContentBlocker, FilterError, FilterList};
 use blitz_config::{BlitzConfig, SearchEngine};
 use blitz_core::{BoundedCache, TabId, TabManager, TabPolicy, TabState};
-use blitz_engine::{EngineError, EngineEvent, IsolationMode, PageCursor, ViewportRect, WebEngine};
+use blitz_engine::{
+    EngineError, EngineEvent, FindStep, Found, IsolationMode, PageCursor, ViewportRect, WebEngine,
+};
 use blitz_storage::{Bookmark, HistoryEntry, SavedSessionTab, Storage, StorageError};
 use thiserror::Error;
 
@@ -65,12 +68,43 @@ pub enum BrowserCommand {
     },
     /// Switch the active omnibox search engine (Google or `DuckDuckGo`).
     SetSearchEngine(SearchEngine),
+    /// Make the active page larger or smaller, and other pages of its site with it. Lasts until
+    /// Blitz restarts.
+    Zoom(ZoomStep),
+    /// Look for text in the active page and show a match. [`BrowserSnapshot::found`] has the result.
+    Find { text: String, step: FindStep },
     /// Pause or resume the ad blocker for every site. Lasts until Blitz restarts.
     SetBlockingPaused(bool),
     /// Run an idle sweep to hibernate inactive background tabs and reclaim engine RAM.
     TickHibernation,
     /// Persist open tabs to SQLite for lazy startup restore.
     SaveSession,
+}
+
+/// How to change the size of a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoomStep {
+    In,
+    Out,
+    Reset,
+}
+
+/// The sizes a page can have, in percent. The same steps as in other browsers.
+const ZOOM_LEVELS: [u16; 15] = [
+    30, 50, 67, 80, 90, 100, 110, 120, 133, 150, 170, 200, 240, 300, 500,
+];
+const NORMAL_ZOOM: u16 = 100;
+
+impl ZoomStep {
+    fn from(self, percent: u16) -> u16 {
+        let mut levels = ZOOM_LEVELS.into_iter();
+        match self {
+            Self::In => levels.find(|level| *level > percent),
+            Self::Out => levels.rfind(|level| *level < percent),
+            Self::Reset => Some(NORMAL_ZOOM),
+        }
+        .unwrap_or(percent)
+    }
 }
 
 /// Domain events returned after dispatching a [`BrowserCommand`].
@@ -128,6 +162,10 @@ pub struct BrowserSnapshot {
     pub tabs: Vec<TabSnapshot>,
     pub active_tab: Option<TabId>,
     pub active_url: String,
+    /// Size of the active page in percent, or `None` if it is not a web page.
+    pub zoom_percent: Option<u16>,
+    /// Result of the last search in the active page, until that page changes.
+    pub found: Option<Found>,
     pub search_engine: SearchEngine,
     pub live_tab_count: usize,
     pub live_webview_count: usize,
@@ -162,6 +200,10 @@ pub struct BrowserController<E: WebEngine> {
     /// Shared with `engine`, which asks it about every request.
     blocker: Rc<ContentBlocker>,
     viewport: ViewportRect,
+    /// Sites whose pages are not shown at their normal size, with the size in percent.
+    zooms: HashMap<String, u16>,
+    /// Result of the last search, and the tab it was in.
+    found: Option<(TabId, Found)>,
 }
 
 impl<E: WebEngine> BrowserController<E> {
@@ -189,6 +231,8 @@ impl<E: WebEngine> BrowserController<E> {
             engine,
             blocker,
             viewport,
+            zooms: HashMap::new(),
+            found: None,
         }
     }
 
@@ -267,6 +311,16 @@ impl<E: WebEngine> BrowserController<E> {
         now_secs: u64,
     ) -> Result<Vec<BrowserEvent>, RuntimeError> {
         self.update_typed_text();
+        let events = self.run(command, now_secs);
+        self.apply_zoom();
+        events
+    }
+
+    fn run(
+        &mut self,
+        command: BrowserCommand,
+        now_secs: u64,
+    ) -> Result<Vec<BrowserEvent>, RuntimeError> {
         match command {
             BrowserCommand::OpenTab {
                 url,
@@ -306,6 +360,16 @@ impl<E: WebEngine> BrowserController<E> {
             BrowserCommand::SetSearchEngine(engine) => {
                 self.config.general.set_search_engine(engine);
                 Ok(vec![BrowserEvent::SearchEngineChanged(engine)])
+            }
+            BrowserCommand::Zoom(step) => {
+                self.zoom(step);
+                Ok(Vec::new())
+            }
+            BrowserCommand::Find { text, step } => {
+                if let (Some(tab_id), Some(_)) = (self.tabs.active_tab_id(), self.active_zoom()) {
+                    self.engine.find(tab_id, &text, step);
+                }
+                Ok(Vec::new())
             }
             BrowserCommand::SetBlockingPaused(paused) => {
                 self.blocker.set_paused(paused);
@@ -356,7 +420,17 @@ impl<E: WebEngine> BrowserController<E> {
                         session_dirty = true;
                     }
                 }
-                EngineEvent::LoadStatusChanged { .. } | EngineEvent::ContentBlocked => {
+                EngineEvent::Found { tab_id, found } => {
+                    self.found = Some((tab_id, found));
+                    sync.ui_changed = true;
+                }
+                EngineEvent::LoadStatusChanged { tab_id, loading } => {
+                    if loading && self.found.is_some_and(|(tab, _)| tab == tab_id) {
+                        self.found = None;
+                    }
+                    sync.ui_changed = true;
+                }
+                EngineEvent::ContentBlocked => {
                     sync.ui_changed = true;
                 }
                 EngineEvent::CursorChanged { tab_id, cursor } => {
@@ -378,6 +452,7 @@ impl<E: WebEngine> BrowserController<E> {
         }
 
         if session_dirty {
+            self.apply_zoom();
             let _ = self.handle_save_session()?;
         }
         Ok(sync)
@@ -410,6 +485,8 @@ impl<E: WebEngine> BrowserController<E> {
             tabs,
             active_tab: self.tabs.active_tab_id(),
             active_url,
+            zoom_percent: self.active_zoom(),
+            found: self.active_found(),
             search_engine: self.config.general.search_engine(),
             live_tab_count: self.tabs.live_tab_count(),
             live_webview_count: self.engine.live_view_count(),
@@ -528,6 +605,37 @@ impl<E: WebEngine> BrowserController<E> {
     /// Free what the engine can build again, once the page has gone quiet or can't be seen.
     pub fn release_idle_memory(&mut self) {
         self.engine.release_idle_memory();
+    }
+
+    fn active_found(&self) -> Option<Found> {
+        let (tab_id, found) = self.found?;
+        (self.tabs.active_tab_id() == Some(tab_id)).then_some(found)
+    }
+
+    /// The size of the active page in percent, or `None` if it is not a web page.
+    fn active_zoom(&self) -> Option<u16> {
+        let site = site_of(&self.tabs.active_tab()?.url)?;
+        Some(self.zooms.get(site).copied().unwrap_or(NORMAL_ZOOM))
+    }
+
+    fn zoom(&mut self, step: ZoomStep) {
+        let Some(percent) = self.active_zoom() else {
+            return;
+        };
+        let Some(site) = self.tabs.active_tab().and_then(|tab| site_of(&tab.url)) else {
+            return;
+        };
+        match step.from(percent) {
+            NORMAL_ZOOM => self.zooms.remove(site),
+            other => self.zooms.insert(site.to_string(), other),
+        };
+    }
+
+    /// Give the active page the size its site has. Other tabs get theirs once they are active.
+    fn apply_zoom(&mut self) {
+        if let (Some(tab_id), Some(percent)) = (self.tabs.active_tab_id(), self.active_zoom()) {
+            self.engine.set_page_zoom(tab_id, percent);
+        }
     }
 
     fn handle_open_tab(
@@ -897,6 +1005,15 @@ fn derive_title_from_url(url: &str) -> String {
         .filter(|host| !host.is_empty())
         .unwrap_or(url)
         .to_string()
+}
+
+/// The host and port of a web page's address, or `None` for Blitz's own pages.
+fn site_of(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    authority.rsplit('@').next().filter(|site| !site.is_empty())
 }
 
 #[cfg(test)]
@@ -1378,6 +1495,99 @@ mod tests {
         assert_eq!(after.tabs[2].state, TabState::Hibernated);
         assert_eq!(after.tabs[3].state, TabState::Hibernated);
         assert_eq!(after.tabs[4].state, TabState::Active);
+    }
+
+    #[test]
+    fn zoom_belongs_to_a_site_and_survives_leaving_it() {
+        let mut ctrl = test_controller();
+        let open = |url: &str| BrowserCommand::OpenTab {
+            url: url.to_string(),
+            title: None,
+            activate: true,
+        };
+        ctrl.dispatch(open("https://example.com/a"), 1)
+            .expect("open");
+        let first = ctrl.snapshot().active_tab.expect("tab");
+        assert_eq!(ctrl.snapshot().zoom_percent, Some(100));
+        for _ in 0..2 {
+            ctrl.dispatch(BrowserCommand::Zoom(ZoomStep::In), 2)
+                .expect("zoom in");
+        }
+        assert_eq!(ctrl.snapshot().zoom_percent, Some(120));
+        assert_eq!(ctrl.engine().page_zoom(first), Some(120));
+
+        ctrl.dispatch(open("https://other.org"), 3).expect("open");
+        let other = ctrl.snapshot().active_tab.expect("tab");
+        assert_eq!(ctrl.engine().page_zoom(other), Some(100));
+        let visit = |url: &str| BrowserCommand::Navigate {
+            tab_id: other,
+            input: url.to_string(),
+        };
+        ctrl.dispatch(visit("https://example.com/b"), 4)
+            .expect("same site as the first tab");
+        assert_eq!(ctrl.engine().page_zoom(other), Some(120));
+
+        ctrl.dispatch(BrowserCommand::Zoom(ZoomStep::Reset), 5)
+            .expect("reset");
+        assert_eq!(ctrl.engine().page_zoom(other), Some(100));
+        assert!(ctrl.zooms.is_empty());
+        ctrl.dispatch(BrowserCommand::ActivateTab(first), 6)
+            .expect("activate");
+        assert_eq!(ctrl.engine().page_zoom(first), Some(100));
+    }
+
+    #[test]
+    fn a_search_result_belongs_to_its_page() {
+        let mut ctrl = test_controller();
+        let open = |url: &str| BrowserCommand::OpenTab {
+            url: url.to_string(),
+            title: None,
+            activate: true,
+        };
+        let find = BrowserCommand::Find {
+            text: "word".to_string(),
+            step: FindStep::Stay,
+        };
+        ctrl.dispatch(open("https://example.com"), 1).expect("open");
+        let page = ctrl.snapshot().active_tab.expect("tab");
+        ctrl.dispatch(find.clone(), 2).expect("find");
+        assert_eq!(ctrl.snapshot().found, None);
+        assert!(ctrl.spin_and_sync(3).expect("sync").ui_changed);
+        assert_eq!(ctrl.snapshot().found.map(|found| found.total), Some(1));
+
+        ctrl.dispatch(open("about:newtab"), 4).expect("open");
+        ctrl.dispatch(find, 5).expect("nothing to search");
+        ctrl.spin_and_sync(6).expect("sync");
+        assert_eq!(ctrl.snapshot().found, None);
+        ctrl.dispatch(BrowserCommand::ActivateTab(page), 7)
+            .expect("back");
+        assert!(ctrl.snapshot().found.is_some());
+    }
+
+    #[test]
+    fn zoom_stops_at_its_limits_and_ignores_the_start_page() {
+        assert_eq!(ZoomStep::In.from(500), 500);
+        assert_eq!(ZoomStep::Out.from(30), 30);
+        assert_eq!(ZoomStep::Out.from(100), 90);
+        assert_eq!(
+            site_of("https://me@example.com:8080/a@b"),
+            Some("example.com:8080")
+        );
+
+        let mut ctrl = test_controller();
+        ctrl.dispatch(
+            BrowserCommand::OpenTab {
+                url: "about:newtab".to_string(),
+                title: None,
+                activate: true,
+            },
+            1,
+        )
+        .expect("open");
+        ctrl.dispatch(BrowserCommand::Zoom(ZoomStep::In), 2)
+            .expect("zoom");
+        assert_eq!(ctrl.snapshot().zoom_percent, None);
+        assert!(ctrl.zooms.is_empty());
     }
 
     #[test]

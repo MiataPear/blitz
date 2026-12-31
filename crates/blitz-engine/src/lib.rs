@@ -1,6 +1,7 @@
 //! Browser rendering engine abstraction isolating Blitz from Servo + SpiderMonkey internals.
 
 pub mod dns;
+pub mod find;
 pub mod servo_backend;
 
 use std::collections::HashMap;
@@ -13,6 +14,7 @@ use blitz_core::TabId;
 use thiserror::Error;
 
 pub use dns::{DnsError, DnsLookup, DnsRecord, DnsResolver, DnsTransport, SystemDnsTransport};
+pub use find::{FindStep, Found, MAX_MATCHES};
 #[cfg(feature = "servo-backend")]
 pub use {dpi, euclid, rustls, servo, servo_backend::ServoEngine, url};
 
@@ -62,6 +64,11 @@ pub enum EngineEvent {
     ContentBlocked,
     OpenNewTab {
         url: String,
+    },
+    /// Answers [`WebEngine::find`].
+    Found {
+        tab_id: TabId,
+        found: Found,
     },
 }
 
@@ -171,6 +178,13 @@ pub trait WebEngine {
     /// Update the `HiDPI` scale factor for all live WebViews.
     fn set_scale_factor(&mut self, _scale: f32) {}
 
+    /// Lay out the page in `tab_id` at `percent` of its normal size, if it is live.
+    fn set_page_zoom(&mut self, _tab_id: TabId, _percent: u16) {}
+
+    /// Look for `text` in the page in `tab_id` and show a match. The answer comes as
+    /// [`EngineEvent::Found`].
+    fn find(&mut self, _tab_id: TabId, _text: &str, _step: FindStep) {}
+
     /// Whether this engine paints live web content directly into the viewport.
     fn paints_page(&self) -> bool {
         false
@@ -251,12 +265,14 @@ pub struct MockEngine {
     blocker: Rc<ContentBlocker>,
     blocks_requests: bool,
     typed_text: Option<TabId>,
+    events: Vec<EngineEvent>,
 }
 
 #[derive(Debug, Clone)]
 struct MockView {
     url: String,
     viewport: ViewportRect,
+    zoom_percent: u16,
 }
 
 impl MockEngine {
@@ -269,6 +285,7 @@ impl MockEngine {
             blocker: Rc::default(),
             blocks_requests: false,
             typed_text: None,
+            events: Vec::new(),
         }
     }
 
@@ -342,9 +359,34 @@ impl MockEngine {
     pub fn current_url(&self, tab_id: TabId) -> Option<&str> {
         self.views.get(&tab_id).map(|v| v.url.as_str())
     }
+
+    /// The zoom of a mock WebView, in percent.
+    #[must_use]
+    pub fn page_zoom(&self, tab_id: TabId) -> Option<u16> {
+        self.views.get(&tab_id).map(|v| v.zoom_percent)
+    }
 }
 
 impl WebEngine for MockEngine {
+    /// Every page has one match.
+    fn find(&mut self, tab_id: TabId, _text: &str, _step: FindStep) {
+        let found = Found {
+            current: 1,
+            total: 1,
+        };
+        self.events.push(EngineEvent::Found { tab_id, found });
+    }
+
+    fn drain_events(&mut self) -> Vec<EngineEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn set_page_zoom(&mut self, tab_id: TabId, percent: u16) {
+        if let Some(view) = self.views.get_mut(&tab_id) {
+            view.zoom_percent = percent;
+        }
+    }
+
     fn has_typed_text(&self, tab_id: TabId) -> bool {
         self.typed_text == Some(tab_id)
     }
@@ -369,6 +411,7 @@ impl WebEngine for MockEngine {
             MockView {
                 url: normalized,
                 viewport,
+                zoom_percent: 100,
             },
         );
         Ok(())

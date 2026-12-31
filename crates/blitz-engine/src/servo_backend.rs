@@ -54,8 +54,8 @@ mod live {
     use url::Url;
 
     use crate::{
-        DnsResolver, EngineConfig, EngineError, EngineEvent, IsolationMode, PageCursor,
-        ViewportRect, WebEngine,
+        DnsResolver, EngineConfig, EngineError, EngineEvent, FindStep, Found, IsolationMode,
+        PageCursor, ViewportRect, WebEngine, find,
     };
 
     /// What is behind a page that sets no background. Such pages count on white: their text is black.
@@ -616,6 +616,33 @@ mod live {
             for webview in self.views.values() {
                 webview.set_hidpi_scale_factor(Scale::new(clamped));
             }
+        }
+
+        fn set_page_zoom(&mut self, tab_id: TabId, percent: u16) {
+            if let Some(webview) = self.views.get(&tab_id) {
+                // Does nothing if the page has this zoom already.
+                webview.set_page_zoom(f32::from(percent) / 100.0);
+            }
+        }
+
+        fn find(&mut self, tab_id: TabId, text: &str, step: FindStep) {
+            let Some(webview) = self.views.get(&tab_id) else {
+                return;
+            };
+            let shared = Rc::clone(&self.shared);
+            webview.evaluate_javascript(find::script(text, step), move |answer| {
+                let numbers = match &answer {
+                    Ok(JSValue::Array(numbers)) => numbers.as_slice(),
+                    _ => &[],
+                };
+                let found = match numbers {
+                    [JSValue::Number(current), JSValue::Number(total)] => {
+                        Found::from_page(*current, *total)
+                    }
+                    _ => Found::from_page(0.0, 0.0),
+                };
+                shared.push(EngineEvent::Found { tab_id, found });
+            });
         }
 
         fn paints_page(&self) -> bool {

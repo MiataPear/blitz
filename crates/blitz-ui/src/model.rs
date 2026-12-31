@@ -2,6 +2,7 @@
 
 use blitz_runtime::blitz_config::{SearchEngine, Shortcut};
 use blitz_runtime::blitz_core::{TabId, TabState};
+use blitz_runtime::blitz_engine::Found;
 use blitz_runtime::blitz_storage::{Bookmark, Chat, HistoryEntry};
 use blitz_runtime::{BrowserSnapshot, TabSnapshot};
 
@@ -66,6 +67,10 @@ pub struct PageError {
 pub struct UiModel {
     pub tabs: Vec<TabSnapshot>,
     pub active_tab: Option<TabId>,
+    /// Size of the active page in percent, or `None` if it is not a web page.
+    pub zoom_percent: Option<u16>,
+    /// Result of the last search in the active page.
+    pub found: Option<Found>,
     /// Oldest first, so the bar grows to the right.
     pub bookmarks: Vec<Bookmark>,
     pub history: Vec<HistoryEntry>,
@@ -106,6 +111,8 @@ impl UiModel {
     pub fn apply_snapshot(&mut self, snapshot: BrowserSnapshot) {
         self.tabs = snapshot.tabs;
         self.active_tab = snapshot.active_tab;
+        self.zoom_percent = snapshot.zoom_percent;
+        self.found = snapshot.found;
         self.search_engine = snapshot.search_engine;
         self.protection = Protection {
             connected: snapshot.protection.connected,
