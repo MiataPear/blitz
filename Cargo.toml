@@ -90,6 +90,7 @@ blitz-voice = { path = "crates/blitz-voice" }
 # Changed copies of Servo's packages. Each folder has a README.md that says what is different.
 [patch.crates-io]
 servo-allocator = { path = "vendor/servo-allocator" }
+servo-default-resources = { path = "vendor/servo-default-resources" }
 servo-layout = { path = "vendor/servo-layout" }
 servo-paint = { path = "vendor/servo-paint" }
 servo-pixels = { path = "vendor/servo-pixels" }
