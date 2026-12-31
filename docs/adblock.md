@@ -42,7 +42,9 @@ Servo wants a URL ──> ContentBlocker::check ──> Allow, or Block(Ads | Tr
 2. In `WebViewDelegate::load_web_resource`, describe the load as a `ResourceRequest` and call
    `check`. Use `ResourceKind::Document` when `is_for_main_frame` is set, otherwise map
    `destination`. `page_url` is the URL of the tab, not `referrer_url`, which sites can hide.
-3. On `Verdict::Block`, call `load.intercept(..).cancel()`. Otherwise drop `load` and it continues.
+3. On `Verdict::Block`, call `load.intercept(..).cancel()`, or `finish()` for a frame: Servo never
+   finishes a cancelled frame, so the page around it would load forever. Otherwise drop `load` and
+   it continues.
 4. Return `true` from `blocks_requests`. Downloads start and the Shield panel goes live by itself.
 
 ## Files
