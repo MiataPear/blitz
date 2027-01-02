@@ -36,6 +36,7 @@ blitz-voice = { workspace = true, optional = true }
 chrono.workspace = true
 dhat = { workspace = true, optional = true }
 femtovg.workspace = true
+glow.workspace = true
 glutin.workspace = true
 glutin-winit.workspace = true
 png = { workspace = true, optional = true }

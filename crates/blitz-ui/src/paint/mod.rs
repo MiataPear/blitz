@@ -48,6 +48,13 @@ impl Artwork {
         }
     }
 
+    /// Whether the next frame of the start page in a window of this size only copies images. Then it
+    /// needs no stencil buffer, and no image between it and the window.
+    #[must_use]
+    pub fn only_copies(&self, size: (u32, u32)) -> bool {
+        self.glyphs.is_some() && self.kept.has_image(size)
+    }
+
     /// Draw all of the next frame, because what was painted before may be gone.
     pub const fn repaint(&mut self) {
         self.kept.forget();

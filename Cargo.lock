@@ -941,6 +941,7 @@ dependencies = [
  "chrono",
  "dhat",
  "femtovg",
+ "glow 0.18.0",
  "glutin",
  "glutin-winit",
  "png",

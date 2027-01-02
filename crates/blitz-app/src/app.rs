@@ -53,6 +53,10 @@ const PAGE_QUIET: Duration = Duration::from_secs(5);
 #[cfg(feature = "servo-backend")]
 const RELEASE_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long the window has to stay the same before the buffers it was drawn with are freed.
+#[cfg(feature = "servo-backend")]
+const WINDOW_QUIET: Duration = Duration::from_secs(5);
+
 /// Messages delivered to the event loop from other threads.
 #[derive(Debug)]
 pub enum UserEvent {
@@ -114,6 +118,16 @@ fn release_after(now: Instant, last: Option<Instant>) -> Instant {
     last.map_or(quiet, |last| quiet.max(last + RELEASE_INTERVAL))
 }
 
+/// Where `area` is in a window of this height for OpenGL, which counts from the bottom.
+const fn from_bottom(area: ViewportRect, window_height: u32) -> (i32, i32, i32, i32) {
+    (
+        area.x.cast_signed(),
+        window_height.cast_signed() - (area.y.cast_signed() + area.height.cast_signed()),
+        area.width.cast_signed(),
+        area.height.cast_signed(),
+    )
+}
+
 /// How often to look at the memory in use while pages are busy.
 #[cfg(feature = "servo-backend")]
 const MEMORY_CHECK: Duration = Duration::from_secs(1);
@@ -145,6 +159,9 @@ pub struct App {
     /// When to free the memory used to draw the page. `None` if nothing was drawn since.
     next_release: Option<Instant>,
     last_release: Option<Instant>,
+    /// When to free the buffers the window is drawn with. `None` if that is done.
+    #[cfg(feature = "servo-backend")]
+    next_buffer_release: Option<Instant>,
     #[cfg(feature = "servo-backend")]
     next_memory_check: Instant,
     visible: bool,
@@ -192,6 +209,8 @@ impl App {
             next_hibernation: now + HIBERNATION_SWEEP_INTERVAL,
             next_release: None,
             last_release: None,
+            #[cfg(feature = "servo-backend")]
+            next_buffer_release: None,
             #[cfg(feature = "servo-backend")]
             next_memory_check: Instant::now(),
             visible: true,
@@ -263,7 +282,21 @@ impl App {
         if self.next_release.is_some_and(|at| now >= at) {
             self.release_idle_memory(now);
         }
+        #[cfg(feature = "servo-backend")]
+        if self.next_buffer_release.is_some_and(|at| now >= at) {
+            self.release_drawing_buffers();
+        }
         changed
+    }
+
+    /// Free the buffers the window is drawn with. It goes on showing the last frame without them.
+    #[cfg(feature = "servo-backend")]
+    fn release_drawing_buffers(&mut self) {
+        self.next_buffer_release = None;
+        if let Some(shell) = &mut self.shell {
+            shell.artwork.release(&mut shell.gpu.canvas);
+            shell.gpu.release_drawing_buffers();
+        }
     }
 
     fn release_idle_memory(&mut self, now: Instant) {
@@ -347,9 +380,11 @@ impl App {
             return;
         }
         self.ui.trim_memory();
+        #[cfg(feature = "servo-backend")]
+        self.release_drawing_buffers();
+        #[cfg(not(feature = "servo-backend"))]
         if let Some(shell) = &mut self.shell {
             shell.artwork.release(&mut shell.gpu.canvas);
-            shell.gpu.release_chrome_target();
         }
         self.backend.reclaim_memory();
         self.release_idle_memory(Instant::now());
@@ -460,8 +495,20 @@ impl App {
             && self.backend.model.expenses.is_none()
             && self.backend.has_live_webview();
 
+        #[cfg(feature = "servo-backend")]
+        {
+            self.next_buffer_release = Some(now + WINDOW_QUIET);
+        }
+
         // 1. Render Blitz chrome & popovers (or Start Page) into FemtoVG's target.
-        let target = shell.gpu.chrome_target(size.width, size.height);
+        let window = (size.width, size.height);
+        // The start page has a layer of its own, and needs no other between it and the window.
+        let direct = self.ui.scene().start.is_some() && shell.artwork.only_copies(window);
+        let target = if direct {
+            shell.gpu.window_target()
+        } else {
+            shell.gpu.chrome_target(size.width, size.height)
+        };
         let surface = shell.gpu.surface_size(size.width, size.height);
         let canvas = &mut shell.gpu.canvas;
         if (canvas.width(), canvas.height()) != surface {
@@ -484,19 +531,20 @@ impl App {
         }
 
         // 2. Composite live Servo page (when active) and FemtoVG chrome onto the window FBO.
-        let painted = live_page && self.backend.paint_active_webview();
-        shell.gpu.prepare_window_composite(size.width, size.height);
-        if painted && let Some(vp) = self.viewport {
-            let gl_x = vp.x.cast_signed();
-            let gl_y = size.height.cast_signed() - (vp.y.cast_signed() + vp.height.cast_signed());
-            self.backend.blit_active_webview((
-                gl_x,
-                gl_y,
-                vp.width.cast_signed(),
-                vp.height.cast_signed(),
-            ));
+        if live_page {
+            shell.gpu.prepare_page();
         }
-        shell.gpu.composite_chrome(size.width, size.height);
+        let painted = live_page && self.backend.paint_active_webview();
+        if !direct {
+            shell.gpu.prepare_window_composite(size.width, size.height);
+        }
+        if painted && let Some(vp) = self.viewport {
+            self.backend
+                .blit_active_webview(from_bottom(vp, size.height));
+        }
+        if !direct {
+            shell.gpu.composite_chrome(size.width, size.height);
+        }
 
         #[cfg(feature = "capture")]
         if let Some(capture) = &self.capture {
@@ -1446,6 +1494,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let mut wake = self.next_minute.min(self.next_hibernation);
         if let Some(release) = self.next_release {
+            wake = wake.min(release);
+        }
+        #[cfg(feature = "servo-backend")]
+        if let Some(release) = self.next_buffer_release {
             wake = wake.min(release);
         }
         #[cfg(feature = "capture")]

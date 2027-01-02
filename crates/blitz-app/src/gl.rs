@@ -41,6 +41,16 @@ mod servo_gl {
     const GL_CULL_FACE: u32 = 0x0B44;
     const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
     const GL_TRIANGLES: u32 = 0x0004;
+    const GL_FRAMEBUFFER: u32 = 0x8D40;
+    const GL_RENDERBUFFER: u32 = 0x8D41;
+    const GL_DEPTH_ATTACHMENT: u32 = 0x8D00;
+    #[cfg(target_os = "macos")]
+    const GL_DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A;
+    const GL_ATTACHMENT_OBJECT_TYPE: u32 = 0x8CD0;
+    const GL_ATTACHMENT_OBJECT_NAME: u32 = 0x8CD1;
+    const GL_DEPTH_COMPONENT24: u32 = 0x81A6;
+    #[cfg(target_os = "macos")]
+    const GL_DEPTH24_STENCIL8: u32 = 0x88F0;
 
     const COMPOSITE_VS: &str = "#version 150 core\n\
 out vec2 v_uv;\n\
@@ -65,8 +75,45 @@ void main() {\n\
         composite_program: u32,
         composite_vao: u32,
         composite_tex_loc: i32,
+        /// The page's depth buffer, while it is taken away to save memory.
+        page_depth: Option<u32>,
+        back_buffer_dropped: bool,
         offscreen: Rc<OffscreenRenderingContext>,
         window_context: Rc<WindowRenderingContext>,
+    }
+
+    // Lets macOS throw away what is in the window's back buffer, and with it its memory.
+    #[cfg(target_os = "macos")]
+    #[link(name = "IOSurface", kind = "framework")]
+    unsafe extern "C" {
+        fn IOSurfaceSetPurgeable(
+            surface: *const std::ffi::c_void,
+            state: u32,
+            before: *mut u32,
+        ) -> i32;
+    }
+    #[cfg(target_os = "macos")]
+    const KEEP_CONTENT: u32 = 0;
+    #[cfg(target_os = "macos")]
+    const DROP_CONTENT: u32 = 2;
+
+    /// Take a buffer away from the framebuffer of `context`, and free its memory. Returns its name.
+    ///
+    /// The buffer itself belongs to Servo, which deletes it. Until then it holds a single pixel.
+    fn take_buffer(context: &dyn RenderingContext, attachment: u32, format: u32) -> Option<u32> {
+        context.prepare_for_rendering();
+        let gl = context.gleam_gl_api();
+        let about =
+            |what| gl.get_framebuffer_attachment_parameter_iv(GL_FRAMEBUFFER, attachment, what);
+        if about(GL_ATTACHMENT_OBJECT_TYPE).cast_unsigned() != GL_RENDERBUFFER {
+            return None;
+        }
+        let buffer = about(GL_ATTACHMENT_OBJECT_NAME).cast_unsigned();
+        gl.framebuffer_renderbuffer(GL_FRAMEBUFFER, attachment, GL_RENDERBUFFER, 0);
+        gl.bind_renderbuffer(GL_RENDERBUFFER, buffer);
+        gl.renderbuffer_storage(GL_RENDERBUFFER, format, 1, 1);
+        gl.bind_renderbuffer(GL_RENDERBUFFER, 0);
+        Some(buffer)
     }
 
     impl Drop for Gpu {
@@ -167,18 +214,148 @@ void main() {\n\
                 .first()
                 .ok_or("could not allocate compositor VAO")?;
 
-            Ok((
-                window,
-                Self {
-                    canvas,
-                    chrome_image: None,
-                    composite_program,
-                    composite_vao,
-                    composite_tex_loc,
-                    offscreen,
-                    window_context,
-                },
-            ))
+            let mut gpu = Self {
+                canvas,
+                chrome_image: None,
+                composite_program,
+                composite_vao,
+                composite_tex_loc,
+                page_depth: None,
+                back_buffer_dropped: false,
+                offscreen,
+                window_context,
+            };
+            gpu.drop_window_depth();
+            gpu.let_canvas_reach_window();
+            Ok((window, gpu))
+        }
+
+        /// Have `RenderTarget::Screen` mean the window. On macOS its framebuffer is not number 0.
+        fn let_canvas_reach_window(&mut self) {
+            let (device, context) = self.window_context.surfman_details();
+            let window = device
+                .context_surface_info(&context)
+                .ok()
+                .flatten()
+                .and_then(|info| info.framebuffer_object)
+                .map(|framebuffer| glow::NativeFramebuffer(framebuffer.0));
+            self.canvas.renderer_mut().set_screen_target(window);
+        }
+
+        /// Get ready to draw a frame that only copies images straight to the window, without
+        /// [`Self::chrome_target`]. The window has no stencil buffer for anything else.
+        pub fn window_target(&mut self) -> RenderTarget {
+            let _ = self.window_context.make_current();
+            self.release_chrome_target();
+            self.take_back_buffer_back();
+            RenderTarget::Screen
+        }
+
+        fn take_back_buffer_back(&mut self) {
+            if std::mem::take(&mut self.back_buffer_dropped) {
+                self.set_back_buffer(true);
+            }
+        }
+
+        /// Free the depth and stencil buffer that comes with the window. Everything is drawn into
+        /// other framebuffers, and only copied to this one.
+        ///
+        /// Elsewhere than on macOS, these buffers are not separate objects.
+        #[allow(clippy::unused_self)]
+        fn drop_window_depth(&self) {
+            #[cfg(target_os = "macos")]
+            take_buffer(
+                &*self.window_context,
+                GL_DEPTH_STENCIL_ATTACHMENT,
+                GL_DEPTH24_STENCIL8,
+            );
+        }
+
+        /// Free what is only needed while drawing. What the window shows stays there. The frame
+        /// after this one has to draw all of the interface again.
+        pub fn release_drawing_buffers(&mut self) {
+            let _ = self.window_context.make_current();
+            self.release_chrome_target();
+            self.canvas.flush(); // Until then, FemtoVG only notes which images to delete.
+            if self.page_depth.is_none() {
+                self.page_depth =
+                    take_buffer(&*self.offscreen, GL_DEPTH_ATTACHMENT, GL_DEPTH_COMPONENT24);
+            }
+            // The driver keeps the textures of the last draw call, deleted or not, until the next.
+            self.take_back_buffer_back();
+            self.window_context.prepare_for_rendering();
+            self.draw_composite(0);
+            self.back_buffer_dropped = self.set_back_buffer(false);
+            // The driver frees nothing before it has been told about it.
+            self.window_context.gleam_gl_api().finish();
+        }
+
+        /// Give the memory of the window's back buffer to the system, or take it back. What was in
+        /// it is lost, which is fine because every frame is drawn in full. Returns whether that
+        /// worked.
+        #[allow(clippy::unused_self)]
+        fn set_back_buffer(&self, keep: bool) -> bool {
+            #[cfg(target_os = "macos")]
+            {
+                let (device, mut context) = self.window_context.surfman_details();
+                let Ok(Some(surface)) = device.unbind_surface_from_context(&mut context) else {
+                    return false;
+                };
+                let native = device.native_surface(&surface);
+                let state = if keep { KEEP_CONTENT } else { DROP_CONTENT };
+                // SAFETY: `native` keeps the surface alive, and a null pointer means that the state
+                // before is not wanted.
+                let result = unsafe {
+                    IOSurfaceSetPurgeable(
+                        std::ptr::from_ref(&*native.0).cast(),
+                        state,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if let Err((_, mut surface)) = device.bind_surface_to_context(&mut context, surface)
+                {
+                    let _ = device.destroy_surface(&mut context, &mut surface);
+                }
+                result == 0
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = keep;
+                false
+            }
+        }
+
+        /// Undo [`Self::release_drawing_buffers`] for the page, which is about to be drawn.
+        pub fn prepare_page(&mut self) {
+            let Some(buffer) = self.page_depth.take() else {
+                return;
+            };
+            let _ = self.window_context.make_current();
+            self.offscreen.prepare_for_rendering();
+            let gl = self.window_context.gleam_gl_api();
+            let kind = gl.get_framebuffer_attachment_parameter_iv(
+                GL_FRAMEBUFFER,
+                GL_DEPTH_ATTACHMENT,
+                GL_ATTACHMENT_OBJECT_TYPE,
+            );
+            if kind != 0 {
+                return; // The page was resized since. That made a new framebuffer with all it needs.
+            }
+            let size = self.offscreen.size().cast::<i32>();
+            gl.bind_renderbuffer(GL_RENDERBUFFER, buffer);
+            gl.renderbuffer_storage(
+                GL_RENDERBUFFER,
+                GL_DEPTH_COMPONENT24,
+                size.width,
+                size.height,
+            );
+            gl.bind_renderbuffer(GL_RENDERBUFFER, 0);
+            gl.framebuffer_renderbuffer(
+                GL_FRAMEBUFFER,
+                GL_DEPTH_ATTACHMENT,
+                GL_RENDERBUFFER,
+                buffer,
+            );
         }
 
         /// Borrow the shared offscreen GPU context used by all Servo WebViews.
@@ -220,8 +397,9 @@ void main() {\n\
         }
 
         /// Prepare the Surfman parent window framebuffer to receive Servo's blitted page and chrome.
-        pub fn prepare_window_composite(&self, width: u32, height: u32) {
+        pub fn prepare_window_composite(&mut self, width: u32, height: u32) {
             let _ = self.window_context.make_current();
+            self.take_back_buffer_back();
             self.window_context.prepare_for_rendering();
             let gl = self.window_context.gleam_gl_api();
             gl.viewport(0, 0, width.cast_signed(), height.cast_signed());
@@ -253,10 +431,15 @@ void main() {\n\
             gl.color_mask(true, true, true, true);
             gl.enable(GL_BLEND);
             gl.blend_func(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            self.draw_composite(native_tex.0.get());
+        }
 
+        /// Draw `texture` over all of the framebuffer.
+        fn draw_composite(&self, texture: u32) {
+            let gl = self.window_context.gleam_gl_api();
             gl.use_program(self.composite_program);
             gl.active_texture(GL_TEXTURE0);
-            gl.bind_texture(GL_TEXTURE_2D, native_tex.0.get());
+            gl.bind_texture(GL_TEXTURE_2D, texture);
             gl.uniform_1i(self.composite_tex_loc, 0);
             gl.bind_vertex_array(self.composite_vao);
             gl.draw_arrays(GL_TRIANGLES, 0, 3);
@@ -290,6 +473,7 @@ void main() {\n\
                 let _ = self.window_context.make_current();
                 self.window_context
                     .resize(ServoPhysicalSize::new(width, height));
+                self.drop_window_depth(); // It comes back with every new size.
             }
         }
 
@@ -398,8 +582,15 @@ mod glutin_gl {
             RenderTarget::Screen
         }
 
+        /// The canvas always draws to the window in UI-only mode.
         #[allow(clippy::unused_self)]
-        pub const fn release_chrome_target(&mut self) {}
+        pub const fn window_target(&mut self) -> RenderTarget {
+            RenderTarget::Screen
+        }
+
+        /// No-op in UI-only mode.
+        #[allow(clippy::unused_self)]
+        pub const fn prepare_page(&mut self) {}
 
         #[allow(clippy::unused_self)]
         pub const fn prepare_window_composite(&self, _width: u32, _height: u32) {}

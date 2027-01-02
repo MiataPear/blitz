@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     curl \
     libx11-dev \
-    libxcb-dev \
+    libxcb1-dev \
     libxcb-render0-dev \
     libxcb-shape0-dev \
     libxcb-xfixes0-dev \

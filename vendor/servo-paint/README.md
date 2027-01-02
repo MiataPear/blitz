@@ -1,7 +1,7 @@
 # servo-paint 0.9.0, patched for Blitz
 
 A copy of [`servo-paint` 0.9.0](https://crates.io/crates/servo-paint/0.9.0) (Servo commit
-`d3c09dcb1e33f1106af961a2bb2e9db953b1edf8`, MPL-2.0) with three changes.
+`d3c09dcb1e33f1106af961a2bb2e9db953b1edf8`, MPL-2.0) with four changes.
 
 **`request_memory_release()`.** Servo never tells WebRender to free its caches, and has no way to ask.
 
@@ -19,6 +19,9 @@ painter does not ask the script for the cursor either: that alone makes it draw 
 
 **Large pictures on demand.** `pictures.rs` gives WebRender the pixels of large pictures only when it
 draws them. See `vendor/servo-pixels/README.md`.
+
+**Smaller shared textures.** WebRender collects glyphs and small images in textures 1024 pixels wide
+instead of 2048. Pages that need more get more of them.
 
 Every change is marked `BLITZ` in `Cargo.toml`, `lib.rs`, `painter.rs`, `pictures.rs` and `refresh_driver.rs`.
 

@@ -248,12 +248,118 @@ pub fn memory_in_use() -> Option<u64> {
     Some(kibibytes * 1024)
 }
 
+/// The memory this process uses, in bytes: what it has claimed for itself alone, whether or not it
+/// is in RAM right now. Windows moves quiet memory out of RAM, which frees nothing.
+#[cfg(windows)]
+#[allow(unsafe_code)] // The system has no safe way to ask for this.
+#[must_use]
+pub fn memory_in_use() -> Option<u64> {
+    /// `PROCESS_MEMORY_COUNTERS_EX` from <psapi.h>.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        size: u32,
+        page_faults: u32,
+        /// Peak and current working set, four pool quotas, and page file use with its peak.
+        others: [usize; 8],
+        private_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut Counters,
+            size: u32,
+        ) -> i32;
+    }
+    let size = u32::try_from(size_of::<Counters>()).ok()?;
+    let mut counters = Counters {
+        size,
+        ..Counters::default()
+    };
+    // SAFETY: the handle of the own process is always valid, and `size` is that of `counters`.
+    let worked = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, size) };
+    (worked != 0).then_some(counters.private_usage as u64)
+}
+
 /// Not known on this system yet.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 #[must_use]
 pub const fn memory_in_use() -> Option<u64> {
     None
 }
+
+/// Give freed memory back to the system, which otherwise still counts it as in use by Blitz.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)] // The system has no safe way to ask for this.
+pub fn return_unused_heap() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    // SAFETY: a null zone means every zone, and a goal of zero means as much as possible.
+    // Only unused memory is touched.
+    unsafe {
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+/// Give freed memory back to the system, which otherwise still counts it as in use by Blitz.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)] // The system has no safe way to ask for this.
+pub fn return_unused_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(keep: usize) -> i32;
+    }
+    // SAFETY: only unused memory is touched.
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+/// Give freed memory back to the system, which otherwise still counts it as in use by Blitz.
+#[cfg(windows)]
+#[allow(unsafe_code)] // The system has no safe way to ask for this.
+pub fn return_unused_heap() {
+    /// `HEAP_OPTIMIZE_RESOURCES_INFORMATION` from <winnt.h>.
+    #[repr(C)]
+    struct Optimize {
+        version: u32,
+        flags: u32,
+    }
+    const OPTIMIZE_RESOURCES: i32 = 3;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn HeapSetInformation(
+            heap: *mut std::ffi::c_void,
+            class: i32,
+            information: *const Optimize,
+            size: usize,
+        ) -> i32;
+    }
+    let optimize = Optimize {
+        version: 1,
+        flags: 0,
+    };
+    // SAFETY: a null heap means every heap, and the size is that of `optimize`. Only unused memory
+    // is touched.
+    unsafe {
+        HeapSetInformation(
+            std::ptr::null_mut(),
+            OPTIMIZE_RESOURCES,
+            &raw const optimize,
+            size_of::<Optimize>(),
+        );
+    }
+}
+
+/// There is no way to ask for this here.
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu"),
+    windows
+)))]
+pub const fn return_unused_heap() {}
 
 /// Lightweight deterministic backend used until Servo's native toolchain is enabled,
 /// and for fast headless unit/integration tests in Docker and CI.
@@ -464,7 +570,20 @@ impl WebEngine for MockEngine {
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[test]
+    fn unused_heap_goes_back_to_the_system_without_harm() {
+        let kept: Vec<Vec<u8>> = (0..1000).map(|i| vec![i as u8; 4096]).collect();
+        drop((0..20_000).map(|_| vec![1_u8; 4096]).collect::<Vec<_>>());
+        return_unused_heap();
+        assert!(
+            kept.iter()
+                .enumerate()
+                .all(|(i, block)| block[4095] == i as u8)
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn memory_in_use_counts_what_we_allocate() {
         let before = memory_in_use().expect("this system can tell");
