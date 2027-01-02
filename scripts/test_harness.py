@@ -52,9 +52,9 @@ class HarnessTest(unittest.TestCase):
         }
         return answers[command[:2]]
 
-    def pass_all(self, *but):
+    def pass_all(self, *but, commit=HEAD):
         record = {gate: {"passed": gate not in but, "details": None, "at": ""} for gate in harness.GATES}
-        (self.folder / f"{HEAD}.json").write_text(json.dumps(record))
+        (self.folder / f"{commit}.json").write_text(json.dumps(record))
 
     def merge(self):
         return harness.merge(types.SimpleNamespace(number=1))
@@ -113,6 +113,18 @@ class HarnessTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.release("latest")
 
+    def test_main_can_be_released_with_results_of_its_own(self):
+        self.untested = "crates/a.rs"
+        self.pass_all(commit=MAIN)
+        self.assertTrue(self.release())
+
+    def test_merge_waits_until_github_knows(self):
+        self.pass_all()
+        answers = [{**self.pull, "mergeable": "UNKNOWN"}, self.pull]
+        with mock.patch.object(harness, "output", side_effect=lambda *command: json.dumps(
+                answers.pop(0)) if command[:2] == ("gh", "pr") else self.output(*command)):
+            self.assertTrue(self.merge())
+
     def test_memory_counts_only_for_the_build_of_this_commit(self):
         self.assertIsNone(self.measure((True, {})))
         harness.step("build", types.SimpleNamespace())
@@ -127,11 +139,21 @@ class HarnessTest(unittest.TestCase):
     def test_a_crash_replaces_an_older_pass(self):
         harness.step("build", types.SimpleNamespace())
         self.assertTrue(self.measure((True, {})))
-        self.assertFalse(self.measure(RuntimeError("Blitz stopped")))
+        for error in (RuntimeError("Blitz stopped"), ValueError("broken limits")):
+            self.assertTrue(self.measure((True, {})))
+            self.assertIs(self.measure(error), False)
 
     def test_uncommitted_changes_are_not_recorded(self):
         self.dirty = " M file"
         harness.step("build", types.SimpleNamespace())
+        self.assertEqual(harness.record_of(HEAD), {})
+
+        def put_away(_):
+            self.dirty = ""
+            return True, None
+
+        with mock.patch.object(harness, "build", put_away):
+            harness.step("build", types.SimpleNamespace())
         self.assertEqual(harness.record_of(HEAD), {})
 
 

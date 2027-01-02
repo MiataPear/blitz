@@ -31,7 +31,7 @@ import time
 
 from memory import NEW_TAB, ROOT, browser_on, measure
 
-BINARY = ROOT / "target/release/blitz"
+BINARY = ROOT / "target/release" / ("blitz.exe" if sys.platform == "win32" else "blitz")
 RUNS, WAIT = 3, 15.0
 HARNESS = ROOT / "harness"
 RECORDS = ROOT / "target/harness"
@@ -179,17 +179,18 @@ def verify(options):
 
 def step(gate, options):
     commit = output("git", "rev-parse", "HEAD")
-    obstacle = None
+    # Looked at again at the end. Changes that were put away by then were tested all the same.
+    obstacle = None if clean() else "there were changes that are not committed"
     if gate in ("page", "memory"):
         if not pathlib.Path(options.binary).is_file():
             sys.exit(f"error: {options.binary} is missing; build it first")
-        obstacle = obstacle_to_recording(commit, options)
+        obstacle = obstacle or obstacle_to_recording(commit, options)
     try:
         steps = {"check": check, "build": build, "page": page, "memory": memory}
         passed, details = steps[gate](options)
-    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
-        print(error)
-        passed, details = False, str(error)
+    except Exception as error:  # Whatever went wrong, an older pass must not stay.
+        print(repr(error))
+        passed, details = False, repr(error)
     save(gate, commit, passed, details, obstacle)
     return passed
 
@@ -273,10 +274,10 @@ def release(options):
     output("git", "fetch", "origin", "main", "--tags")
     commit = output("git", "rev-parse", "origin/main")
     problems = [problem] if (problem := ci_problem(commit)) else []
-    # A merge has no results of its own. Those of the branch count if it has the same files.
+    # A merge seldom has results of its own. Those of the branch count if it has the same files.
     parents = output("git", "rev-list", "--parents", "-n", "1", commit).split()[1:]
-    tested = parents[1] if len(parents) == 2 else commit
-    if output("git", "diff", "--name-only", tested, commit):
+    tested = parents[1] if missing(commit) and len(parents) == 2 else commit
+    if tested != commit and output("git", "diff", "--name-only", tested, commit):
         problems.append("main has files that were not tested together")
     problems += [f"{gate} has not passed for {tested[:7]}" for gate in missing(tested)]
     if output("git", "ls-remote", "--tags", "origin", f"refs/tags/{options.tag}"):
