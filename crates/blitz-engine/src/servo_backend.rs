@@ -690,31 +690,13 @@ mod live {
                 // The painter answers on its next turn.
                 self.servo.spin_event_loop();
             }
-            return_unused_heap();
+            crate::return_unused_heap();
         }
 
         fn live_view_count(&self) -> usize {
             self.views.len()
         }
     }
-
-    /// Give freed memory back to the system. macOS keeps it for the process, where it still counts
-    /// as memory in use.
-    #[cfg(target_os = "macos")]
-    #[allow(unsafe_code)] // The system has no safe way to ask for this.
-    fn return_unused_heap() {
-        unsafe extern "C" {
-            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
-        }
-        // SAFETY: a null zone means every zone, and a goal of zero means as much as possible.
-        // Only unused memory is touched.
-        unsafe {
-            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    const fn return_unused_heap() {}
 
     impl ServoEngine {
         fn sync_visibility(&self) {

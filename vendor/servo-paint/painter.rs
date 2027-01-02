@@ -290,6 +290,14 @@ impl Painter {
                 render_backend_hooks: Some(Box::new(BoostWebRenderThread)),
                 scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
                 shared_font_namespace: Some(painter_id.into()),
+                // BLITZ: start with small shared textures, and add more when a page needs them. The
+                // largest shared glyph or image is 512 pixels wide, and there are two columns.
+                texture_cache_config: webrender::TextureCacheConfig {
+                    color8_linear_texture_size: 1024,
+                    color8_glyph_texture_size: 1024,
+                    alpha8_glyph_texture_size: 1024,
+                    ..webrender::TextureCacheConfig::DEFAULT
+                },
                 ..Default::default()
             },
             None,

@@ -82,6 +82,11 @@ impl Kept {
         Some(image)
     }
 
+    /// Whether there is an image of a window of this size.
+    pub(super) fn has_image(&self, size: (u32, u32)) -> bool {
+        self.image.is_some_and(|(_, of)| of == size)
+    }
+
     pub(super) fn release_image<R: Renderer>(&mut self, canvas: &mut Canvas<R>) {
         if let Some((image, _)) = self.image.take() {
             canvas.delete_image(image);
@@ -204,6 +209,22 @@ mod tests {
         assert_eq!(turn(&mut kept, scaled, &[]), []);
         kept.forget();
         assert_eq!(turn(&mut kept, scaled, &[]), [window]);
+    }
+
+    #[test]
+    fn an_image_only_counts_for_its_own_window_size() {
+        let canvas = &mut Canvas::new(femtovg::renderer::Void).expect("canvas");
+        let text = &mut TextEngine::new();
+        let mut kept = Kept::default();
+        for _ in 0..2 {
+            assert!(!kept.has_image(PLACE.size));
+            let areas = turn(&mut kept, PLACE, &[]);
+            kept.image(canvas, &IconSet::default(), text, &areas);
+        }
+        assert!(kept.has_image(PLACE.size));
+        assert!(!kept.has_image((800, 601)));
+        kept.release(canvas);
+        assert!(!kept.has_image(PLACE.size));
     }
 
     #[test]
