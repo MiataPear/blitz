@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Measure how much memory Blitz uses on a fixed set of pages (macOS).
+"""Measure how much memory Blitz uses on a fixed set of pages (macOS and Linux).
 
-The number is what Activity Monitor calls Memory, added over all of Blitz's processes. Every run
+The number is what Activity Monitor calls Memory (on Linux, the proportional set size), added over all of Blitz's processes. Every run
 starts a new browser with an empty profile and one tab, one browser at a time: a covered window
 frees memory and would look better than it is. Pages are live, so compare builds measured in the
 same hour, and look at the page yourself to see that it was drawn right.
@@ -14,6 +14,7 @@ same hour, and look at the page yourself to see that it was drawn right.
 """
 
 import argparse
+import contextlib
 import ctypes
 import json
 import os
@@ -49,6 +50,11 @@ class ResourceUsage(ctypes.Structure):
 
 
 def footprint(pid):
+    if sys.platform == "linux":
+        for line in pathlib.Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+            if line.startswith("Pss:"):
+                return int(line.split()[1]) * 1024
+        raise RuntimeError(f"could not read the memory of process {pid}")
     usage = ResourceUsage()
     libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
     if libproc.proc_pid_rusage(pid, 4, ctypes.byref(usage)) != 0:
@@ -71,8 +77,9 @@ def family(root):
     return found
 
 
-def measure(binary, page, wait):
-    """Open the page in a new browser and return the megabytes used after `wait` seconds."""
+@contextlib.contextmanager
+def browser_on(binary, page):
+    """Run a new browser with an empty profile on one page. Gives the process and its log file."""
     profile = pathlib.Path(tempfile.mkdtemp(prefix="blitz-memory-"))
     try:
         if page != NEW_TAB:
@@ -97,10 +104,7 @@ def measure(binary, page, wait):
                 stdout=log, stderr=log,
             )
         try:
-            time.sleep(wait)
-            if browser.poll() is not None:
-                raise RuntimeError(f"Blitz stopped on {page}:\n{(profile / 'log').read_text()[-2000:]}")
-            return sum(footprint(pid) for pid in family(browser.pid)) / 2**20
+            yield browser, profile / "log"
         finally:
             browser.terminate()
             try:
@@ -110,6 +114,15 @@ def measure(binary, page, wait):
                 browser.wait()
     finally:
         shutil.rmtree(profile, ignore_errors=True)
+
+
+def measure(binary, page, wait):
+    """Open the page in a new browser and return the megabytes used after `wait` seconds."""
+    with browser_on(binary, page) as (browser, log):
+        time.sleep(wait)
+        if browser.poll() is not None:
+            raise RuntimeError(f"Blitz stopped on {page}:\n{log.read_text()[-2000:]}")
+        return sum(footprint(pid) for pid in family(browser.pid)) / 2**20
 
 
 def main():
@@ -123,8 +136,8 @@ def main():
     parser.add_argument("--save", help="write the numbers to this file")
     parser.add_argument("--compare", help="numbers saved earlier")
     options = parser.parse_args()
-    if sys.platform != "darwin":
-        sys.exit("error: this only works on macOS")
+    if sys.platform not in ("darwin", "linux"):
+        sys.exit("error: this only works on macOS and Linux")
     if not pathlib.Path(options.binary).is_file():
         sys.exit(f"error: {options.binary} is missing; build it first")
 

@@ -60,6 +60,15 @@ jobs:
         run: cargo test --workspace --all-features
       - name: Run headless backend smoke check
         run: cargo run -p blitz-runtime -- --smoke
+      - name: Open a page and measure memory (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            xvfb libgl1-mesa-dri libegl1 libglx-mesa0 libxkbcommon-x11-0 xkb-data \
+            libx11-xcb1 libxcursor1 libxi6 libxrandr2
+          cargo build -p blitz-app
+          xvfb-run -a -s "-screen 0 1400x900x24" scripts/harness.py page --binary target/debug/blitz
+          xvfb-run -a -s "-screen 0 1400x900x24" scripts/harness.py memory --binary target/debug/blitz
       - name: Build Windows desktop browser release binary
         if: runner.os == 'Windows'
         run: cargo build --release --locked -p blitz-app --bin blitz

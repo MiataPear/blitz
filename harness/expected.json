@@ -1,0 +1,14 @@
+{
+  "audio_mp3": false,
+  "canvas_2d": true,
+  "fetch": true,
+  "layout_grid": true,
+  "local_storage": true,
+  "media_source": false,
+  "subtle_crypto": true,
+  "video_mp4": false,
+  "video_webm": false,
+  "web_assembly": true,
+  "webgl": false,
+  "webgl2": false
+}
