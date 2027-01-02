@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Blitz harness</title>
+<style>
+  body { font: 16px sans-serif; margin: 2em }
+  #grid { display: grid; grid-template-columns: 100px 200px; width: 300px }
+  #grid div { height: 20px; background: #4a7 }
+</style>
+<h1>Blitz harness</h1>
+<div id="grid"><div></div><div id="second"></div></div>
+<pre id="out"></pre>
+<script>
+// Each entry says whether Blitz can do something. `harness.py page` compares the answers with
+// `expected.json`, so a feature that breaks, or starts to work, is noticed.
+const video = document.createElement("video");
+const plays = (type) => video.canPlayType(type) !== "";
+const gl = (kind) => !!document.createElement("canvas").getContext(kind);
+const checks = {
+  layout_grid: () => document.getElementById("second").getBoundingClientRect().width === 200,
+  canvas_2d: () => {
+    const context = document.createElement("canvas").getContext("2d");
+    context.fillStyle = "rgb(1, 2, 3)";
+    context.fillRect(0, 0, 1, 1);
+    return context.getImageData(0, 0, 1, 1).data.slice(0, 3).join() === "1,2,3";
+  },
+  fetch: async () => (await (await fetch("/ping")).text()) === "pong",
+  local_storage: () => (localStorage.setItem("a", "b"), localStorage.getItem("a") === "b"),
+  subtle_crypto: async () =>
+    (await crypto.subtle.digest("SHA-256", new Uint8Array(1))).byteLength === 32,
+  web_assembly: () => WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+  webgl: () => gl("webgl"),
+  webgl2: () => gl("webgl2"),
+  video_mp4: () => plays('video/mp4; codecs="avc1.42E01E, mp4a.40.2"'),
+  video_webm: () => plays('video/webm; codecs="vp9, opus"'),
+  audio_mp3: () => plays("audio/mpeg"),
+  media_source: () => typeof MediaSource === "function",
+};
+(async () => {
+  const results = {};
+  for (const [name, check] of Object.entries(checks)) {
+    try { results[name] = (await check()) === true; } catch { results[name] = false; }
+  }
+  document.getElementById("out").textContent = JSON.stringify(results, null, 2);
+  await fetch("/result", { method: "POST", body: JSON.stringify(results) });
+})();
+</script>

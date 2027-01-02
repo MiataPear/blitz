@@ -39,7 +39,8 @@ Blitz is a native desktop web browser written in Rust focused on minimal RAM/CPU
 ## Profiling & Testing
 
 - **Local quality gate:** `./scripts/check.sh` runs `rustfmt`, `clippy --all-features -- -D warnings`, workspace unit + UI interaction tests, and `blitz-backend --smoke`.
-- **Memory on real pages (macOS):** `./scripts/memory.py --save before.json`, then `--compare before.json` after a change. Use it for every change meant to save memory.
+- **From commit to release:** `./scripts/harness.py verify` checks a commit, and its `merge` and `release` steps refuse what has not passed. See [harness](../harness/README.md).
+- **Memory on real pages (macOS and Linux):** `./scripts/memory.py --save before.json`, then `--compare before.json` after a change. Use it for every change meant to save memory.
 - **DHAT heap profiling:**
   ```bash
   cargo run --profile profiling -p blitz-runtime --features dhat-heap -- --smoke
