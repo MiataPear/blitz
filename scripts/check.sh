@@ -10,6 +10,8 @@ cd "${ROOT_DIR}"
 
 if command -v cargo >/dev/null 2>&1; then
   echo "==> Running local native checks ($(rustc --version))"
+  echo "--> python3 -m unittest discover scripts"
+  python3 -m unittest discover scripts
   echo "--> cargo fmt --all -- --check"
   cargo fmt --all -- --check
   echo "--> cargo clippy --workspace --all-targets --all-features -- -D warnings"

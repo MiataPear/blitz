@@ -12,7 +12,7 @@
 | Merge | `scripts/harness.py merge 14` | the owner |
 | Release | `scripts/harness.py release v0.2.0` | the owner |
 
-`verify` runs the first four, and `status` shows what is missing. `merge` refuses a pull request unless all five passed for its newest commit, and GitHub's checks did too. It trusts the results on this computer. It is a guard against mistakes, not against someone who wants to get around it, and the merge button on GitHub does not ask it.
+`verify` runs the first four, and `status` shows what is missing. `merge` refuses a pull request unless all five passed for its newest commit, and GitHub's checks did too. The branch also has to contain the newest `main`. `release` asks the same of the branch that was merged last. `page` and `memory` only count for the release build that the `build` step made from that commit. The script trusts the results on this computer. It is a guard against mistakes, not against someone who wants to get around it, and the merge button on GitHub does not ask it.
 
 The agents are in `.claude/agents`. In Claude Code, ask for them by name: "use blitz-tester on this branch".
 

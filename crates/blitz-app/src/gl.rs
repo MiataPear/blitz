@@ -248,6 +248,9 @@ void main() {\n\
             let _ = self.window_context.make_current();
             self.release_chrome_target();
             self.take_back_buffer_back();
+            // FemtoVG only binds a framebuffer when its own target changes. Servo may have bound
+            // another one since the last frame.
+            self.window_context.prepare_for_rendering();
             RenderTarget::Screen
         }
 

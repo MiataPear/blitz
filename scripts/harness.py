@@ -18,6 +18,7 @@ merge and release change what other people get. Run them only when the owner ask
 """
 
 import argparse
+import hashlib
 import http.server
 import json
 import pathlib
@@ -30,10 +31,12 @@ import time
 
 from memory import NEW_TAB, ROOT, browser_on, measure
 
+BINARY = ROOT / "target/release/blitz"
+RUNS, WAIT = 3, 15.0
 HARNESS = ROOT / "harness"
 RECORDS = ROOT / "target/harness"
 GATES = ["check", "build", "page", "memory", "review"]
-CI_JOBS = 3  # How many jobs .github/workflows/ci.yml runs. Fewer means that some did not start.
+CI_JOBS = 3  # How many jobs .github/workflows/ci.yml has. All of them have to succeed.
 
 
 def output(*command):
@@ -54,11 +57,17 @@ def record_of(commit):
     return json.loads(path.read_text()) if path.is_file() else {}
 
 
-def save(gate, commit, passed, details):
-    """Keep a result, unless the files are not those of the commit."""
+def fingerprint(path):
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+def save(gate, commit, passed, details, obstacle=None):
+    """Keep a result, unless something about it does not belong to the commit."""
     print(f"{gate}: {'passed' if passed else 'FAILED'}", flush=True)
     if commit != output("git", "rev-parse", "HEAD") or not clean():
-        print("  not recorded: there are changes that are not committed")
+        obstacle = "there are changes that are not committed"
+    if obstacle:
+        print("  not recorded:", obstacle)
         return
     RECORDS.mkdir(parents=True, exist_ok=True)
     record = record_of(commit)
@@ -110,7 +119,20 @@ def check(_):
 
 
 def build(_):
-    return run("cargo", "build", "--release", "--locked", "-p", "blitz-app"), None
+    passed = run("cargo", "build", "--release", "--locked", "-p", "blitz-app")
+    return passed, fingerprint(BINARY) if passed else None
+
+
+def obstacle_to_recording(commit, options):
+    """Why a run of `page` or `memory` says nothing about the commit, or None."""
+    if pathlib.Path(options.binary).resolve() != BINARY.resolve():
+        return "this is not the release build"
+    if options.runs < RUNS or options.wait < WAIT:
+        return "it was a shorter run than usual"
+    built = record_of(commit).get("build", {})
+    if not built.get("passed") or built["details"] != fingerprint(BINARY):
+        return "the release build is not from this commit; run the build step first"
+    return None
 
 
 def page(options):
@@ -157,8 +179,18 @@ def verify(options):
 
 def step(gate, options):
     commit = output("git", "rev-parse", "HEAD")
-    passed, details = {"check": check, "build": build, "page": page, "memory": memory}[gate](options)
-    save(gate, commit, passed, details)
+    obstacle = None
+    if gate in ("page", "memory"):
+        if not pathlib.Path(options.binary).is_file():
+            sys.exit(f"error: {options.binary} is missing; build it first")
+        obstacle = obstacle_to_recording(commit, options)
+    try:
+        steps = {"check": check, "build": build, "page": page, "memory": memory}
+        passed, details = steps[gate](options)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        print(error)
+        passed, details = False, str(error)
+    save(gate, commit, passed, details, obstacle)
     return passed
 
 
@@ -197,18 +229,36 @@ def ci_problem(commit):
     if newest["conclusion"] != "success":
         return f"GitHub's checks ended with: {newest['conclusion']}"
     jobs = json.loads(output("gh", "run", "view", str(newest["databaseId"]), "--json", "jobs"))["jobs"]
-    return None if len(jobs) >= CI_JOBS else "some of GitHub's jobs did not run"
+    passed = sum(job["conclusion"] == "success" for job in jobs)
+    return None if passed >= CI_JOBS else "some of GitHub's jobs did not run"
+
+
+def contains(commit, older):
+    command = ["git", "merge-base", "--is-ancestor", older, commit]
+    return subprocess.run(command, cwd=ROOT).returncode == 0
+
+
+def read_pull(number):
+    fields = "headRefOid,isDraft,state,mergeable,baseRefName"
+    for _ in range(6):
+        pull = json.loads(output("gh", "pr", "view", str(number), "--json", fields))
+        if pull["mergeable"] != "UNKNOWN":
+            break
+        time.sleep(3)  # GitHub is working it out.
+    return pull
 
 
 def merge(options):
-    pull = json.loads(output("gh", "pr", "view", str(options.number), "--json",
-                             "headRefOid,isDraft,state,mergeable,baseRefName"))
+    pull = read_pull(options.number)
     commit = pull["headRefOid"]
+    output("git", "fetch", "origin", "main", f"pull/{options.number}/head")
     problems = [f"{gate} has not passed for {commit[:7]}" for gate in missing(commit)]
     if pull["state"] != "OPEN" or pull["isDraft"]:
         problems.append("the pull request is a draft, or not open")
     if pull["baseRefName"] != "main" or pull["mergeable"] != "MERGEABLE":
         problems.append("the pull request cannot be merged into main as it is")
+    elif not contains(commit, output("git", "rev-parse", "origin/main")):
+        problems.append("main has changed since; merge it into the branch and test that")
     if problem := ci_problem(commit):
         problems.append(problem)
     if problems:
@@ -222,15 +272,22 @@ def release(options):
         sys.exit("error: a tag looks like v1.2.3")
     output("git", "fetch", "origin", "main", "--tags")
     commit = output("git", "rev-parse", "origin/main")
-    problem = ci_problem(commit)
-    if output("git", "tag", "--list", options.tag):
-        problem = f"{options.tag} exists already"
-    if problem:
-        print("Not released:", problem)
+    problems = [problem] if (problem := ci_problem(commit)) else []
+    # A merge has no results of its own. Those of the branch count if it has the same files.
+    parents = output("git", "rev-list", "--parents", "-n", "1", commit).split()[1:]
+    tested = parents[1] if len(parents) == 2 else commit
+    if output("git", "diff", "--name-only", tested, commit):
+        problems.append("main has files that were not tested together")
+    problems += [f"{gate} has not passed for {tested[:7]}" for gate in missing(tested)]
+    if output("git", "ls-remote", "--tags", "origin", f"refs/tags/{options.tag}"):
+        problems.append(f"{options.tag} exists already")
+    if problems:
+        print("Not released:\n  " + "\n  ".join(problems))
         return False
-    if not (run("git", "tag", options.tag, commit) and run("git", "push", "origin", options.tag)):
+    # Pushing the commit under the tag's name leaves nothing behind here if it fails.
+    if not run("git", "push", "origin", f"{commit}:refs/tags/{options.tag}"):
         return False
-    print(f"GitHub now builds Windows and Linux. For macOS: git checkout {options.tag} &&"
+    print(f"GitHub now builds Windows and Linux. For macOS: git fetch --tags && git checkout {options.tag} &&"
           f" ./scripts/release-macos.sh {options.tag}")
     return True
 
@@ -243,17 +300,15 @@ def main():
     for name in ("check", "build", "page", "memory", "verify", "status"):
         command = steps.add_parser(name)
         if name in ("page", "memory", "verify"):
-            command.add_argument("--binary", default=str(ROOT / "target/release/blitz"))
-            command.add_argument("--runs", type=int, default=3)
-            command.add_argument("--wait", type=float, default=15, help="seconds before measuring")
+            command.add_argument("--binary", default=str(BINARY))
+            command.add_argument("--runs", type=int, default=RUNS)
+            command.add_argument("--wait", type=float, default=WAIT, help="seconds before measuring")
     command = steps.add_parser("review")
     command.add_argument("verdict", choices=["pass", "fail"])
     command.add_argument("summary")
     steps.add_parser("merge").add_argument("number", type=int)
     steps.add_parser("release").add_argument("tag")
     options = parser.parse_args()
-    if "binary" in options and options.step != "verify" and not pathlib.Path(options.binary).is_file():
-        sys.exit(f"error: {options.binary} is missing; build it first")
     others = {"verify": verify, "status": status, "review": review, "merge": merge, "release": release}
     action = others.get(options.step)
     sys.exit(0 if (action(options) if action else step(options.step, options)) else 1)
