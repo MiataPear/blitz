@@ -13,7 +13,7 @@ members = [
     "crates/blitz-voice",
     "crates/blitz-agent",
 ]
-exclude = ["vendor"]
+exclude = ["prototypes", "vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -78,6 +78,11 @@ servo = { version = "0.9.0", default-features = false, features = ["aws-lc-rs", 
 # Switches of Servo's style system that Servo has no preference for. Goes with the version of Servo.
 stylo_static_prefs = "0.25.0"
 url = "2.5"
+
+# The other rendering engine, on Windows (optional `webview2-backend` feature)
+webview2-com = "0.39"
+glow = "0.18"
+windows = "0.62"
 
 # Internal Workspace Crates
 blitz-adblock = { path = "crates/blitz-adblock" }

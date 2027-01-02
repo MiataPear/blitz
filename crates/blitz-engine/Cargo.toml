@@ -10,8 +10,10 @@ workspace = true
 
 [features]
 default = []
-# Enable Servo + SpiderMonkey rendering engine (`cargo run -p blitz-app --features servo-backend`).
+# Enable Servo + SpiderMonkey rendering engine (the app's engine on macOS and Linux).
 servo-backend = ["dep:dpi", "dep:euclid", "dep:rustls", "dep:servo", "dep:stylo_static_prefs", "dep:url"]
+# Pages by WebView2, the Chromium that comes with Windows. Does nothing on other systems.
+webview2-backend = ["dep:url", "dep:webview2-com", "dep:windows"]
 
 [dependencies]
 blitz-adblock.workspace = true
@@ -25,6 +27,17 @@ servo = { workspace = true, optional = true }
 stylo_static_prefs = { workspace = true, optional = true }
 thiserror.workspace = true
 url = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = { workspace = true, optional = true }
+windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_System_Com",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [[test]]
 name = "servo_page"
@@ -41,3 +54,7 @@ required-features = ["servo-backend"]
 [[test]]
 name = "servo_wpt"
 required-features = ["servo-backend"]
+
+[[test]]
+name = "webview2_page"
+required-features = ["webview2-backend"]

@@ -14,6 +14,8 @@ workspace = true
 default = []
 dhat-heap = ["dep:dhat"]
 servo-backend = ["blitz-engine/servo-backend"]
+# Microsoft's WebView2 next to it. Only does something on Windows.
+webview2-backend = ["blitz-engine/webview2-backend"]
 
 [[bin]]
 name = "blitz-backend"

@@ -36,6 +36,9 @@ if command -v cargo >/dev/null 2>&1; then
   cargo clippy --workspace --all-targets --all-features -- -D warnings
   echo "--> cargo clippy -p blitz-app --no-default-features --all-targets -- -D warnings"
   cargo clippy -p blitz-app --no-default-features --all-targets -- -D warnings
+  # As people build it: on Windows that leaves Servo out.
+  echo "--> cargo clippy -p blitz-app --all-targets -- -D warnings"
+  cargo clippy -p blitz-app --all-targets -- -D warnings
   echo "--> cargo test --workspace --all-features"
   cargo test --workspace --all-features
   if skips_servo; then
@@ -46,7 +49,12 @@ if command -v cargo >/dev/null 2>&1; then
     servo_test cargo test -p blitz-engine --features servo-backend --test servo_containers -- --ignored
     servo_test cargo test -p blitz-engine --features servo-backend --test servo_wpt -- --ignored
     servo_test cargo test -p blitz-engine --features servo-backend --test servo_page -- --ignored
-    servo_test cargo test -p blitz-app -- --ignored
+    case "$(uname -s)" in
+      MINGW* | MSYS* | CYGWIN*)
+        servo_test cargo test -p blitz-engine --features webview2-backend --test webview2_page -- --ignored
+        ;;
+    esac
+    servo_test cargo test -p blitz-app --features servo-backend -- --ignored
   fi
   echo "--> cargo run -p blitz-runtime -- --smoke"
   cargo run -p blitz-runtime -- --smoke

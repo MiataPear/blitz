@@ -1,16 +1,18 @@
 # Blitz
 
-A modern desktop web browser built in Rust for speed, simplicity, and productivity—without Electron or Chromium.
+A modern desktop web browser built in Rust for speed, simplicity, and productivity—without Electron.
+
+On Windows, pages are drawn by WebView2, the Chromium that comes with Windows. On macOS and Linux, where WebView2 doesn't exist, Servo draws them. See [docs/architecture.md](docs/architecture.md#web-engines).
 
 ## Architecture
 
-- **Core Backend:** `blitz-config` (TOML + Serde), `blitz-storage` (SQLite + `rusqlite`), `blitz-core` (lazy/hibernating `TabManager` + `BoundedCache`), `blitz-engine` (Servo + SpiderMonkey boundary), and `blitz-runtime` (`BrowserController` facade).
+- **Core Backend:** `blitz-config` (TOML + Serde), `blitz-storage` (SQLite + `rusqlite`), `blitz-core` (lazy/hibernating `TabManager` + `BoundedCache`), `blitz-engine` (WebView2 on Windows, Servo + SpiderMonkey elsewhere), and `blitz-runtime` (`BrowserController` facade).
 - **Native UI:** `blitz-ui` (Taffy layout, FemtoVG painting, Cosmic Text shaping, AccessKit accessibility, motion & input) and `blitz-app` (the `blitz` desktop binary via Winit + OpenGL). See [docs/ui.md](docs/ui.md) and [docs/architecture.md](docs/architecture.md).
 
 ## Engineering Priorities
 
 - Minimal RAM and CPU consumption with minimal dependencies
-- Native custom UI without Electron or Chromium
+- Native custom UI without Electron
 - Automatic tab hibernation and lazy tab loading
 - Bounded memory caches (strict entry + byte caps) and 2 MiB SQLite WAL cache
 - Security and process isolation (`IsolationMode::MultiProcessSandboxed`)
@@ -41,7 +43,7 @@ Set `BLITZ_PROFILE` to a custom directory to isolate settings, history, and book
 ./scripts/check.sh
 ```
 
-Runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, the Servo tests on real pages, and `blitz-backend --smoke`. On Windows, run it from Git Bash; the Servo tests stay off your screen.
+Runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, the tests on real pages with both engines, and `blitz-backend --smoke`. On Windows, run it from Git Bash; those tests stay off your screen.
 
 ### Docker Verification & DHAT Profiling
 

@@ -22,9 +22,9 @@ use blitz_ui::{
     NEW_TAB_URL, PageDialog, PageDropdown, PageError, PageItem, PopoverKind, Protection, Roam,
     StepState, Target, Ui,
 };
-#[cfg(not(feature = "servo-backend"))]
+#[cfg(not(servo))]
 use femtovg::Canvas;
-#[cfg(not(feature = "servo-backend"))]
+#[cfg(not(servo))]
 use femtovg::renderer::OpenGl;
 
 use crate::backend::{Backend, in_memory};
@@ -98,10 +98,14 @@ impl Capture {
             let (width, height) = size.split_once('x')?;
             Some((width.parse().ok()?, height.parse().ok()?))
         });
+        let url = value("--url");
+        if cfg!(not(servo)) && file.is_some() && url.is_some() {
+            eprintln!("blitz: only builds with Servo can take pictures of real pages");
+        }
         Some(Self {
             file,
             scene: value("--scene").unwrap_or_else(|| "new-tab".to_string()),
-            url: value("--url"),
+            url,
             size: size.unwrap_or((1440, 900)),
         })
     }
@@ -307,7 +311,7 @@ impl Capture {
     }
 
     /// Write the frame just rendered. Returns `None` when only `--demo` was asked for.
-    #[cfg(not(feature = "servo-backend"))]
+    #[cfg(not(servo))]
     pub fn save(
         &self,
         canvas: &mut Canvas<OpenGl>,
@@ -318,7 +322,7 @@ impl Capture {
     }
 
     /// Write raw composited RGB pixels from the window framebuffer.
-    #[cfg(feature = "servo-backend")]
+    #[cfg(servo)]
     pub fn save_rgb(
         &self,
         width: u32,
@@ -336,10 +340,11 @@ impl Capture {
     }
 
     /// Returns `true` when running a static one-frame Figma `--capture` without a live `--url`.
-    #[cfg(feature = "servo-backend")]
+    #[cfg(pages)]
     #[must_use]
     pub const fn is_static_screenshot(&self) -> bool {
-        self.file.is_some() && self.url.is_none()
+        // Only Servo hands over its pictures.
+        self.file.is_some() && (self.url.is_none() || cfg!(not(servo)))
     }
 
     /// Optional URL to load in live Servo before saving a `--capture` screenshot.
@@ -993,7 +998,7 @@ fn stage_bolt(ui: &mut Ui, model: &mut blitz_ui::UiModel, past: Instant, scene: 
     }
 }
 
-#[cfg(not(feature = "servo-backend"))]
+#[cfg(not(servo))]
 fn write_png(
     canvas: &mut Canvas<OpenGl>,
     (width, height): (u32, u32),

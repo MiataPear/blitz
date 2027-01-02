@@ -49,6 +49,9 @@ Servo wants a URL ──> ContentBlocker::check ──> Allow, or Block(Ads | Tr
    continues.
 4. Return `true` from `blocks_requests`. Downloads start and the Shield panel goes live by itself.
 
+WebView2 does the same in its `WebResourceRequested` handler (`webview2_backend.rs`). It can't cancel a
+request there, so a blocked one gets an empty answer with status 403.
+
 ## Files
 
 In the `filters` folder of the profile:

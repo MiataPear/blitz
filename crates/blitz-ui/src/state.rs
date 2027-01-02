@@ -36,6 +36,7 @@ use crate::voice::{Attachment, VoiceCommand, VoiceInput, VoicePhase};
 const WALLPAPER_FRAME: Duration = Duration::from_millis(50);
 /// Small spinners turn at 60 fps, however fast the screen is.
 const SPINNER_FRAME: Duration = Duration::from_micros(16_667);
+const FULL_SCREEN_NOTICE: Duration = Duration::from_secs(4);
 const CARET_BLINK: Duration = Duration::from_millis(530);
 const MAX_PROMPT_BYTES: usize = 32 * 1024;
 
@@ -495,6 +496,8 @@ pub struct Ui {
     /// The page the star belongs to, and whether it is bookmarked.
     star: Option<(String, bool)>,
     pub(crate) star_motion: Transition,
+    /// How long people are told how to leave full screen.
+    pub(crate) full_screen_until: Option<Instant>,
     pub(crate) ads_counter: RollingCounter,
     pub(crate) trackers_counter: RollingCounter,
     pub(crate) tab_flight: Option<TabFlight>,
@@ -553,6 +556,7 @@ impl Ui {
             tab_hover: Vec::new(),
             star: None,
             star_motion: Transition::at(0.0),
+            full_screen_until: None,
             ads_counter: RollingCounter::default(),
             trackers_counter: RollingCounter::default(),
             tab_flight: None,
@@ -664,6 +668,11 @@ impl Ui {
 
         let let_go = self.let_go_of_tabs((width, height), model);
         let scene = Scene::build(width, height, model, &self.state, &mut self.text);
+        if !scene.full_screen {
+            self.full_screen_until = None;
+        } else if self.full_screen_until.is_none() {
+            self.full_screen_until = Some(Instant::now() + FULL_SCREEN_NOTICE);
+        }
         let before = std::mem::replace(&mut self.scene, scene);
         // Known only now, as it is the new frame that says where the page is.
         if self.dropdown_is_stale(model) {
@@ -930,6 +939,11 @@ impl Ui {
 
         if self.has_spinner() {
             consider(now + SPINNER_FRAME);
+        }
+        if let Some(until) = self.full_screen_until
+            && now < until
+        {
+            consider(until);
         }
         if let Some(at) = self.cursors_move(now) {
             consider(at);

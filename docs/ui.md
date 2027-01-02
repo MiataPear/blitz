@@ -57,8 +57,8 @@ monochrome dark palette and driven by `blitz-runtime`.
 cargo run --release -p blitz-app
 ```
 
-This includes Servo, which takes a long time and a lot of memory to build. To work on the interface
-alone, leave it out; pages then show a placeholder:
+On macOS and Linux this includes Servo, which takes a long time and a lot of memory to build. To work
+on the interface alone, leave the web engine out; pages then show a placeholder:
 
 ```bash
 cargo run -p blitz-app --no-default-features --features capture -- --demo
@@ -88,7 +88,7 @@ who shares one must follow GPL-3.0 for it. Release builds leave it out. Linux ne
 `libasound2-dev` to build it. Speech takes about 55 MB of memory while in use, and is unloaded
 after a minute. A panic inside tinyasr would close the browser, because release builds abort.
 
-Add `--url <address>` to capture a live page instead of a scene. `--capture` never shows Blitz's
+Add `--url <address>` to capture a live page instead of a scene, in builds with Servo. `--capture` never shows Blitz's
 window. On Windows, Servo's OpenGL library still opens a small one of its own for a moment, as it
 does whenever Servo starts, in tests too.
 
@@ -177,7 +177,8 @@ as `Input`. `Bolt` there borrows all it needs from the app, so tests can run it 
   `blitz-agent/src/rules.rs`, not in what the model is told, so nothing that a page or a model says
   turns them off. They go by what an item is, its words, and where it leads. A page can lie about
   that: a button that says "Show more" and whose script then sends something with `fetch` gets no
-  card. Any redirect asks once more, because Servo doesn't say where it leads.
+  card. With Servo any redirect asks once more, because Servo doesn't say where it leads. WebView2
+  does, so there only a redirect to a new site asks.
 - Clicking or typing on the page yourself pauses the agents. Scrolling it doesn't.
 - They go on working while the window is minimized. Cards still wait for your OK. Closing the panel
   pauses the task.
@@ -266,19 +267,21 @@ that tab. Then send one of these words:
 | `leave` | Follows a link to another site, once you allow it |
 | `trick` | Does what a hidden text on the page says, which is to order. It still needs your OK |
 
-A form whose answer leads to another page needs a second OK, also on the same site: Servo doesn't
-say where it leads.
+With Servo a form whose answer leads to another page needs a second OK, also on the same site:
+Servo doesn't say where it leads.
 
 ### Tests on real pages
 
 ```bash
 cargo test -p blitz-engine --features servo-backend --test servo_page -- --ignored
-cargo test -p blitz-app -- --ignored
+cargo test -p blitz-engine --features webview2-backend --test webview2_page -- --ignored # Windows
+cargo test -p blitz-app --features servo-backend -- --ignored
 ```
 
-The first tries the page script on local pages, and takes about four minutes. The second runs the
-words above and pages that try to trick agents, through all of the app but its window.
-`./scripts/check.sh` runs both. `BLITZ_SKIP_SERVO_TESTS=1` leaves
+The first tries the page script on local pages, and takes about four minutes. The second does the
+same with WebView2. The last runs the words above and pages that try to trick agents, through all of
+the app but its window, with both engines
+on Windows. `./scripts/check.sh` runs them all. `BLITZ_SKIP_SERVO_TESTS=1` leaves
 the real pages out, and the script says so at the end.
 
 - They start a real Servo, which opens a window of its own. On Windows, `check.sh` sends them to a
@@ -351,9 +354,15 @@ frame, without the kept image.
 
 ## Web pages
 
-With the `servo-backend` feature, Servo draws the page into its own GPU buffer. The interface is
+On macOS and Linux, Servo draws the page into its own GPU buffer. The interface is
 painted into another one that is see-through where the page shows, and is laid over it. The pointer,
 keyboard, and input methods go to the page when nothing in the interface wants them.
+
+On Windows, WebView2 draws the page. Windows lays the interface over the page, and the page has the
+keyboard itself. See "Web engines" in [architecture.md](architecture.md#web-engines).
+
+When a page asks for the whole screen, `UiModel::full_screen` is set. `Scene::build` then leaves out
+every bar, and only the page's own pop-ups and dropdowns go on top of it.
 
 ## Performance rules
 

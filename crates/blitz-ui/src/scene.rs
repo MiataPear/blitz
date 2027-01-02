@@ -507,6 +507,8 @@ pub struct TooltipView {
 /// Everything needed to paint and interact with one frame.
 #[derive(Debug, Clone, Default)]
 pub struct Scene {
+    /// The page has the whole window, without any of the bars.
+    pub full_screen: bool,
     pub size: (f32, f32),
     pub title_bar: Rect,
     pub toolbar: Rect,
@@ -567,6 +569,9 @@ impl Scene {
         state: &UiState,
         text: &mut TextEngine,
     ) -> Self {
+        if let Some(scene) = Self::full_screen(width, height, model, state, text) {
+            return scene;
+        }
         let ai_overlay = state.ai_open && width < theme::AI_OVERLAY_BREAKPOINT;
         let mut scene = place_bands(
             width,
@@ -632,6 +637,32 @@ impl Scene {
             scene.place_suggestions(model, state, text);
         }
         scene
+    }
+
+    /// The frame for a page that wants the whole screen, if there is one. Only what the page itself
+    /// asks for goes on top of it.
+    fn full_screen(
+        width: f32,
+        height: f32,
+        model: &UiModel,
+        state: &UiState,
+        text: &mut TextEngine,
+    ) -> Option<Self> {
+        if !model.full_screen || model.on_new_tab_page() || model.page_error.is_some() {
+            return None;
+        }
+        let mut scene = Self {
+            full_screen: true,
+            size: (width, height),
+            page: Rect::new(0.0, 0.0, width, height),
+            web_tab: model.active_tab,
+            ..Self::default()
+        };
+        scene.place_dialog(state);
+        if state.open_popover() == Some(PopoverKind::PageDropdown) {
+            scene.place_popover(PopoverKind::PageDropdown, model, state, text);
+        }
+        Some(scene)
     }
 
     /// Whether the page area belongs to a web page, not to something Blitz draws itself.

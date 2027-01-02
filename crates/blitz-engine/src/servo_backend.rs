@@ -44,8 +44,8 @@ mod live {
     use blitz_adblock::{ContentBlocker, ResourceKind, ResourceRequest, Verdict};
     use blitz_core::TabId;
     use blitz_core::page::{
-        Choice, ControlId, DialogAnswer, HeldId, HeldWhat, ItemKind, ItemRef, PageAction,
-        PageAnswer, PageFailure, PageKey, PageNews, PageRect, PageRequest, RequestId, Seen,
+        Choice, ControlId, DialogAnswer, HeldId, HeldWhat, PageAction, PageAnswer, PageFailure,
+        PageKey, PageNews, PageRect, PageRequest, RequestId, Seen,
     };
     use euclid::Scale;
     use euclid::default::{Point2D, Rect as EuclidRect, Size2D};
@@ -62,6 +62,7 @@ mod live {
     };
     use url::Url;
 
+    use crate::acting::{self, Act, Ask, Input, KEYBOARD_REST, Step};
     use crate::holding::{Holding, Leftovers, Overdue, needs_answer};
     use crate::popups::PopUps;
     use crate::{
@@ -72,9 +73,6 @@ mod live {
     /// The web's default canvas. Pages that set no background count on white behind their black text.
     const PAGE_CANVAS_RGBA: [f64; 4] = [1.0, 1.0, 1.0, 1.0];
 
-    /// How long an item has to keep the keyboard before a key or text goes there. A page often moves
-    /// it a moment after getting it.
-    const KEYBOARD_REST: Duration = Duration::from_millis(50);
     /// How long a page can take over a request before it counts as not ready.
     const PAGE_PATIENCE: Duration = Duration::from_secs(15);
     /// A page decides how many choices a dropdown has, and how long they are. More is left out.
@@ -104,62 +102,6 @@ mod live {
         /// Input that carries this out is on its way, and can't be taken back. If the page then goes
         /// away without a word, that counts as done, or an agent would do it twice.
         delivered: bool,
-    }
-
-    /// Input on its way to an item. It takes several steps, and the page has its say after each.
-    struct Act {
-        tab: TabId,
-        request: RequestId,
-        /// What the item has to look like, for the page script.
-        seen: Value,
-        action: PageAction,
-        step: Step,
-        /// Where the mouse goes, in logical pixels from the top left.
-        point: (f32, f32),
-        /// The box of the item that is pressed there.
-        item: ItemRef,
-        rect: PageRect,
-        /// The size of the web view, in the same.
-        view: (f32, f32),
-        /// What to type, once the script has said.
-        text: String,
-        /// Whether the mouse button is down.
-        holding: bool,
-        /// When [`Step::Rest`] is over.
-        rests_until: Option<Instant>,
-    }
-
-    /// What an [`Act`] waits for: an answer from the page script, or a page to have handled input.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Step {
-        /// The script finds where to click.
-        Target,
-        Move,
-        /// The script checks the item under the mouse, and sets a guard.
-        Aim,
-        Down,
-        /// The script checks that the mouse went down on the item.
-        Pressed,
-        Up,
-        /// The script tells whether the click was for the item.
-        Clicked,
-        /// The script puts the cursor in the field.
-        Select,
-        Commit,
-        /// The script reads the field back.
-        Typed,
-        /// The script gives the item keyboard focus.
-        Focus,
-        /// The script checks that the item has kept the keyboard.
-        Ready,
-        /// Nothing is done for [`KEYBOARD_REST`].
-        Rest,
-        /// The script checks that once more, right before a key or text goes there.
-        StillReady,
-        Key,
-        /// The script tells whether the key was for the item.
-        Keyed,
-        KeyUp,
     }
 
     /// What happened to an [`Act`]. Kept until Servo is done, as nothing can be asked of it before.
@@ -1417,40 +1359,23 @@ mod live {
                 return fail(PageFailure::Asleep);
             };
             if let PageRequest::Act { seen, action } = &what {
-                if let Err(why) = check_action(seen, action) {
+                if let Err(why) = acting::check_action(seen, action) {
                     return fail(why);
                 }
                 if self.act.is_some() {
                     return fail(PageFailure::NotReady);
                 }
             }
-            let fresh = page::fresh_document();
-            let (call, argument) = match &what {
-                PageRequest::Read { from } => ("read", json!({ "fresh": fresh, "from": from })),
-                PageRequest::Find(text) => ("find", json!({ "fresh": fresh, "text": text })),
-                PageRequest::Locate(at) => (
-                    "locate",
-                    json!({ "document": at.document, "number": at.number }),
-                ),
-                PageRequest::Act { seen, action } => match action {
-                    PageAction::Choose(option) => (
-                        "choose",
-                        json!({ "seen": page::seen(seen), "option": option }),
-                    ),
-                    PageAction::Scroll { down } => {
-                        ("scroll", json!({ "seen": page::seen(seen), "down": down }))
-                    }
-                    PageAction::Click | PageAction::Type { .. } | PageAction::Press(_) => {
-                        let action = typable(action.clone(), &seen.item.kind);
-                        return self.begin(tab, request, seen, action);
-                    }
-                },
-                PageRequest::ScrollPage { down } => ("scrollPage", json!({ "down": down })),
+            let (call, argument) = match acting::ask(&what) {
+                Ask::Script(call, argument) => (call, argument),
+                Ask::Input(seen, action) => return self.begin(tab, request, &seen, action),
             };
             // Servo's evaluator is borrowed while this runs, so it must not evaluate anything.
             let (shared, view) = (Rc::clone(&self.shared), webview.id());
             webview.evaluate_javascript(page::script(call, &argument), move |result| {
-                let mut answer = page_answer(&what, result).unwrap_or_else(PageAnswer::Failed);
+                let mut answer = script_answer(result)
+                    .and_then(|value| acting::page_answer(&what, &value))
+                    .unwrap_or_else(PageAnswer::Failed);
                 if let PageAnswer::Read(reading) = &mut answer
                     && !shared.popups.is_at(view, &reading.url)
                 {
@@ -1651,31 +1576,12 @@ mod live {
     /// Clicking, typing and pressing keys: real input, with checks by the page script in between.
     impl ServoEngine {
         fn begin(&mut self, tab: TabId, request: RequestId, seen: &Seen, action: PageAction) {
-            let first = match action {
-                PageAction::Press(_) => Step::Focus,
-                _ => Step::Target,
-            };
             let size = self.rendering_context.size();
             let length = |pixels: u32| pixels as f32 / self.scale_factor;
-            self.act = Some(Box::new(Act {
-                tab,
-                request,
-                seen: page::seen(seen),
-                action,
-                step: first,
-                item: seen.item.at,
-                point: (0.0, 0.0),
-                rect: PageRect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 0.0,
-                    h: 0.0,
-                },
-                view: (length(size.width), length(size.height)),
-                text: String::new(),
-                holding: false,
-                rests_until: None,
-            }));
+            let view = (length(size.width), length(size.height));
+            let act = Act::new(tab, request, seen, action, view);
+            let first = act.step;
+            self.act = Some(Box::new(act));
             self.take_step(first);
         }
 
@@ -1742,7 +1648,7 @@ mod live {
             if step.is_last_input(&act.action) {
                 self.shared.mark_delivered(act.request);
             }
-            let Some(input) = act.input() else {
+            let Some(input) = act.input().map(|input| input_event(&input)) else {
                 let (call, argument) = act.script();
                 let shared = Rc::clone(&self.shared);
                 let request = act.request;
@@ -1875,150 +1781,6 @@ mod live {
                     webview.evaluate_javascript(release, |_| {});
                 }
             }
-        }
-    }
-
-    impl Step {
-        /// Whether this step's input is what carries `action` out.
-        fn is_last_input(self, action: &PageAction) -> bool {
-            match self {
-                Self::Up => *action == PageAction::Click,
-                Self::Commit | Self::Key => true,
-                _ => false,
-            }
-        }
-    }
-
-    impl Act {
-        /// The input that the current step sends, or `None` if it asks the script something.
-        fn input(&self) -> Option<InputEvent> {
-            let point = WebViewPoint::Page(self.point.into());
-            Some(match self.step {
-                Step::Move => InputEvent::MouseMove(MouseMoveEvent::new(point)),
-                Step::Down => mouse_button(MouseButtonAction::Down, point),
-                Step::Up => mouse_button(MouseButtonAction::Up, point),
-                Step::Commit => InputEvent::Ime(ImeEvent::Commit(self.text.clone())),
-                Step::Key | Step::KeyUp => {
-                    let PageAction::Press(key) = &self.action else {
-                        return None;
-                    };
-                    let state = if self.step == Step::Key {
-                        KeyState::Down
-                    } else {
-                        KeyState::Up
-                    };
-                    key_event(state, key)
-                }
-                _ => return None,
-            })
-        }
-
-        /// The call that the current step makes to the page script.
-        fn script(&self) -> (&'static str, Value) {
-            let seen = &self.seen;
-            let (text, replace) = match &self.action {
-                PageAction::Type { text, replace } => (text.as_str(), *replace),
-                _ => ("", false),
-            };
-            let action = match self.action {
-                PageAction::Type { .. } => "type",
-                _ => "click",
-            };
-            let point = json!({ "x": self.point.0, "y": self.point.1 });
-            let act = self.request.0;
-            match self.step {
-                Step::Target => ("target", json!({ "seen": seen, "action": action })),
-                Step::Aim => (
-                    "aim",
-                    json!({ "act": act, "seen": seen, "action": action, "point": point }),
-                ),
-                Step::Pressed => (
-                    "pressed",
-                    json!({ "seen": seen, "action": action, "point": point }),
-                ),
-                Step::Select => (
-                    "select",
-                    json!({ "act": act, "seen": seen, "text": text, "replace": replace }),
-                ),
-                Step::Typed => (
-                    "typed",
-                    json!({
-                        "document": seen["document"], "number": seen["number"],
-                        "text": text, "replace": replace,
-                    }),
-                ),
-                Step::Focus => ("focus", json!({ "act": act, "seen": seen })),
-                Step::Ready | Step::StillReady => {
-                    ("ready", json!({ "seen": seen, "action": action }))
-                }
-                _ => ("landed", json!({ "document": seen["document"] })),
-            }
-        }
-
-        /// The step after a script has answered, or `None` when all is done.
-        fn after_script(
-            &mut self,
-            result: Result<Value, PageFailure>,
-        ) -> Result<Option<Step>, PageFailure> {
-            let value = match result {
-                Ok(value) => value,
-                Err(why) => return self.after_failure(why),
-            };
-            Ok(match self.step {
-                Step::Target => {
-                    (self.point, self.rect) = page::target(&value, self.view)?;
-                    Some(Step::Move)
-                }
-                Step::Aim => Some(Step::Down),
-                Step::Pressed => Some(Step::Up),
-                Step::Clicked if self.action != PageAction::Click => Some(Step::Select),
-                Step::Select => {
-                    self.text = page::typed(&value)?;
-                    Some(Step::Ready)
-                }
-                Step::Focus => Some(Step::Ready),
-                Step::Ready => Some(Step::Rest),
-                Step::StillReady if matches!(self.action, PageAction::Press(_)) => Some(Step::Key),
-                Step::StillReady => Some(Step::Commit),
-                Step::Keyed => Some(Step::KeyUp),
-                _ => None,
-            })
-        }
-
-        fn has_rested(&self, now: Instant) -> bool {
-            self.step == Step::Rest && self.rests_until.is_some_and(|until| now >= until)
-        }
-
-        /// What it means that a script has failed. After the last input, only the page saying that it
-        /// went wrong counts: often it can't say more because of that input.
-        fn after_failure(&self, why: PageFailure) -> Result<Option<Step>, PageFailure> {
-            let is_wrong = match self.step {
-                Step::Clicked if self.action != PageAction::Click => true,
-                Step::Clicked | Step::Keyed => why == PageFailure::Changed,
-                Step::Typed => matches!(why, PageFailure::Changed | PageFailure::Broken),
-                _ => true,
-            };
-            match why {
-                _ if !is_wrong => Ok(None),
-                // The item was there a moment ago.
-                PageFailure::Gone if !matches!(self.step, Step::Target | Step::Focus) => {
-                    Err(PageFailure::Changed)
-                }
-                why => Err(why),
-            }
-        }
-
-        /// The step after a page has handled input, or `None` when all is done.
-        fn after_input(&self) -> Result<Option<Step>, PageFailure> {
-            Ok(Some(match self.step {
-                Step::Move => Step::Aim,
-                Step::Down => Step::Pressed,
-                Step::Up => Step::Clicked,
-                Step::Commit => Step::Typed,
-                Step::Key => Step::Keyed,
-                Step::KeyUp => return Ok(None),
-                _ => return Err(PageFailure::Broken),
-            }))
         }
     }
 
@@ -2191,36 +1953,15 @@ mod live {
         }
     }
 
-    /// Whether an action makes sense for what was seen.
-    fn check_action(seen: &Seen, action: &PageAction) -> Result<(), PageFailure> {
-        let kind = &seen.item.kind;
-        match action {
-            PageAction::Scroll { .. } => Ok(()),
-            _ if seen.item.secret => Err(PageFailure::Secret),
-            PageAction::Type { .. } if !matches!(kind, ItemKind::Field | ItemKind::Area) => {
-                Err(PageFailure::Broken)
-            }
-            PageAction::Choose(_) if *kind != ItemKind::Dropdown => Err(PageFailure::Broken),
-            // Only people open a dropdown's list; `Choose` picks without one.
-            PageAction::Click | PageAction::Press(_) if *kind == ItemKind::Dropdown => {
-                Err(PageFailure::Broken)
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// What to type, with line breaks as the item takes them: a field holds one line.
-    fn typable(action: PageAction, kind: &ItemKind) -> PageAction {
-        match action {
-            PageAction::Type { text, replace } => {
-                let text = if *kind == ItemKind::Field {
-                    text.replace(['\r', '\n'], "")
-                } else {
-                    text.replace("\r\n", "\n").replace('\r', "\n")
-                };
-                PageAction::Type { text, replace }
-            }
-            other => other,
+    fn input_event(input: &Input) -> InputEvent {
+        let point = |at: (f32, f32)| WebViewPoint::Page(at.into());
+        match input {
+            Input::Move(at) => InputEvent::MouseMove(MouseMoveEvent::new(point(*at))),
+            Input::Down(at) => mouse_button(MouseButtonAction::Down, point(*at)),
+            Input::Up(at) => mouse_button(MouseButtonAction::Up, point(*at)),
+            Input::Text(text) => InputEvent::Ime(ImeEvent::Commit(text.clone())),
+            Input::KeyDown(key) => key_event(KeyState::Down, key),
+            Input::KeyUp(key) => key_event(KeyState::Up, key),
         }
     }
 
@@ -2267,28 +2008,6 @@ mod live {
                 | JavaScriptEvaluationError::InternalError,
             ) => Err(PageFailure::NotReady),
             _ => Err(PageFailure::Broken),
-        }
-    }
-
-    /// Check what the page script returned for `what`.
-    fn page_answer(
-        what: &PageRequest,
-        result: Result<JSValue, JavaScriptEvaluationError>,
-    ) -> Result<PageAnswer, PageFailure> {
-        let value = script_answer(result)?;
-        match what {
-            PageRequest::Read { .. } => page::reading(&value).map(PageAnswer::Read),
-            PageRequest::Find(_) => page::found(&value).map(PageAnswer::Found),
-            PageRequest::Locate(at) => {
-                let (seen, rect) = page::located(&value)?;
-                // A page could answer with another item than the one asked for.
-                if seen.item.at == *at {
-                    Ok(PageAnswer::Located { seen, rect })
-                } else {
-                    Err(PageFailure::Broken)
-                }
-            }
-            PageRequest::Act { .. } | PageRequest::ScrollPage { .. } => Ok(PageAnswer::Acted),
         }
     }
 
@@ -2421,31 +2140,35 @@ mod live {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use blitz_core::page::{Item, ItemKind, ItemRef, Submits};
         use servo::InputEventAndId;
 
         #[test]
         fn the_keyboard_is_checked_before_and_after_a_rest() {
-            let act = |action, step| Act {
-                tab: TabId(1),
-                request: RequestId(1),
-                seen: json!({}),
-                action,
-                step,
-                point: (0.0, 0.0),
-                item: ItemRef {
-                    document: 1,
-                    number: 1,
-                },
-                rect: PageRect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 0.0,
-                    h: 0.0,
-                },
-                view: (0.0, 0.0),
-                text: String::new(),
-                holding: false,
-                rests_until: None,
+            let act = |action, step| {
+                let item = Item {
+                    at: ItemRef {
+                        document: 1,
+                        number: 1,
+                    },
+                    kind: ItemKind::Field,
+                    name: String::new(),
+                    visible_name: None,
+                    name_truncated: false,
+                    value: None,
+                    options: Vec::new(),
+                    secret: false,
+                    submits: Submits::No,
+                    destination: None,
+                };
+                let seen = Seen {
+                    item,
+                    form: Vec::new(),
+                    form_action: None,
+                };
+                let mut act = Act::new(TabId(1), RequestId(1), &seen, action, (0.0, 0.0));
+                act.step = step;
+                act
             };
             let typing = PageAction::Type {
                 text: "a".to_string(),

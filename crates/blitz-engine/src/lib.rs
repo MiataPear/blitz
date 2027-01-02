@@ -1,5 +1,7 @@
 //! Browser rendering engine abstraction isolating Blitz from Servo + SpiderMonkey internals.
 
+#[cfg(any(feature = "servo-backend", all(windows, feature = "webview2-backend")))]
+mod acting;
 pub mod dns;
 #[cfg(feature = "servo-backend")]
 mod holding;
@@ -9,6 +11,8 @@ pub mod page;
 #[cfg(feature = "servo-backend")]
 mod popups;
 pub mod servo_backend;
+#[cfg(all(windows, feature = "webview2-backend"))]
+mod webview2_backend;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,6 +30,14 @@ use thiserror::Error;
 pub use dns::{DnsError, DnsLookup, DnsRecord, DnsResolver, DnsTransport, SystemDnsTransport};
 #[cfg(feature = "servo-backend")]
 pub use {dpi, euclid, rustls, servo, servo_backend::ServoEngine, url};
+
+#[cfg(all(windows, feature = "webview2-backend"))]
+pub use {
+    webview2_backend::{
+        MouseButton, MouseInput, PageShortcut, Stage, WebView2Engine, installed_version,
+    },
+    windows,
+};
 
 /// Cursor style requested by web page content under the pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -75,6 +87,11 @@ pub enum EngineEvent {
     LoadStatusChanged {
         tab_id: TabId,
         loading: bool,
+    },
+    /// The page, or a video in it, wants the whole screen, or no longer does.
+    FullScreenChanged {
+        tab_id: TabId,
+        full_screen: bool,
     },
     CursorChanged {
         tab_id: TabId,
@@ -158,6 +175,8 @@ pub enum EngineError {
     InvalidUrl(String),
     #[error("servo backend is not enabled in this build")]
     ServoUnavailable,
+    #[error("WebView2 failed: {0}")]
+    WebView2(String),
 }
 
 /// Abstract interface implemented by Servo (production) and [`MockEngine`] (fast headless dev/tests).

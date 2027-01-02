@@ -139,6 +139,8 @@ pub struct BrowserSnapshot {
     pub active_url: String,
     /// Tabs whose page is still loading.
     pub loading_tabs: Vec<TabId>,
+    /// The page of the active tab wants the whole screen.
+    pub full_screen: bool,
     pub search_engine: SearchEngine,
     pub live_tab_count: usize,
     pub live_webview_count: usize,
@@ -176,6 +178,7 @@ pub struct BrowserController<E: WebEngine> {
     blocker: Rc<ContentBlocker>,
     viewport: ViewportRect,
     loading: Vec<TabId>,
+    full_screen: Vec<TabId>,
 }
 
 impl<E: WebEngine> BrowserController<E> {
@@ -204,6 +207,7 @@ impl<E: WebEngine> BrowserController<E> {
             blocker,
             viewport,
             loading: Vec::new(),
+            full_screen: Vec::new(),
         }
     }
 
@@ -298,6 +302,7 @@ impl<E: WebEngine> BrowserController<E> {
             BrowserCommand::Stop(id) => {
                 self.engine.stop(id);
                 self.loading.retain(|tab| *tab != id);
+                self.full_screen.retain(|tab| *tab != id);
                 Ok(Vec::new())
             }
             BrowserCommand::WakeTab(id) => self.handle_wake_tab(id, now_secs),
@@ -405,6 +410,16 @@ impl<E: WebEngine> BrowserController<E> {
                         sync.ui_changed = true;
                     }
                 }
+                EngineEvent::FullScreenChanged {
+                    tab_id,
+                    full_screen,
+                } => {
+                    self.full_screen.retain(|tab| *tab != tab_id);
+                    if full_screen && self.tabs.tab(tab_id).is_some() {
+                        self.full_screen.push(tab_id);
+                    }
+                    sync.ui_changed = true;
+                }
                 EngineEvent::CursorChanged { tab_id, cursor } => {
                     if self.tabs.active_tab_id() == Some(tab_id) {
                         sync.cursor = Some(cursor);
@@ -473,6 +488,10 @@ impl<E: WebEngine> BrowserController<E> {
             tabs,
             active_tab: self.tabs.active_tab_id(),
             active_url,
+            full_screen: self
+                .tabs
+                .active_tab_id()
+                .is_some_and(|tab| self.full_screen.contains(&tab)),
             loading_tabs: self
                 .loading
                 .iter()
@@ -1444,6 +1463,31 @@ mod tests {
         ctrl.dispatch(open, 1).expect("open");
         let tab = ctrl.snapshot().active_tab.expect("active tab");
         (ctrl, tab)
+    }
+
+    #[test]
+    fn only_the_page_that_shows_gets_the_whole_screen() {
+        let (mut ctrl, tab_id) = scripted();
+        let report = |ctrl: &mut BrowserController<ScriptedEngine>, full_screen| {
+            let event = EngineEvent::FullScreenChanged {
+                tab_id,
+                full_screen,
+            };
+            ctrl.engine_mut().events.push(event);
+            assert!(ctrl.spin_and_sync(2).expect("sync").ui_changed);
+        };
+        report(&mut ctrl, true);
+        assert!(ctrl.snapshot().full_screen);
+        report(&mut ctrl, false);
+        assert!(!ctrl.snapshot().full_screen);
+        report(&mut ctrl, true);
+        let other = BrowserCommand::OpenTab {
+            url: "https://example.com/other".to_string(),
+            title: None,
+            activate: true,
+        };
+        ctrl.dispatch(other, 3).expect("a tab");
+        assert!(!ctrl.snapshot().full_screen);
     }
 
     #[test]

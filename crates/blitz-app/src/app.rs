@@ -3,9 +3,9 @@
 
 mod agents;
 mod chat;
-#[cfg(all(test, feature = "servo-backend"))]
+#[cfg(all(test, pages))]
 mod end_to_end;
-#[cfg(all(test, feature = "servo-backend"))]
+#[cfg(all(test, pages))]
 mod hostile;
 mod pages;
 mod pass;
@@ -13,7 +13,7 @@ mod pass;
 mod tests;
 
 use std::error::Error;
-#[cfg(feature = "servo-backend")]
+#[cfg(servo)]
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ use winit::event::{
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowAttributes, WindowId};
 
 use self::agents::{Bolt, Runner};
 use self::pass::Host;
@@ -42,9 +42,14 @@ use crate::backend::Backend;
 #[cfg(feature = "capture")]
 use crate::capture::Capture;
 use crate::gl::Gpu;
-#[cfg(feature = "servo-backend")]
-use crate::input;
+#[cfg(pages)]
+use crate::input::{self, PageInput};
+#[cfg(webview2)]
+use crate::layers::Layers;
 use crate::pace::Pace;
+use crate::screen::Screen;
+#[cfg(servo)]
+use crate::servo_input;
 
 /// Width of the invisible resize border on windows that draw their own frame.
 const RESIZE_BORDER: f32 = 5.0;
@@ -55,7 +60,7 @@ const WHEEL_NOTCH: f32 = 64.0;
 /// How often tabs that nobody uses are looked for, to put them to sleep.
 const HIBERNATION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// Frame interval while an active web page is running CSS/RAF animations (~60 fps).
-#[cfg(feature = "servo-backend")]
+#[cfg(servo)]
 const ENGINE_ANIMATION_FRAME: Duration = Duration::from_millis(16);
 
 /// Messages delivered to the event loop from other threads.
@@ -72,11 +77,11 @@ pub enum UserEvent {
     /// Something happened in the recording with this number.
     #[cfg(feature = "voice")]
     Voice(u64, blitz_voice::VoiceEvent),
-    /// The engine has work to do.
-    #[cfg(feature = "servo-backend")]
-    ServoWake,
+    /// The engine has work to do, or its page heard keys.
+    #[cfg(pages)]
+    EngineWake,
     /// The engine has a new frame of the page.
-    #[cfg(feature = "servo-backend")]
+    #[cfg(servo)]
     ServoRedraw,
 }
 
@@ -86,24 +91,24 @@ impl From<accesskit_winit::Event> for UserEvent {
     }
 }
 
-#[cfg(feature = "servo-backend")]
+#[cfg(servo)]
 #[derive(Clone)]
 struct ServoWaker(EventLoopProxy<UserEvent>);
 
-#[cfg(feature = "servo-backend")]
+#[cfg(servo)]
 impl blitz_runtime::blitz_engine::servo::EventLoopWaker for ServoWaker {
     fn clone_box(&self) -> Box<dyn blitz_runtime::blitz_engine::servo::EventLoopWaker> {
         Box::new(Self(self.0.clone()))
     }
 
     fn wake(&self) {
-        let _ = self.0.send_event(UserEvent::ServoWake);
+        let _ = self.0.send_event(UserEvent::EngineWake);
     }
 }
 
 // Field order matters: GPU resources drop before the window they belong to.
 struct Shell {
-    gpu: Gpu,
+    screen: Screen,
     artwork: Artwork,
     access: Adapter,
     window: Window,
@@ -233,13 +238,89 @@ impl App {
         false
     }
 
-    #[cfg(feature = "servo-backend")]
+    #[cfg(pages)]
+    #[cfg_attr(not(feature = "capture"), allow(clippy::unused_self))]
     fn is_static_capture(&self) -> bool {
         #[cfg(feature = "capture")]
         if let Some(capture) = &self.capture {
             return capture.is_static_screenshot();
         }
         false
+    }
+
+    /// Create the window for the web engine, and start `WebView2` if that is it. Without it Blitz
+    /// opens all the same, and says on every page what is missing.
+    fn open_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        attributes: WindowAttributes,
+    ) -> Result<(Window, Screen), Box<dyn Error>> {
+        #[cfg(webview2)]
+        if !self.is_static_capture() {
+            match self.open_layers(event_loop, attributes.clone()) {
+                Ok(opened) => return Ok(opened),
+                Err(error) => {
+                    eprintln!("blitz: WebView2 didn't start: {error}");
+                    self.backend.miss_webview2();
+                }
+            }
+        }
+        let (window, gpu) = Gpu::create(event_loop, attributes, self.ui.text_context())?;
+        Ok((window, Screen::Gpu(Box::new(gpu))))
+    }
+
+    #[cfg(webview2)]
+    fn open_layers(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        attributes: WindowAttributes,
+    ) -> Result<(Window, Screen), Box<dyn Error>> {
+        let (window, layers) = Layers::create(event_loop, attributes, self.ui.text_context())?;
+        let proxy = self.proxy.clone();
+        let wake = Box::new(move || {
+            let _ = proxy.send_event(UserEvent::EngineWake);
+        });
+        let scale = window.scale_factor() as f32;
+        let started = self
+            .backend
+            .attach_webview2(layers.stage(&window), wake, scale);
+        // The layers have to go before their window.
+        let screen = Screen::Layers(Box::new(layers));
+        if let Err(error) = started {
+            drop(screen);
+            return Err(error.into());
+        }
+        Ok((window, screen))
+    }
+
+    /// Take in what people typed while the page had the keyboard.
+    #[cfg(webview2)]
+    fn page_keys(&mut self, event_loop: &ActiveEventLoop) {
+        let (typed_in, shortcuts) = self.backend.take_page_keys();
+        for tab in typed_in {
+            self.bolt().person_acts(tab);
+        }
+        for pressed in shortcuts {
+            let key = match pressed.key {
+                0x09 => UiKey::Tab,
+                0x24 => UiKey::Home,
+                0x25 => UiKey::Left,
+                0x27 => UiKey::Right,
+                code => UiKey::Char(char::from(code as u8).to_ascii_lowercase()),
+            };
+            let held = Modifiers {
+                primary: pressed.control,
+                shift: pressed.shift,
+                alt: pressed.alt,
+                ctrl: pressed.control,
+            };
+            let model = &self.backend.model;
+            let commands = self.ui.browser_shortcut(key, held, model, Instant::now());
+            if let Some(commands) = commands {
+                self.run(commands, event_loop);
+                self.backend.set_page_focused(self.page_owns_keyboard());
+            }
+        }
     }
 
     /// Once a minute: update the Start Page clock.
@@ -300,8 +381,8 @@ impl App {
         }
         self.ui.trim_memory();
         if let Some(shell) = &mut self.shell {
-            shell.artwork.release(&mut shell.gpu.canvas);
-            shell.gpu.release_chrome_target();
+            shell.artwork.release(shell.screen.canvas());
+            shell.screen.release_chrome_target();
         }
         self.backend.reclaim_memory();
     }
@@ -314,11 +395,11 @@ impl App {
             Some(direction) => direction.into(),
             None if self.ui.wants_text_cursor() => CursorIcon::Text,
             None if self.pointer_in_page => {
-                #[cfg(feature = "servo-backend")]
+                #[cfg(pages)]
                 {
                     input::map_page_cursor(self.backend.page_cursor())
                 }
-                #[cfg(not(feature = "servo-backend"))]
+                #[cfg(not(pages))]
                 {
                     CursorIcon::Default
                 }
@@ -336,7 +417,7 @@ impl App {
         let last = self.pace.last();
         let due = [
             self.ui.next_frame(last),
-            #[cfg(feature = "servo-backend")]
+            #[cfg(servo)]
             self.backend
                 .is_engine_animating()
                 .then(|| last + ENGINE_ANIMATION_FRAME),
@@ -366,9 +447,16 @@ impl App {
         let live_page = self.ui.scene().shows_web_page() && self.backend.has_live_webview();
 
         // 1. Render Blitz chrome & popovers (or Start Page) into FemtoVG's target.
-        let target = shell.gpu.chrome_target(size.width, size.height);
-        let surface = shell.gpu.surface_size(size.width, size.height);
-        let canvas = &mut shell.gpu.canvas;
+        let target = match shell.screen.chrome_target(size.width, size.height) {
+            Ok(target) => target,
+            Err(error) => {
+                self.error = Some(error);
+                event_loop.exit();
+                return;
+            }
+        };
+        let surface = shell.screen.surface_size(size.width, size.height);
+        let canvas = shell.screen.canvas();
         if (canvas.width(), canvas.height()) != surface {
             canvas.set_size(surface.0, surface.1, scale);
         }
@@ -384,24 +472,29 @@ impl App {
             canvas.flush();
         }
         let live_before = std::mem::replace(&mut self.live_page, live_page);
-        if !(changed || live_page || live_before) {
+        let draws_pages = shell.screen.draws_pages().is_some();
+        if !(changed || draws_pages && (live_page || live_before)) {
             return; // The window already shows this.
         }
 
         // 2. Composite live Servo page (when active) and FemtoVG chrome onto the window FBO.
-        let painted = live_page && self.backend.paint_active_webview();
-        shell.gpu.prepare_window_composite(size.width, size.height);
-        if painted && let Some(vp) = self.viewport {
-            let gl_x = vp.x.cast_signed();
-            let gl_y = size.height.cast_signed() - (vp.y.cast_signed() + vp.height.cast_signed());
-            self.backend.blit_active_webview((
-                gl_x,
-                gl_y,
-                vp.width.cast_signed(),
-                vp.height.cast_signed(),
-            ));
+        //    With WebView2 Windows does this.
+        if let Some(gpu) = shell.screen.draws_pages() {
+            let painted = live_page && self.backend.paint_active_webview();
+            gpu.prepare_window_composite(size.width, size.height);
+            if painted && let Some(vp) = self.viewport {
+                let gl_x = vp.x.cast_signed();
+                let gl_y =
+                    size.height.cast_signed() - (vp.y.cast_signed() + vp.height.cast_signed());
+                self.backend.blit_active_webview((
+                    gl_x,
+                    gl_y,
+                    vp.width.cast_signed(),
+                    vp.height.cast_signed(),
+                ));
+            }
+            gpu.composite_chrome(size.width, size.height);
         }
-        shell.gpu.composite_chrome(size.width, size.height);
 
         #[cfg(feature = "capture")]
         if let Some(capture) = &self.capture {
@@ -415,13 +508,14 @@ impl App {
                 true
             };
             if ready {
-                #[cfg(feature = "servo-backend")]
+                #[cfg(servo)]
                 let result = shell
-                    .gpu
-                    .read_composited_rgb(size.width, size.height)
+                    .screen
+                    .draws_pages()
+                    .and_then(|gpu| gpu.read_composited_rgb(size.width, size.height))
                     .and_then(|(w, h, rgb)| capture.save_rgb(w, h, &rgb));
-                #[cfg(not(feature = "servo-backend"))]
-                let result = capture.save(&mut shell.gpu.canvas, (size.width, size.height));
+                #[cfg(not(servo))]
+                let result = capture.save(shell.screen.canvas(), (size.width, size.height));
                 if let Some(result) = result {
                     self.error = result.err();
                     event_loop.exit();
@@ -431,7 +525,7 @@ impl App {
         }
 
         shell.window.pre_present_notify();
-        if let Err(error) = shell.gpu.present() {
+        if let Err(error) = shell.screen.present() {
             self.error = Some(error);
             event_loop.exit();
         }
@@ -578,6 +672,7 @@ impl App {
         self.bolt().put_chat_away();
         if let Some(shell) = &self.shell
             && !self.backend.model.maximized
+            && shell.window.fullscreen().is_none()
         {
             let size: LogicalSize<u32> = shell
                 .window
@@ -620,7 +715,8 @@ impl App {
     fn resize_direction(&self) -> Option<ResizeDirection> {
         // On macOS AppKit handles native window edge resizing directly on the full-size window,
         // and winit's `drag_resize_window` is unsupported there.
-        if cfg!(target_os = "macos") || self.backend.model.maximized {
+        if cfg!(target_os = "macos") || self.backend.model.maximized || self.ui.scene().full_screen
+        {
             return None;
         }
         let _ = self.shell.as_ref()?;
@@ -683,13 +779,6 @@ impl App {
         }
     }
 
-    /// Pass on what the person does to the page.
-    #[cfg(feature = "servo-backend")]
-    fn act_on_page(&mut self, event: blitz_runtime::blitz_engine::servo::InputEvent) {
-        self.take_over_page();
-        self.backend.send_page_input(event);
-    }
-
     fn pointer_moved(&mut self, position: PhysicalPosition<f64>) {
         let scale = f64::from(self.scale());
         self.pointer = ((position.x / scale) as f32, (position.y / scale) as f32);
@@ -698,18 +787,15 @@ impl App {
 
         if let Some((px, py)) = self.page_point() {
             self.pointer_in_page = true;
-            #[cfg(feature = "servo-backend")]
-            self.backend.send_page_input(input::mouse_move(px, py));
-            #[cfg(not(feature = "servo-backend"))]
+            #[cfg(pages)]
+            self.backend
+                .send_page_input(PageInput::Move { at: (px, py) });
+            #[cfg(not(pages))]
             let _ = (px, py);
         } else if self.pointer_in_page {
             self.pointer_in_page = false;
-            #[cfg(feature = "servo-backend")]
-            self.backend.send_page_input(
-                blitz_runtime::blitz_engine::servo::InputEvent::MouseLeftViewport(
-                    blitz_runtime::blitz_engine::servo::MouseLeftViewportEvent::default(),
-                ),
-            );
+            #[cfg(pages)]
+            self.backend.send_page_input(PageInput::Leave);
         }
 
         self.update_cursor();
@@ -724,12 +810,8 @@ impl App {
         self.ui.pointer_left();
         if self.pointer_in_page {
             self.pointer_in_page = false;
-            #[cfg(feature = "servo-backend")]
-            self.backend.send_page_input(
-                blitz_runtime::blitz_engine::servo::InputEvent::MouseLeftViewport(
-                    blitz_runtime::blitz_engine::servo::MouseLeftViewportEvent::default(),
-                ),
-            );
+            #[cfg(pages)]
+            self.backend.send_page_input(PageInput::Leave);
         }
         if self.ui.wants_layout() {
             self.refresh();
@@ -755,7 +837,7 @@ impl App {
         if button != MouseButton::Right
             && let Some((px, py)) = self.page_point()
         {
-            // Clicking web page content blurs any focused Blitz chrome field and focuses Servo.
+            // Clicking web page content blurs any focused Blitz chrome field and focuses the page.
             let now = Instant::now();
             let commands =
                 self.ui
@@ -764,13 +846,16 @@ impl App {
             // Getting the focus can already set something off in the page.
             self.take_over_page();
             self.backend.set_page_focused(true);
-            #[cfg(feature = "servo-backend")]
+            #[cfg(pages)]
             {
-                let ev = input::mouse_button(button, ElementState::Pressed, px, py);
-                self.backend.send_page_input(ev);
+                self.backend.send_page_input(PageInput::Button {
+                    button,
+                    state: ElementState::Pressed,
+                    at: (px, py),
+                });
                 self.sync_engine();
             }
-            #[cfg(not(feature = "servo-backend"))]
+            #[cfg(not(pages))]
             let _ = (px, py);
             if commands.is_empty() {
                 self.refresh();
@@ -811,13 +896,16 @@ impl App {
         if button != MouseButton::Right
             && let Some((px, py)) = self.page_point()
         {
-            #[cfg(feature = "servo-backend")]
+            #[cfg(pages)]
             {
-                let ev = input::mouse_button(button, ElementState::Released, px, py);
-                self.backend.send_page_input(ev);
+                self.backend.send_page_input(PageInput::Button {
+                    button,
+                    state: ElementState::Released,
+                    at: (px, py),
+                });
                 self.sync_engine();
             }
-            #[cfg(not(feature = "servo-backend"))]
+            #[cfg(not(pages))]
             let _ = (px, py);
         }
         if button == MouseButton::Left {
@@ -839,10 +927,14 @@ impl App {
     }
 
     fn mouse_wheel(&mut self, delta: MouseScrollDelta) {
-        #[cfg(feature = "servo-backend")]
-        if let Some((px, py)) = self.page_point() {
-            self.backend
-                .send_page_input(input::wheel(delta, px, py, self.modifiers));
+        #[cfg(pages)]
+        if let Some(at) = self.page_point() {
+            self.backend.send_page_input(PageInput::Wheel {
+                delta,
+                at,
+                #[cfg(servo)]
+                modifiers: self.modifiers,
+            });
             self.sync_engine();
             return;
         }
@@ -861,10 +953,10 @@ impl App {
             if ui_key(event, false).is_some_and(|key| self.ui.key_released(key)) {
                 return;
             }
-            #[cfg(feature = "servo-backend")]
+            #[cfg(servo)]
             if self.page_owns_keyboard() {
-                self.backend
-                    .send_page_input(input::keyboard(event, self.modifiers));
+                let ev = servo_input::keyboard(event, self.modifiers);
+                self.backend.send_page_input(PageInput::Servo(ev));
                 self.sync_engine();
             }
             return;
@@ -913,15 +1005,14 @@ impl App {
                 self.backend.set_page_focused(self.page_owns_keyboard());
                 return;
             }
-            #[cfg(feature = "servo-backend")]
+            if !is_modifier(event) {
+                self.take_over_page();
+            }
+            #[cfg(servo)]
             {
-                let ev = input::clipboard_shortcut(event, self.modifiers)
-                    .unwrap_or_else(|| input::keyboard(event, self.modifiers));
-                if is_modifier(event) {
-                    self.backend.send_page_input(ev);
-                } else {
-                    self.act_on_page(ev);
-                }
+                let ev = servo_input::clipboard_shortcut(event, self.modifiers)
+                    .unwrap_or_else(|| servo_input::keyboard(event, self.modifiers));
+                self.backend.send_page_input(PageInput::Servo(ev));
                 self.sync_engine();
             }
             return;
@@ -955,14 +1046,13 @@ impl App {
         match event {
             Ime::Preedit(text, _) => {
                 if self.page_owns_keyboard() {
-                    #[cfg(feature = "servo-backend")]
+                    if !text.is_empty() {
+                        self.take_over_page();
+                    }
+                    #[cfg(servo)]
                     {
-                        let ev = input::ime_preedit(&text);
-                        if text.is_empty() {
-                            self.backend.send_page_input(ev);
-                        } else {
-                            self.act_on_page(ev);
-                        }
+                        let ev = servo_input::ime_preedit(&text);
+                        self.backend.send_page_input(PageInput::Servo(ev));
                         self.sync_engine();
                     }
                 } else {
@@ -972,9 +1062,11 @@ impl App {
             }
             Ime::Commit(text) => {
                 if self.page_owns_keyboard() {
-                    #[cfg(feature = "servo-backend")]
+                    self.take_over_page();
+                    #[cfg(servo)]
                     {
-                        self.act_on_page(input::ime_commit(&text));
+                        let ev = servo_input::ime_commit(&text);
+                        self.backend.send_page_input(PageInput::Servo(ev));
                         self.sync_engine();
                     }
                 } else {
@@ -1006,7 +1098,6 @@ impl App {
 }
 
 /// Whether a key does nothing by itself.
-#[cfg(feature = "servo-backend")]
 const fn is_modifier(event: &KeyEvent) -> bool {
     matches!(
         event.logical_key,
@@ -1162,6 +1253,13 @@ impl Host for App {
         }
         self.pace.want();
 
+        // The window then has a new size, which brings about the next layout.
+        let full_screen = self.ui.scene().full_screen;
+        if shell.window.fullscreen().is_some() != full_screen {
+            let whole = full_screen.then_some(Fullscreen::Borderless(None));
+            shell.window.set_fullscreen(whole);
+        }
+
         let page = self.ui.scene().page;
         let physical = |value: f32| (value * scale).round() as u32;
         let viewport = ViewportRect {
@@ -1226,17 +1324,17 @@ impl ApplicationHandler<UserEvent> for App {
                 .with_corner_preference(CornerPreference::Round)
         };
 
-        match Gpu::create(event_loop, attributes, self.ui.text_context()) {
-            Ok((window, gpu)) => {
+        match self.open_window(event_loop, attributes) {
+            Ok((window, screen)) => {
                 let access =
                     Adapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
                 window.set_ime_allowed(true);
                 let scale = window.scale_factor() as f32;
                 self.backend.model.maximized = window.is_maximized();
-                #[cfg(feature = "servo-backend")]
-                let offscreen = gpu.offscreen_context();
+                #[cfg(servo)]
+                let offscreen = screen.draws_pages().map(Gpu::offscreen_context);
                 self.shell = Some(Shell {
-                    gpu,
+                    screen,
                     artwork: Artwork::default(),
                     access,
                     window,
@@ -1247,27 +1345,30 @@ impl ApplicationHandler<UserEvent> for App {
                     capture.stage(&mut self.ui, &mut self.backend);
                 }
 
-                // Upgrade to live Servo + SpiderMonkey rendering for interactive desktop sessions.
-                #[cfg(feature = "servo-backend")]
+                // Real pages, unless this only takes a picture of the interface.
+                #[cfg(pages)]
                 if !self.is_static_capture() {
-                    let redraw_proxy = self.proxy.clone();
-                    let on_frame_ready = Rc::new(move || {
-                        let _ = redraw_proxy.send_event(UserEvent::ServoRedraw);
-                    });
-                    let clipboard = Rc::new(input::ArboardClipboardDelegate::default());
-                    self.backend.attach_servo(
-                        offscreen,
-                        Box::new(ServoWaker(self.proxy.clone())),
-                        scale,
-                        on_frame_ready,
-                        clipboard,
-                    );
+                    #[cfg(servo)]
+                    if let Some(offscreen) = offscreen {
+                        let redraw_proxy = self.proxy.clone();
+                        let on_frame_ready = Rc::new(move || {
+                            let _ = redraw_proxy.send_event(UserEvent::ServoRedraw);
+                        });
+                        let clipboard = Rc::new(servo_input::ArboardClipboardDelegate::default());
+                        self.backend.attach_servo(
+                            offscreen,
+                            Box::new(ServoWaker(self.proxy.clone())),
+                            scale,
+                            on_frame_ready,
+                            clipboard,
+                        );
+                    }
                     let updates = self.proxy.clone();
                     self.backend.start_filter_updates(move |update| {
                         let _ = updates.send_event(UserEvent::Filters(update));
                     });
                 }
-                #[cfg(not(feature = "servo-backend"))]
+                #[cfg(not(servo))]
                 let _ = scale;
 
                 self.follow_screen();
@@ -1326,12 +1427,14 @@ impl ApplicationHandler<UserEvent> for App {
                 self.voice_event(recording, event);
                 return;
             }
-            #[cfg(feature = "servo-backend")]
-            UserEvent::ServoWake => {
+            #[cfg(pages)]
+            UserEvent::EngineWake => {
+                #[cfg(webview2)]
+                self.page_keys(event_loop);
                 self.sync_engine();
                 return;
             }
-            #[cfg(feature = "servo-backend")]
+            #[cfg(servo)]
             UserEvent::ServoRedraw => {
                 #[cfg(feature = "capture")]
                 if self.live_capture_deadline.is_some() && self.live_capture_ready.is_none() {
@@ -1371,14 +1474,17 @@ impl ApplicationHandler<UserEvent> for App {
                     self.set_visible(false);
                     return;
                 }
-                shell.gpu.resize(width, height);
+                shell.screen.resize(width, height);
                 self.backend.model.maximized = shell.window.is_maximized();
                 self.set_visible(true);
                 self.follow_screen();
                 self.refresh();
                 self.redraw();
             }
-            WindowEvent::Moved(_) => self.follow_screen(),
+            WindowEvent::Moved(_) => {
+                self.backend.window_moved();
+                self.follow_screen();
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
                 let scale = self.scale();
                 self.backend.set_scale_factor(scale);
@@ -1387,6 +1493,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             WindowEvent::RedrawRequested => self.paint(event_loop),
+            WindowEvent::Focused(false) if self.backend.page_took_keyboard() => {}
             WindowEvent::Focused(focused) => {
                 self.ui.window_focus(focused, now);
                 self.page_drag = false;
@@ -1428,6 +1535,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.refresh();
         }
         self.pass();
+        // Menus open and close in many ways, and need the keyboard while they are there.
+        #[cfg(webview2)]
+        self.backend.settle_page_focus(self.page_owns_keyboard());
         let mut wake = self.next_minute.min(self.next_hibernation);
         if let Some(at) = self.bolt().wakes_at() {
             wake = wake.min(at);

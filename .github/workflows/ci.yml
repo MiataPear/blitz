@@ -31,7 +31,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Run Clippy without Servo (UI-only / voice / capture check)
+      - name: Run Clippy without a web engine (UI-only / voice / capture check)
         run: cargo clippy -p blitz-app --no-default-features --features capture,voice --all-targets -- -D warnings
 
   # Runs fast Windows + Linux CI on every push/PR; macOS is verified locally via `./scripts/check.sh`
@@ -56,6 +56,9 @@ jobs:
             libatk1.0-dev libegl1-mesa-dev libgl1-mesa-dev libasound2-dev
       - uses: dtolnay/rust-toolchain@1.92.0
       - uses: Swatinem/rust-cache@v2
+      - name: Test the browser as people build it on Windows, without Servo
+        if: runner.os == 'Windows'
+        run: cargo test -p blitz-app
       - name: Run workspace unit & interaction tests
         run: cargo test --workspace --all-features
       - name: Run headless backend smoke check

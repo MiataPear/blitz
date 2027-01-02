@@ -109,6 +109,26 @@ fn navigate(input: &str) -> Vec<UiCommand> {
 }
 
 #[test]
+fn a_page_in_full_screen_has_the_window_to_itself() {
+    let mut app = Harness::new(&["https://example.com/video", NEW_TAB_URL]);
+    app.model.active_tab = Some(app.model.tabs[0].id);
+    app.model.full_screen = true;
+    app.layout();
+    let scene = app.ui.scene();
+    let (width, height) = scene.size;
+    assert!(scene.full_screen && scene.shows_web_page());
+    assert_eq!(scene.page, Rect::new(0.0, 0.0, width, height));
+    assert!(scene.regions.is_empty(), "{:?}", scene.regions);
+    assert!(app.ui.next_frame(Instant::now()).is_some(), "a notice ends");
+
+    // The new tab page is Blitz's own.
+    app.model.active_tab = Some(app.model.tabs[1].id);
+    app.layout();
+    assert!(!app.ui.scene().full_screen);
+    assert!(app.ui.scene().region(Target::Menu).is_some());
+}
+
+#[test]
 fn typing_on_a_new_tab_searches_without_clicking_first() {
     let mut app = Harness::new(&[NEW_TAB_URL]);
     app.typing("rust browser");

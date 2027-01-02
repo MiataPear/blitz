@@ -53,6 +53,17 @@ pub fn script(call: &str, argument: &Value) -> String {
     calling(&SCRIPT, call, argument)
 }
 
+/// What a page has to run before its own scripts to answer messages like `{ id, call, argument }`.
+/// It answers with the `id`, a space, and what [`script`] gives. In frames too, it posts the
+/// `typing_sign` when a key is pressed.
+#[cfg(all(windows, feature = "webview2-backend"))]
+#[must_use]
+pub fn listener(typing_sign: &str) -> String {
+    include_str!("listener.js")
+        .replacen("THE SIGN", typing_sign, 1)
+        .replacen("\"THE SCRIPT\"", &SCRIPT, 1)
+}
+
 /// [`script`], for the calls that listen for dropdowns and answer them.
 #[must_use]
 pub fn dropdown_script(call: &str, argument: &Value) -> String {

@@ -15,8 +15,11 @@ name = "blitz"
 path = "src/main.rs"
 
 [features]
-default = ["servo-backend"]
-# Live Servo + SpiderMonkey rendering engine with zero-copy GPU compositing.
+default = ["web-engine"]
+# Real web pages: WebView2 on Windows, Servo everywhere else. `build.rs` tells the code which.
+web-engine = ["dep:blitz-engine", "dep:glow", "dep:windows"]
+# Servo on Windows too, to work on it there: `--no-default-features --features servo-backend`. With
+# both, as in `--all-features`, the app uses WebView2 and the tests use either.
 servo-backend = ["blitz-runtime/servo-backend"]
 # Sample session (`--demo`) and one-frame screenshots (`--capture`) for design review.
 capture = ["dep:png", "dep:rfd"]
@@ -43,6 +46,22 @@ png = { workspace = true, optional = true }
 raw-window-handle.workspace = true
 rfd = { workspace = true, optional = true }
 winit.workspace = true
+
+# Only here to turn on the engine of the system. The code gets it through `blitz-runtime`.
+[target.'cfg(not(windows))'.dependencies]
+blitz-engine = { workspace = true, optional = true, features = ["servo-backend"] }
+
+[target.'cfg(windows)'.dependencies]
+blitz-engine = { workspace = true, optional = true, features = ["webview2-backend"] }
+glow = { workspace = true, optional = true }
+windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
 
 [dev-dependencies]
 # The playground of `blitz-agent`, which the tests start, speaks JSON.

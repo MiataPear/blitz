@@ -241,6 +241,13 @@ impl Painter<'_> {
         if let Some(dialog) = &self.scene.dialog {
             self.dialog(dialog);
         }
+        if self.scene.full_screen {
+            if let Some(popover) = &self.scene.popover {
+                self.popover(popover);
+            }
+            self.full_screen_notice();
+            return;
+        }
         self.tab_strip();
         self.toolbar();
         self.bookmarks();
@@ -264,6 +271,25 @@ impl Painter<'_> {
         if !self.model.maximized {
             self.window_outline();
         }
+    }
+
+    /// A page can draw a window that looks like Blitz, so people hear that this is not one.
+    fn full_screen_notice(&mut self) {
+        if self
+            .ui
+            .full_screen_until
+            .is_none_or(|until| self.now >= until)
+        {
+            return;
+        }
+        let label = "Press Esc to leave full screen";
+        let width = self.ui.text.width(label, LABEL).ceil() + 20.0;
+        let (x, _) = self.scene.page.center();
+        self.tooltip(&TooltipView {
+            rect: Rect::centered(x, 48.0, width, LABEL.line_height() + 14.0),
+            label: label.to_string(),
+            shortcut: None,
+        });
     }
 
     // --- Primitives ----------------------------------------------------------------------------

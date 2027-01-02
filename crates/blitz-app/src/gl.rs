@@ -9,7 +9,7 @@
 //!   testing and headless design review.
 #![allow(unsafe_code)] // Creating GL contexts and loading GL functions is inherently unsafe FFI.
 
-#[cfg(feature = "servo-backend")]
+#[cfg(servo)]
 mod servo_gl {
     use std::error::Error;
     use std::rc::Rc;
@@ -301,7 +301,7 @@ void main() {\n\
     }
 }
 
-#[cfg(not(feature = "servo-backend"))]
+#[cfg(not(servo))]
 mod glutin_gl {
     use std::error::Error;
     use std::ffi::CStr;
@@ -518,7 +518,7 @@ mod glutin_gl {
     }
 }
 
-#[cfg(not(feature = "servo-backend"))]
+#[cfg(not(servo))]
 pub use glutin_gl::Gpu;
-#[cfg(feature = "servo-backend")]
+#[cfg(servo)]
 pub use servo_gl::Gpu;

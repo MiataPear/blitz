@@ -107,7 +107,11 @@ pub struct UiModel {
     pub history: Vec<HistoryEntry>,
     pub downloads: Vec<DownloadItem>,
     pub loading_tabs: Vec<TabId>,
+    /// The page that shows wants the whole screen.
+    pub full_screen: bool,
     pub page_error: Option<PageError>,
+    /// Why there is no web engine to show pages with, if it is more than that it still has to start.
+    pub engine_problem: Option<String>,
     pub show_bookmarks_bar: bool,
     /// The sites on the new tab page, at most [`MAX_SHORTCUTS`].
     pub shortcuts: Vec<Shortcut>,
@@ -154,6 +158,7 @@ impl UiModel {
         self.active_tab = snapshot.active_tab;
         self.search_engine = snapshot.search_engine;
         self.loading_tabs = snapshot.loading_tabs;
+        self.full_screen = snapshot.full_screen;
         self.protection = Protection {
             connected: snapshot.protection.connected,
             filters_ready: snapshot.protection.filters_ready,

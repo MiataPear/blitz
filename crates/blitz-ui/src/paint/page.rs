@@ -50,8 +50,10 @@ impl Painter<'_> {
         self.still_butterfly((cx, cy - 112.0, BUTTERFLY), theme::DECOR_BUTTERFLY);
         let name = self.ui.text.fit(host(url), HEADING_TEXT, page.w - 80.0);
         self.text_centered(&name, HEADING_TEXT, theme::TEXT_PRIMARY, cx, cy - 14.0);
-        let detail = "The web engine isn’t connected yet, so this page can’t be shown.";
-        self.text_centered(detail, READING_TEXT, theme::TEXT_SECONDARY, cx, cy + 30.0);
+        let waiting = "The web engine isn’t connected yet, so this page can’t be shown.";
+        let detail = self.model.engine_problem.as_deref().unwrap_or(waiting);
+        let detail = self.ui.text.fit(detail, READING_TEXT, page.w - 40.0);
+        self.text_centered(&detail, READING_TEXT, theme::TEXT_SECONDARY, cx, cy + 30.0);
     }
 
     /// Figma screen: `6 When something goes wrong, page can't load`.

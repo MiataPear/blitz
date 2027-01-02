@@ -232,7 +232,7 @@ impl Host for Rig {
 }
 
 /// For real pages.
-#[cfg(feature = "servo-backend")]
+#[cfg(pages)]
 impl Rig {
     /// Whether the last task has ended, for the person at least.
     pub fn is_over(&self) -> bool {

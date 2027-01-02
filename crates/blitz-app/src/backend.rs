@@ -1,10 +1,12 @@
 //! Bridge between the interface and the core backend.
 
 use std::path::{Path, PathBuf};
-#[cfg(feature = "servo-backend")]
+#[cfg(servo)]
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(pages)]
+use crate::input::PageInput;
 use blitz_assistant::{Details, Turn};
 use blitz_runtime::blitz_adblock::{FilterStore, FilterUpdate, FilterUpdater, HttpSource};
 use blitz_runtime::blitz_config::{AssistantConfig, BlitzConfig, SearchEngine};
@@ -14,11 +16,17 @@ use blitz_runtime::blitz_core::page::{
 };
 #[cfg(feature = "capture")]
 use blitz_runtime::blitz_engine::EngineEvent;
+#[cfg(pages)]
+use blitz_runtime::blitz_engine::PageCursor;
 use blitz_runtime::blitz_engine::{EngineConfig, MockEngine, WebEngine};
-#[cfg(feature = "servo-backend")]
+#[cfg(webview2)]
 use blitz_runtime::blitz_engine::{
-    PageCursor, ServoEngine,
-    servo::{ClipboardDelegate, EventLoopWaker, InputEvent, OffscreenRenderingContext},
+    EngineError, PageShortcut, Stage, WebView2Engine, installed_version,
+};
+#[cfg(servo)]
+use blitz_runtime::blitz_engine::{
+    ServoEngine,
+    servo::{ClipboardDelegate, EventLoopWaker, OffscreenRenderingContext},
 };
 use blitz_runtime::blitz_storage::{ChatMessage, Storage, StorageError};
 use blitz_runtime::{BrowserCommand, BrowserController, EngineSync, RuntimeError};
@@ -30,17 +38,32 @@ const HISTORY_LIMIT: usize = 50;
 /// notices when it is pumped, and nothing else may wake the app then.
 const PATIENCE: Duration = Duration::from_millis(15_050);
 /// When the engine looks whether a page it asked for is on its way at all.
-#[cfg(feature = "servo-backend")]
+#[cfg(pages)]
 const FIRST_LOOK: Duration = Duration::from_millis(2_050);
 
 /// Active backend controller: starts as lightweight `MockEngine` before the window exists
-/// (and stays on `MockEngine` for tests / `--capture`), upgrading to live `ServoEngine`
-/// once the window's shared GPU context is ready.
+/// (and stays on `MockEngine` for tests / `--capture`), upgrading to the live `WebView2Engine` on
+/// Windows or `ServoEngine` elsewhere once the window is ready.
 #[derive(Debug)]
 enum EngineController {
     Mock(BrowserController<MockEngine>),
-    #[cfg(feature = "servo-backend")]
+    #[cfg(servo)]
     Servo(BrowserController<ServoEngine>),
+    #[cfg(webview2)]
+    WebView2(BrowserController<WebView2Engine>),
+}
+
+/// Do the same with the controller of any engine.
+macro_rules! each {
+    ($controller:expr, $ctrl:ident => $do:expr) => {
+        match $controller {
+            EngineController::Mock($ctrl) => $do,
+            #[cfg(servo)]
+            EngineController::Servo($ctrl) => $do,
+            #[cfg(webview2)]
+            EngineController::WebView2($ctrl) => $do,
+        }
+    };
 }
 
 /// Owns the backend controller and keeps a [`UiModel`] in step with it.
@@ -133,7 +156,7 @@ impl Backend {
 
     /// Upgrade the live window backend from pre-window `MockEngine` to real `ServoEngine`,
     /// preserving open tabs, history, bookmarks, and SQLite storage.
-    #[cfg(feature = "servo-backend")]
+    #[cfg(servo)]
     pub fn attach_servo(
         &mut self,
         offscreen: Rc<OffscreenRenderingContext>,
@@ -145,6 +168,60 @@ impl Backend {
         if matches!(self.controller, Some(EngineController::Servo(_))) {
             return;
         }
+        let mut engine_config = EngineConfig::from(&self.config.security);
+        // A throwaway profile, such as the demo's or a test's, has no file and leaves none behind.
+        if let Some(dir) = self.config_path.as_deref().and_then(Path::parent)
+            && std::fs::create_dir_all(dir).is_ok()
+        {
+            engine_config = engine_config.with_http_disk_cache(dir.join("http-cache.sqlite3"));
+        }
+        let mut engine = ServoEngine::new(
+            engine_config,
+            offscreen,
+            waker,
+            scale_factor,
+            on_frame_ready,
+        );
+        engine.set_clipboard_delegate(clipboard);
+        self.attach(engine, EngineController::Servo);
+    }
+
+    /// `WebView2` isn't there or didn't start. Say so wherever a page would be.
+    #[cfg(webview2)]
+    pub fn miss_webview2(&mut self) {
+        let why = if installed_version().is_some() {
+            "Microsoft Edge WebView2 didn’t start. Restart Blitz, or repair WebView2 in Windows’ settings."
+        } else {
+            "Blitz needs Microsoft Edge WebView2. Install it from microsoft.com, then restart Blitz."
+        };
+        self.model.engine_problem = Some(why.to_string());
+    }
+
+    /// Upgrade to real pages by `WebView2`, and keep everything. If that fails, nothing has changed.
+    #[cfg(webview2)]
+    pub fn attach_webview2(
+        &mut self,
+        stage: Stage,
+        wake: Box<dyn Fn()>,
+        scale_factor: f32,
+    ) -> Result<(), EngineError> {
+        let dir = self.config_path.as_deref().and_then(Path::parent);
+        // `WebView2` can't do without a folder, not even for the sample session.
+        let throwaway = || std::env::temp_dir().join(format!("blitz-demo-{}", std::process::id()));
+        let dir = dir.map_or_else(throwaway, |dir| dir.join("webview2"));
+        let mut engine = WebView2Engine::start(stage, &dir, wake)?;
+        engine.set_scale_factor(scale_factor);
+        self.attach(engine, EngineController::WebView2);
+        Ok(())
+    }
+
+    /// Hand everything over to an engine with real pages.
+    #[cfg(pages)]
+    fn attach<E: WebEngine>(
+        &mut self,
+        engine: E,
+        wrap: fn(BrowserController<E>) -> EngineController,
+    ) {
         let tabs = &self.model.tabs;
         let active = tabs
             .iter()
@@ -155,28 +232,12 @@ impl Backend {
             return;
         };
         let (config, storage) = mock_ctrl.into_parts();
-        let mut engine_config = EngineConfig::from(&config.security);
-        // A throwaway profile, such as the demo's or a test's, has no file and leaves none behind.
-        if let Some(dir) = self.config_path.as_deref().and_then(Path::parent)
-            && std::fs::create_dir_all(dir).is_ok()
-        {
-            engine_config = engine_config.with_http_disk_cache(dir.join("http-cache.sqlite3"));
+        let mut ctrl = BrowserController::new(config, storage, engine);
+        if let Err(error) = ctrl.restore_session(unix_now()) {
+            eprintln!("blitz: could not bring the tabs over to the web engine: {error}");
         }
-        let mut servo_engine = ServoEngine::new(
-            engine_config,
-            offscreen,
-            waker,
-            scale_factor,
-            on_frame_ready,
-        );
-        servo_engine.set_clipboard_delegate(clipboard);
-
-        let mut servo_ctrl = BrowserController::new(config, storage, servo_engine);
-        if let Err(error) = servo_ctrl.restore_session(unix_now()) {
-            eprintln!("blitz: could not hydrate session in Servo: {error}");
-        }
-        let empty = servo_ctrl.snapshot().tabs.is_empty();
-        self.controller = Some(EngineController::Servo(servo_ctrl));
+        let empty = ctrl.snapshot().tabs.is_empty();
+        self.controller = Some(wrap(ctrl));
         if empty {
             self.open_new_tab();
         }
@@ -191,7 +252,7 @@ impl Backend {
     }
 
     /// Real pages without a window.
-    #[cfg(all(test, feature = "servo-backend"))]
+    #[cfg(all(test, servo))]
     pub fn headless(
         config: BlitzConfig,
         context: Rc<dyn blitz_runtime::blitz_engine::servo::RenderingContext>,
@@ -212,6 +273,82 @@ impl Backend {
             },
         ));
         backend
+    }
+
+    /// Real pages of `WebView2`, in a window that only the test knows.
+    #[cfg(all(test, webview2))]
+    #[allow(unsafe_code)] // Windows is foreign code.
+    pub fn webview2(config: BlitzConfig) -> Self {
+        use blitz_runtime::blitz_engine::windows::Win32::Graphics::DirectComposition::{
+            DCompositionCreateDevice, IDCompositionDevice,
+        };
+        use blitz_runtime::blitz_engine::windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx,
+        };
+        use blitz_runtime::blitz_engine::windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP, WS_VISIBLE,
+        };
+        use blitz_runtime::blitz_engine::windows::core::w;
+        // SAFETY: plain calls.
+        let stage = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let (style, kind) = (WS_POPUP | WS_VISIBLE, WINDOW_EX_STYLE(0));
+            let (class, name) = (w!("STATIC"), w!("Blitz test"));
+            let window = CreateWindowExW(
+                kind, class, name, style, 0, 0, 1000, 800, None, None, None, None,
+            )
+            .expect("a window");
+            let composition: IDCompositionDevice =
+                DCompositionCreateDevice(None).expect("DirectComposition");
+            let target = composition
+                .CreateTargetForHwnd(window, true)
+                .expect("a target");
+            let pages = composition.CreateVisual().expect("a layer");
+            target.SetRoot(&pages).expect("a root");
+            // The window needs it until the test is over.
+            std::mem::forget(target);
+            Stage {
+                window,
+                composition,
+                pages,
+            }
+        };
+        let profile = format!("blitz-webview2-app-{}", std::process::id());
+        let profile = std::env::temp_dir().join(profile);
+        let engine = WebView2Engine::start(stage, &profile, Box::new(|| {})).expect("WebView2");
+        let ctrl = BrowserController::new(config.clone(), in_memory(), engine);
+        let mut backend = Self::with(config, in_memory(), None);
+        backend.controller = Some(EngineController::WebView2(ctrl));
+        backend.model.engine_paints_page = true;
+        backend.dispatch(BrowserCommand::ResizeViewport(
+            blitz_runtime::blitz_engine::ViewportRect {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 800,
+            },
+        ));
+        backend
+    }
+
+    /// Without a window of Blitz nobody else runs the message loop, which `WebView2` lives in.
+    #[cfg(all(test, webview2))]
+    #[allow(unsafe_code)] // Windows is foreign code.
+    fn pump_messages(&self) {
+        use blitz_runtime::blitz_engine::windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+        if !matches!(self.controller, Some(EngineController::WebView2(_))) {
+            return;
+        }
+        let mut message = MSG::default();
+        // SAFETY: plain calls.
+        unsafe {
+            while PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&raw const message);
+                DispatchMessageW(&raw const message);
+            }
+        }
     }
 
     /// The engine without pages, to look at what it was told and to play the pages.
@@ -240,9 +377,7 @@ impl Backend {
         match update {
             Ok(filters) => {
                 let result = match self.controller.as_ref() {
-                    Some(EngineController::Mock(ctrl)) => ctrl.load_filters(&filters),
-                    #[cfg(feature = "servo-backend")]
-                    Some(EngineController::Servo(ctrl)) => ctrl.load_filters(&filters),
+                    Some(controller) => each!(controller, ctrl => ctrl.load_filters(&filters)),
                     None => Ok(()),
                 };
                 if let Err(error) = result {
@@ -304,15 +439,15 @@ impl Backend {
 
     /// Pump the rendering engine event loop and reconcile page title/URL/cursor/frame events.
     pub fn spin_and_sync(&mut self) -> EngineSync {
+        #[cfg(all(test, webview2))]
+        self.pump_messages();
         let now = unix_now();
         self.may_have_answered = false;
         self.note_front();
         let started = Instant::now();
         self.deadlines.retain(|(at, _)| *at > started);
         let result = match self.controller.as_mut() {
-            Some(EngineController::Mock(ctrl)) => ctrl.spin_and_sync(now),
-            #[cfg(feature = "servo-backend")]
-            Some(EngineController::Servo(ctrl)) => ctrl.spin_and_sync(now),
+            Some(controller) => each!(controller, ctrl => ctrl.spin_and_sync(now)),
             None => return EngineSync::default(),
         };
         match result {
@@ -346,9 +481,7 @@ impl Backend {
     /// Call this before the engine can open another window.
     fn note_front(&mut self) {
         let active = match self.controller.as_ref() {
-            Some(EngineController::Mock(ctrl)) => ctrl.active_tab(),
-            #[cfg(feature = "servo-backend")]
-            Some(EngineController::Servo(ctrl)) => ctrl.active_tab(),
+            Some(controller) => each!(controller, ctrl => ctrl.active_tab()),
             None => return,
         };
         let is_active =
@@ -379,7 +512,7 @@ impl Backend {
     /// When [`Self::needs_sync`] says yes at the latest.
     pub fn wakes_at(&self) -> Option<Instant> {
         let engine = match self.controller.as_ref() {
-            #[cfg(feature = "servo-backend")]
+            #[cfg(servo)]
             Some(EngineController::Servo(ctrl)) => ctrl.engine().wakes_at(),
             _ => None,
         };
@@ -390,8 +523,8 @@ impl Backend {
     /// Look in time whether a page that was asked for comes.
     #[allow(clippy::unused_self)] // Without real pages, every one is there at once.
     fn expect_page(&mut self) {
-        #[cfg(feature = "servo-backend")]
-        if matches!(self.controller, Some(EngineController::Servo(_))) {
+        #[cfg(pages)]
+        if !matches!(self.controller, Some(EngineController::Mock(_))) {
             let now = Instant::now();
             self.deadlines.push((now + FIRST_LOOK, None));
             self.deadlines.push((now + PATIENCE, None));
@@ -401,8 +534,10 @@ impl Backend {
     fn engine_mut(&mut self) -> Option<&mut dyn WebEngine> {
         match self.controller.as_mut()? {
             EngineController::Mock(ctrl) => Some(ctrl.engine_mut()),
-            #[cfg(feature = "servo-backend")]
+            #[cfg(servo)]
             EngineController::Servo(ctrl) => Some(ctrl.engine_mut()),
+            #[cfg(webview2)]
+            EngineController::WebView2(ctrl) => Some(ctrl.engine_mut()),
         }
     }
 
@@ -453,11 +588,8 @@ impl Backend {
 
     /// Update the `HiDPI` scale factor on the rendering engine.
     pub fn set_scale_factor(&mut self, scale: f32) {
-        match self.controller.as_mut() {
-            Some(EngineController::Mock(ctrl)) => ctrl.set_scale_factor(scale),
-            #[cfg(feature = "servo-backend")]
-            Some(EngineController::Servo(ctrl)) => ctrl.set_scale_factor(scale),
-            None => {}
+        if let Some(controller) = self.controller.as_mut() {
+            each!(controller, ctrl => ctrl.set_scale_factor(scale));
         }
     }
 
@@ -465,8 +597,10 @@ impl Backend {
     #[must_use]
     pub fn has_live_webview(&self) -> bool {
         match self.controller.as_ref() {
-            #[cfg(feature = "servo-backend")]
+            #[cfg(servo)]
             Some(EngineController::Servo(ctrl)) => ctrl.engine().has_active_webview(),
+            #[cfg(webview2)]
+            Some(EngineController::WebView2(ctrl)) => ctrl.engine().has_active_webview(),
             _ => false,
         }
     }
@@ -475,7 +609,7 @@ impl Backend {
     #[must_use]
     pub fn paint_active_webview(&self) -> bool {
         match self.controller.as_ref() {
-            #[cfg(feature = "servo-backend")]
+            #[cfg(servo)]
             Some(EngineController::Servo(ctrl)) => ctrl.engine().paint_active(),
             _ => false,
         }
@@ -484,16 +618,16 @@ impl Backend {
     /// Zero-copy GPU blit of the active Servo WebView onto the parent window framebuffer.
     #[allow(clippy::unused_self)] // No-op when `servo-backend` is disabled.
     pub fn blit_active_webview(&self, target_rect: (i32, i32, i32, i32)) {
-        #[cfg(feature = "servo-backend")]
+        #[cfg(servo)]
         if let Some(EngineController::Servo(ctrl)) = self.controller.as_ref() {
             ctrl.engine().blit_to_parent(target_rect);
         }
-        #[cfg(not(feature = "servo-backend"))]
+        #[cfg(not(servo))]
         let _ = target_rect;
     }
 
     /// Whether the active Servo WebView currently has CSS/RAF animations running.
-    #[cfg(feature = "servo-backend")]
+    #[cfg(servo)]
     #[must_use]
     pub fn is_engine_animating(&self) -> bool {
         match self.controller.as_ref() {
@@ -504,39 +638,97 @@ impl Backend {
 
     /// These tabs don't go to sleep while they are in the list. Each call replaces the one before.
     pub fn keep_awake(&mut self, tabs: Vec<TabId>) {
-        match self.controller.as_mut() {
-            Some(EngineController::Mock(ctrl)) => ctrl.keep_awake(tabs),
-            #[cfg(feature = "servo-backend")]
-            Some(EngineController::Servo(ctrl)) => ctrl.keep_awake(tabs),
-            None => {}
+        if let Some(controller) = self.controller.as_mut() {
+            each!(controller, ctrl => ctrl.keep_awake(tabs));
         }
     }
 
     /// Notify the active Servo WebView whether page content has keyboard focus.
     #[allow(clippy::unused_self)] // No-op when `servo-backend` is disabled.
     pub fn set_page_focused(&self, focused: bool) {
-        #[cfg(feature = "servo-backend")]
+        #[cfg(servo)]
         if let Some(EngineController::Servo(ctrl)) = self.controller.as_ref() {
             ctrl.engine().set_active_focused(focused);
         }
-        #[cfg(not(feature = "servo-backend"))]
+        #[cfg(webview2)]
+        if let Some(EngineController::WebView2(ctrl)) = self.controller.as_ref() {
+            ctrl.engine().set_active_focused(focused);
+        }
+        #[cfg(not(pages))]
         let _ = focused;
     }
 
-    /// Forward an input event directly to the active Servo WebView.
-    #[cfg(feature = "servo-backend")]
-    pub fn send_page_input(&mut self, event: InputEvent) {
-        if let Some(EngineController::Servo(ctrl)) = self.controller.as_mut() {
-            ctrl.engine_mut().send_input_event(event);
+    /// Pass on what a person does to the page that shows.
+    #[cfg(pages)]
+    pub fn send_page_input(&mut self, input: PageInput) {
+        match self.controller.as_mut() {
+            #[cfg(servo)]
+            Some(EngineController::Servo(ctrl)) => {
+                let event = crate::servo_input::translate(input);
+                ctrl.engine_mut().send_input_event(event);
+            }
+            #[cfg(webview2)]
+            Some(EngineController::WebView2(ctrl)) => {
+                if let Some((input, at)) = crate::input::for_webview2(input) {
+                    ctrl.engine_mut().mouse_input(input, at);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// What people did while the page had the keyboard: the tabs they typed in, and Blitz's own
+    /// shortcuts.
+    #[cfg(webview2)]
+    pub fn take_page_keys(&mut self) -> (Vec<TabId>, Vec<PageShortcut>) {
+        match self.controller.as_mut() {
+            Some(EngineController::WebView2(ctrl)) => {
+                let engine = ctrl.engine_mut();
+                (engine.take_typed_in(), engine.take_shortcuts())
+            }
+            _ => Default::default(),
+        }
+    }
+
+    /// Whether the window only lost the keyboard to the page in it.
+    #[allow(clippy::unused_self)] // Servo's pages have no keyboard of their own.
+    #[must_use]
+    pub fn page_took_keyboard(&self) -> bool {
+        #[cfg(webview2)]
+        if let Some(EngineController::WebView2(ctrl)) = self.controller.as_ref() {
+            return ctrl.engine().is_window_in_front();
+        }
+        false
+    }
+
+    /// Move the keyboard if the page has it and shouldn't, or the other way around.
+    #[cfg(webview2)]
+    pub fn settle_page_focus(&self, focused: bool) {
+        if let Some(EngineController::WebView2(ctrl)) = self.controller.as_ref()
+            && ctrl.engine().is_active_focused() != focused
+        {
+            ctrl.engine().set_active_focused(focused);
+        }
+    }
+
+    /// The window is somewhere else now.
+    #[allow(clippy::unused_self)] // Servo's pages don't care.
+    pub fn window_moved(&self) {
+        #[cfg(webview2)]
+        if let Some(EngineController::WebView2(ctrl)) = self.controller.as_ref() {
+            ctrl.engine().window_moved();
         }
     }
 
     /// Latest cursor requested by the active web page.
-    #[cfg(feature = "servo-backend")]
+    #[cfg(pages)]
     #[must_use]
     pub fn page_cursor(&self) -> PageCursor {
         match self.controller.as_ref() {
+            #[cfg(servo)]
             Some(EngineController::Servo(ctrl)) => ctrl.engine().active_cursor(),
+            #[cfg(webview2)]
+            Some(EngineController::WebView2(ctrl)) => ctrl.engine().active_cursor(),
             _ => PageCursor::Default,
         }
     }
@@ -544,9 +736,7 @@ impl Backend {
     fn restore_session(&mut self) -> Result<usize, RuntimeError> {
         let now = unix_now();
         match self.controller.as_mut() {
-            Some(EngineController::Mock(ctrl)) => ctrl.restore_session(now),
-            #[cfg(feature = "servo-backend")]
-            Some(EngineController::Servo(ctrl)) => ctrl.restore_session(now),
+            Some(controller) => each!(controller, ctrl => ctrl.restore_session(now)),
             None => Ok(0),
         }
     }
@@ -554,9 +744,7 @@ impl Backend {
     fn run(&mut self, command: BrowserCommand) {
         let now = unix_now();
         let res = match self.controller.as_mut() {
-            Some(EngineController::Mock(ctrl)) => ctrl.dispatch(command, now),
-            #[cfg(feature = "servo-backend")]
-            Some(EngineController::Servo(ctrl)) => ctrl.dispatch(command, now),
+            Some(controller) => each!(controller, ctrl => ctrl.dispatch(command, now)),
             None => return,
         };
         if let Err(error) = res {
@@ -588,11 +776,8 @@ impl Backend {
 
     /// Reclaim idle SQLite, tab metadata, and engine DNS memory.
     pub fn reclaim_memory(&mut self) {
-        match self.controller.as_mut() {
-            Some(EngineController::Mock(ctrl)) => ctrl.reclaim_memory(),
-            #[cfg(feature = "servo-backend")]
-            Some(EngineController::Servo(ctrl)) => ctrl.reclaim_memory(),
-            None => {}
+        if let Some(controller) = self.controller.as_mut() {
+            each!(controller, ctrl => ctrl.reclaim_memory());
         }
     }
 
@@ -711,18 +896,14 @@ impl Backend {
 
     fn storage_mut(&mut self) -> &mut Storage {
         match self.controller.as_mut() {
-            Some(EngineController::Mock(ctrl)) => ctrl.storage_mut(),
-            #[cfg(feature = "servo-backend")]
-            Some(EngineController::Servo(ctrl)) => ctrl.storage_mut(),
+            Some(controller) => each!(controller, ctrl => ctrl.storage_mut()),
             None => unreachable!("controller is always present"),
         }
     }
 
     fn snapshot(&self) -> blitz_runtime::BrowserSnapshot {
         match self.controller.as_ref() {
-            Some(EngineController::Mock(ctrl)) => ctrl.snapshot(),
-            #[cfg(feature = "servo-backend")]
-            Some(EngineController::Servo(ctrl)) => ctrl.snapshot(),
+            Some(controller) => each!(controller, ctrl => ctrl.snapshot()),
             None => unreachable!("controller is always present"),
         }
     }
@@ -741,13 +922,9 @@ impl Backend {
 
     fn load_lists(&mut self) -> Result<(), RuntimeError> {
         let (mut bookmarks, history) = match self.controller.as_ref() {
-            Some(EngineController::Mock(ctrl)) => {
+            Some(controller) => each!(controller, ctrl => {
                 (ctrl.list_bookmarks()?, ctrl.recent_history(HISTORY_LIMIT)?)
-            }
-            #[cfg(feature = "servo-backend")]
-            Some(EngineController::Servo(ctrl)) => {
-                (ctrl.list_bookmarks()?, ctrl.recent_history(HISTORY_LIMIT)?)
-            }
+            }),
             None => return Ok(()),
         };
         // Storage lists the newest first; the bar reads oldest to newest.
